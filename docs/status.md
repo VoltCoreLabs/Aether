@@ -1,5 +1,30 @@
 # Aether — состояние разработки
 
+## 2026-12-12 · P00.3 · BLOCKED
+
+Локальная ветка feat/p00.3-native-smoke от e461231. Windows x86_64-pc-windows-msvc.
+Изменены apps/desktop/Cargo.toml, apps/desktop/examples/window_smoke.rs,
+apps/engine-host/examples/fixture.rs, tests/fixtures/smoke.html и этот журнал.
+Профили dev/test: debug=0. В обоих workspace прошли cargo fmt --check,
+cargo clippy --all-targets --locked -- -D warnings и cargo test --locked
+(в корне с --workspace --all-features, 3/3 и в engine-host 1/1).
+
+1. Из корня: `cargo run --locked -p aether --example window_smoke --features native-ui`
+   — окно GPUI, render и callback следующего кадра, выход 0. Не проверяет GPU readback.
+2. Из apps/engine-host: `cargo run --locked --example fixture` — Servo 0.9.0,
+   встроенный HTML через data URL, заголовок после JavaScript и проверка пикселей
+   320×180 через SoftwareRenderingContext, выход 0. Предупреждение Surfman о
+   выборе адаптера NVIDIA/AMD; конкретный GPU не подтверждён.
+3. [Upstream Servo v0.9.0](https://github.com/servo/servo/tree/d3c09dcb1e33f1106af961a2bb2e9db953b1edf8)
+   отдельно, uv 0.13.15 в изолированном окружении. `.\mach build --dev -j 4` — exit 1:
+   `FileNotFoundError: GStreamer libraries not found (>= version 1.18).`
+   [Windows bootstrap](https://github.com/servo/servo/blob/d3c09dcb1e33f1106af961a2bb2e9db953b1edf8/python/servo/platform/windows.py)
+   использует MSVC x64 runtime и devel 1.22.8 с повышением прав через msiexec.
+   Следующий шаг: подготовить GStreamer, повторить сборку и проверить servoshell
+   на локальном HTML. Не заменять медиа-стек заглушкой.
+4. Linux, macOS и нативная CI-матрица NOT RUN. Нет подтверждения передачи кадров
+   между процессами. P00.3 не публиковать до завершения проверок.
+
 ## 2026-12-12 · P00.2 · DONE
 
 Windows x86_64-pc-windows-msvc. Изменены конфигурации Cargo, оба lockfile,
