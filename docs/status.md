@@ -1,6 +1,18 @@
 # Aether — состояние разработки
 
-Следующий пункт: **P00.2 · TODO** — проверить примеры и требования GPUI и Servo, подобрать совместимые ревизии и точный Rust toolchain, оформить ADR-001 и матрицу зависимостей.
+## 2026-12-12 · P00.2 · BLOCKED
+
+Ветка build/p00.2-dependencies. См. [ADR-001](architecture/ADR-001.md).
+Зафиксирован Rust 1.99.1 в rust-toolchain.toml. На Windows x64 повторены
+проверки README: fmt, clippy, build, 3/3 теста и запуск прошли для базового приложения.
+
+Новый scripts/dev/check-deps.sh проверен в Git Bash. Аргументы и коды выхода:
+invalid — 2; facade — 101 (unicode-properties); desktop — 101 (freetype-sys);
+control — 0 (1052 пакета, только разрешение графа с Servo 0.4.0).
+Рабочий Cargo.lock не изменён. Совместная сборка, GPU, Linux, macOS — NOT RUN.
+
+Далее в P00.2: проверить совместимость zed-font-kit и freetype-sys 0.23
+с Servo 0.9.0. Не переходить к интеграции, пока граф не разрешён.
 
 ## 2026-12-12 · Git · DONE
 
