@@ -1,0 +1,63 @@
+name: Native smoke
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native build / ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+          - runner: windows-2025
+            host: x86_64-pc-windows-msvc
+          - runner: macos-15
+            host: aarch64-apple-darwin
+          - runner: macos-15-intel
+            host: x86_64-apple-darwin
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build and software rendering dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake gperf llvm-dev pkg-config \
+            libdbus-1-dev libfontconfig-dev libfreetype6-dev libglib2.0-dev \
+            libharfbuzz-dev liblzma-dev libudev-dev libunwind-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri libvulkan1 \
+            libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxmu-dev xauth xvfb
+      - name: Check host and build both native examples
+        run: bash scripts/dev/native-build.sh "${{ matrix.host }}"
+      - name: Verify the Servo fixture with software rendering
+        if: runner.os == 'Linux'
+        working-directory: apps/engine-host
+        timeout-minutes: 3
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: xvfb-run -a cargo run --locked --example fixture
