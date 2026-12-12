@@ -1,8 +1,8 @@
-# PLAN — нативный desktop-браузер на Rust (GPUI + Servo)
+# Aether — нативный desktop-браузер на Rust (GPUI + Servo)
 
-> Статус: проектирование, код ещё не проверен. Редакция: 2026-12-12.
+> Статус: P00.1 выполнена, интеграция GPUI и Servo не начата. Редакция: 2026-12-12.
 > Этот файл является основным техническим заданием, дорожной картой и инструкцией для AI-агента, работающего непосредственно в репозитории. Все пункты с `[ ]` — запланированные работы, а не утверждение о наличии реализации.
-> Язык документации проекта — русский; имена типов, функций, файлов, веток и коммитов — английский. Название продукта пока не выбрано: `browser` — рабочее имя, не публичный бренд.
+> Язык документации проекта — русский; имена типов, функций, файлов, веток и коммитов — английский. Название продукта — **Aether**. Репозиторий — [VoltCoreLabs/Aether](https://github.com/VoltCoreLabs/Aether).
 
 ## 0. Правила работы AI-агента (обязательные)
 
@@ -56,6 +56,7 @@ Linux: X11 и Wayland, Ubuntu/Debian как базовое окружение с
 | Native UI | GPUI, при необходимости проверенные gpui_platform / gpui-component и upstream API |
 | Web engine | Servo/libservo из официального репозитория или официальной публикации |
 | Внутренности движка | WebRender, SpiderMonkey, Stylo, media backend Servo; не интегрировать повторно |
+| Иконки интерфейса | [Phosphor Icons](https://phosphoricons.com/) — локальные SVG в `assets/icons/`, без загрузки из сети. Фавиконки сайтов не заменять. |
 | Rendering | offscreen Servo + platform texture bridge; CPU fallback для диагностики |
 | Async | Tokio для фоновых I/O задач; GPUI executor для UI; thread affinity движка отдельно |
 | Storage | SQLite + rusqlite, WAL для постоянного профиля, транзакции, migrations, FTS5 при необходимости |
@@ -92,8 +93,7 @@ flowchart TD
 ### 3.1 Целевая структура репозитория (создавать постепенно)
 
 ```text
-browser/
-├── plan.md
+Aether/
 ├── AGENTS.md
 ├── README.md
 ├── CONTRIBUTING.md
@@ -152,6 +152,7 @@ browser/
 ├── scripts/{ci,dev}/
 ├── packaging/{windows,linux,macos}/
 └── docs/
+    ├── plan.md
     ├── status.md
     ├── platform-support.md
     ├── compatibility.md
@@ -563,7 +564,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 **Цель:** воспроизводимый workspace и подтверждённая совместимость зависимостей, не начинать с красивого UI.
 
-- [ ] **P00.1** Инвентаризировать репозиторий. Если пуст — создать минимальный Cargo workspace с `apps/desktop`, одним pure Rust crate для domain smoke и root configs; README, AGENTS.md (короткие постоянные правила + ссылка на plan.md), docs/status.md. Инициализировать git только если отсутствует. Не добавлять пустые crates будущих фаз.
+- [x] **P00.1** Инвентаризировать репозиторий. Если пуст — создать минимальный Cargo workspace с `apps/desktop`, одним pure Rust crate для domain smoke и root configs; README, AGENTS.md (короткие постоянные правила + ссылка на plan.md), docs/status.md. Инициализировать git только если отсутствует. Не добавлять пустые crates будущих фаз.
 - [ ] **P00.2** Изучить актуальные Servo Book, embedding examples, source, GPUI docs/README и native build instructions. Выбрать совместимые exact revisions + Rust toolchain, зафиксировать Cargo.lock, ADR-001, dependency matrix. Проверить license notices. Вести список native dependencies/OS.
 - [ ] **P00.3** Собрать upstream Servo/servoshell отдельно, запустить на локальном fixture. Собрать минимальное GPUI окно отдельно. Повторить на обязательных targets или записать реальный blocker. При отсутствии машины — CI native build как минимум, hardware check остаётся NOT RUN.
 - [ ] **P00.4** Проверить Cargo dependency graph совместного приложения: native library conflicts, feature flags, toolchain, resource paths, disk/RAM; создать минимальное приложение, связывающее реальные зависимости. Не переходить к feature-разработке при несовместимых версиях.
@@ -608,7 +609,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 ### P04 — GPUI design system и вертикальный sidebar
 
-- [ ] **P04.1** Theme tokens, system/light/dark, typography/icons, accessibility defaults, reduced motion. UI component tests.
+- [ ] **P04.1** Theme tokens, system/light/dark, типографика и иконки Phosphor, accessibility defaults, reduced motion. UI component tests.
 - [ ] **P04.2** Main window layout: native controls, navigation, URL bar, web content, sidebar resizing, no overlap with web input.
 - [ ] **P04.3** Vertical normal tabs, close/activate/new, favicon/loading/audio/unloaded/crash state, context menu, keyboard focus. Virtualize long tab list при необходимости.
 - [ ] **P04.4** Pinned и Essentials (профильный scope), reorder, keyboard/tooltip. Invariants tests, без смешивания profile isolation и workspace.
@@ -774,9 +775,9 @@ Last verified commit: none
 | macos-x64 | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN | conditional |
 ```
 
-Скопируй этот запрос в Codex/другой AI coding agent после помещения файла в корень репозитория:
+Исходный запрос для P00.1 (выполнен). Для продолжения сверяйся с `docs/status.md`:
 
-> Прочитай `plan.md` полностью и воспринимай его как техническое задание и roadmap. Проверь текущее состояние репозитория, затем начни с первой незавершённой задачи P00.1. Выполняй задачи постепенно, по зависимостям, с реальным кодом и тестами. Не пытайся реализовать весь проект за один проход. Не выдумывай API Servo/GPUI и не заменяй выбранный стек. После каждой логической задачи запускай применимые проверки, обновляй `docs/status.md` и отмечай выполненные пункты в `plan.md` только при фактической готовности. Если возникнет блокер — документируй его и не имитируй решение. Не публикуй репозиторий или релизы и не используй реальные signing credentials без моего разрешения. Сейчас выполни P00.1 и сообщи, что изменено, какие тесты реально прошли и какой следующий пункт.
+> Прочитай `docs/plan.md` полностью и воспринимай его как техническое задание и roadmap. Проверь текущее состояние репозитория, затем начни с первой незавершённой задачи P00.1. Выполняй задачи постепенно, по зависимостям, с реальным кодом и тестами. Не пытайся реализовать весь проект за один проход. Не выдумывай API Servo/GPUI и не заменяй выбранный стек. После каждой логической задачи запускай применимые проверки, обновляй `docs/status.md` и отмечай выполненные пункты в `plan.md` только при фактической готовности. Если возникнет блокер — документируй его и не имитируй решение. Не публикуй репозиторий или релизы и не используй реальные signing credentials без моего разрешения. Сейчас выполни P00.1 и сообщи, что изменено, какие тесты реально прошли и какой следующий пункт.
 
 ## 15. Официальные источники и порядок проверки
 
