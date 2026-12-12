@@ -23,4 +23,8 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
+## Работа с Git
+
+Одна задача — одна ветка от `main` и один PR. У каждого коммита обязателен тип, например `feat(tabs): add tab selection` или `fix(tabs): restore focus`. Публикуем коммиты как есть, объединяем через merge commit без squash и rebase. Подробности — в §8 плана.
+
 [План](docs/plan.md) · [Результаты и следующий шаг](docs/status.md)
