@@ -1,5 +1,6 @@
 [workspace]
 members = ["apps/desktop", "crates/browser-domain"]
+exclude = ["apps/engine-host"]
 resolver = "3"
 
 [workspace.package]
