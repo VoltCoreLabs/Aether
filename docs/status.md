@@ -1,6 +1,31 @@
 # Aether — состояние разработки
 
-## 2026-12-12 · P00.3 · BLOCKED
+## 2026-12-12 · P00.3 · IN_PROGRESS — Windows PASS, CI NOT RUN
+
+Ветка feat/p00.3-native-smoke, без push. Добавлены scripts/dev/native-build.sh,
+scripts/dev/servoshell-smoke.ps1, .github/workflows/native-smoke.yml,
+[инструкция](native-smoke.md) и ссылка из README.
+
+- Windows x64, чистый checkout Servo d3c09dcb1e33f1106af961a2bb2e9db953b1edf8
+  (v0.9.0). Локальная распаковка обоих GStreamer MSI 1.22.8 с msiexec /a:
+  exit 0. gst-inspect-1.0 --version подтвердил 1.22.8. Без системной установки.
+- После ошибки lld-link (-flavor link) и отсутствия clang-cl применены
+  MSVC link.exe и cl.exe. Для mozangle нужен libclang: после ошибки STL1000
+  с 18.1.1 взят 23.1.5 из NuGet (dotnet nuget verify --all прошёл).
+  .\mach build --dev -j 6 — exit 0 с GStreamer, без правок upstream.
+- servoshell-smoke.ps1: отсутствующий бинарник отклонён. Первый запуск без
+  --exit завершён по таймауту. Добавлены --exit и сохранение дескриптора
+  процесса для чтения ExitCode в Windows PowerShell 5.1. Два повторных запуска
+  прошли: PNG 320×180, 54888 пикселей фона и 1790 пикселей текста.
+  В stderr были предупреждения WebRender и профилировщика при завершении.
+- bash scripts/dev/native-build.sh x86_64-pc-windows-msvc — PASS, 3+1 теста,
+  неверная архитектура — exit 1. Повторены оба примера, PASS. Servo 0.9.0
+  совпадает с crates.io. ShellCheck 0.12.0 и actionlint 1.7.12 — PASS.
+- Далее: проверить native-smoke на GitHub Actions после разрешения опубликовать
+  ветку для CI. Linux и macOS локально недоступны. Программный рендеринг не
+  подтверждает аппаратную совместимость. P00.4 и интеграция IPC не начаты.
+
+## 2026-12-12 · P00.3 · BLOCKED (история до установки GStreamer)
 
 Локальная ветка feat/p00.3-native-smoke от e461231. Windows x86_64-pc-windows-msvc.
 Изменены apps/desktop/Cargo.toml, apps/desktop/examples/window_smoke.rs,
