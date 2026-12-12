@@ -1,34 +1,31 @@
 #!/bin/sh
-# Probe Cargo resolution without modifying the application's lockfile.
+# Check both real Cargo graphs, not a synthetic workspace.
 set -eu
+cd "$(dirname "$0")/../.."
 case "${1:-}" in
-    facade) platform='gpui_platform = "=0.3.0"' ;;
-    desktop|control) platform='
-[target."cfg(target_os = \"windows\")".dependencies]
-gpui_platform_windows = "=0.3.0"
-[target."cfg(target_os = \"linux\")".dependencies]
-gpui_platform_linux = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
-[target."cfg(target_os = \"macos\")".dependencies]
-gpui_platform_macos = { version = "=0.3.0", default-features = false }' ;;
-    *) echo "usage: $0 facade|desktop|control" >&2; exit 2 ;;
+    ""|--locked) ;;
+    *) echo "usage: $0 [--locked]" >&2; exit 2 ;;
 esac
-servo=0.9.0
-if [ "$1" = control ]; then servo=0.4.0; fi
-dir=$(mktemp -d)
-trap 'rm -f "$dir/Cargo.toml" "$dir/Cargo.lock" "$dir/lib.rs"; rmdir "$dir"' EXIT
-: > "$dir/lib.rs"
-cat > "$dir/Cargo.toml" <<EOF
-[workspace]
-[package]
-name = "aether-resolution"
-version = "0.0.0"
-edition = "2024"
-publish = false
-[lib]
-path = "lib.rs"
-[dependencies]
-servo = "=$servo"
-gpui = "=0.3.0"
-$platform
-EOF
-cargo generate-lockfile --manifest-path "$dir/Cargo.toml"
+ui_tree=$(cargo tree --locked -p aether --features native-ui --prefix none --depth 1)
+engine_tree=$(cd apps/engine-host && cargo tree --locked --prefix none --depth 1)
+printf '%s\n%s\n' "$ui_tree" "$engine_tree"
+printf '%s\n' "$ui_tree" | grep -q '^gpui v'
+printf '%s\n' "$ui_tree" | grep -q '^gpui_platform v'
+servo=$(printf '%s\n' "$engine_tree" | sed -n 's/^servo v\([^ ]*\).*/\1/p')
+test -n "$servo"
+if grep -q '^name = "servo"$' Cargo.lock || grep -q '^name = "gpui"$' apps/engine-host/Cargo.lock; then
+    echo "Engine and UI dependencies must remain in separate graphs" >&2
+    exit 1
+fi
+if [ "${1:-}" = --locked ]; then
+    echo "Skipping online version check (--locked)" >&2
+    exit 0
+fi
+# cargo search uses the public registry even when a workspace pins an older release.
+result=$(cargo search servo --registry crates-io --limit 1)
+latest=$(printf '%s\n' "$result" | sed -n 's/^servo *= *"\([0-9][0-9.]*\)".*/\1/p')
+if [ -z "$latest" ] || [ "$latest" != "$servo" ]; then
+    echo "Servo: locked=$servo, registry=${latest:-unknown}; verify before push" >&2
+    exit 1
+fi
+echo "Servo $servo matches crates.io"
