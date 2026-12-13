@@ -14,18 +14,28 @@ foreach ($file in @($ui, $engine)) {
 }
 $process = Start-Process -FilePath $ui -WindowStyle Hidden -PassThru
 $null = $process.Handle
-Start-Sleep -Seconds 2
-$process.Refresh()
-if ($process.HasExited -or !$process.MainWindowHandle) { throw 'GPUI window did not remain open' }
-$records += 'GPUI window remained open for 2 seconds'
-$process.Kill()
-if (!$process.WaitForExit(5000)) { throw 'GPUI test process did not stop' }
-$records += 'GPUI test process stopped by harness'
-$output = & $engine 2>&1
-if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'Servo lifecycle smoke completed') {
-    throw "Servo host failed: $output"
+try {
+    Start-Sleep -Seconds 2
+    $process.Refresh()
+    if ($process.HasExited -or !$process.MainWindowHandle) { throw 'GPUI window did not remain open' }
+    $records += 'GPUI window remained open for 2 seconds'
+    $records += "GPUI working_set_bytes=$($process.WorkingSet64)"
+} finally {
+    if (!$process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
 }
-$records += 'Servo host lifecycle exit=0'
+if (!$process.HasExited) { throw 'GPUI test process did not stop' }
+$records += 'GPUI test process stopped by harness'
+$env:AETHER_ENGINE_HOST = $engine
+try {
+    $output = & $ui --engine-smoke 2>&1
+    if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch 'launcher reached Servo host') {
+        throw "Servo host failed: $output"
+    }
+} finally {
+    Remove-Item Env:AETHER_ENGINE_HOST -ErrorAction SilentlyContinue
+}
+$records += 'GPUI launcher -> Servo host lifecycle exit=0'
+$records += "disk_free_bytes=$((Get-PSDrive -Name ((Get-Item $root).PSDrive.Name)).Free)"
 $reportPath = Join-Path $root $Report
 $dir = Split-Path -Parent $reportPath
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
