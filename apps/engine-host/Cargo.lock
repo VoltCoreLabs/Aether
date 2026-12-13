@@ -1322,6 +1322,7 @@ dependencies = [
  "browser-engine",
  "rustls",
  "servo",
+ "url",
 ]
 
 [[package]]

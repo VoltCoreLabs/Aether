@@ -10,4 +10,6 @@ form.addEventListener("submit", event => {
   document.title = "Aether: " + form.elements.query.value + " DOM ready";
 });
 form.requestSubmit();
+let ticks = 0;
+setInterval(() => { form.querySelector('label').style.color = ++ticks % 2 ? 'cyan' : 'white'; }, 500);
 </script>
