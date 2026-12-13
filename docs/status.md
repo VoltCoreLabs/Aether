@@ -1,5 +1,13 @@
 # Aether — состояние разработки
 
+## 2026-12-12 · P00.3 · IN_PROGRESS — запуск desktop
+
+В apps/desktop/Cargo.toml включён native-ui по умолчанию. В src/main.rs и
+src/window.rs обычный запуск отделён от window_smoke. Windows x64:
+cargo build --locked -p aether — PASS. Через 5 секунд окно Aether отвечало,
+CloseMainWindow завершил приложение с кодом 0. Загрузка сайтов не подключена.
+README, AGENTS и план: push после локальных проверок; merge только после CI.
+
 ## 2026-12-12 · P00.3 · IN_PROGRESS — Windows PASS, CI NOT RUN
 
 Ветка feat/p00.3-native-smoke, без push. Добавлены scripts/dev/native-build.sh,
