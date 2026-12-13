@@ -15,7 +15,16 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-exceptions = []
+exceptions = [
+    { crate = "tiny-keccak@2.0.2", allow = ["CC0-1.0"] },
+    { crate = "clipboard-win@5.5.0", allow = ["BSL-1.0"] },
+    { crate = "error-code@3.4.0", allow = ["BSL-1.0"] },
+    { crate = "webpki-root-certs@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "warn"

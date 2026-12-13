@@ -1,5 +1,12 @@
 # Aether — состояние разработки
 
+## 2026-12-13 · P00.6 · Локальные проверки пройдены, CI не подтверждён
+
+- Servo 0.9.0 совпадает с crates.io. В apps/engine-host/compat временно сохранены src и манифест webdriver 0.54.0 с crates.io (MPL-2.0): требование cookie 0.16 заменено на 0.18.3, в lock 0.18.4. В README удлинено подчёркивание заголовка Contact.
+- Адаптер rusqlite 0.38 реэкспортирует 0.41.0 с bundled и fallible_uint (libsqlite3-sys 0.39.1). 0.44 несовместима с ToSql в sea-query-rusqlite. Удалить обе подмены при переходе Servo на исправленные зависимости и повторить аудит обоих графов.
+- Windows: fmt, clippy, build, test обоих workspace прошли. cargo audit: 0 уязвимостей, 5 предупреждений UI и 8 движка. cargo deny: все четыре категории прошли, лицензии пяти зависимостей разрешены точечно, собственные непубликуемые пакеты не требуют лицензии. RustSec ignore пуст.
+- actionlint и Gitleaks прошли. Локальная команда ci-gate: failure/skipped/cancelled → 1, все success → 0. Первая передача через PowerShell добавила BOM (127); повтор без BOM. Реальный gate и матрицу проверять на последнем SHA PR до слияния.
+
 ## 2026-12-13 · P00.4 · IN_PROGRESS — локальные проверки PASS, CI ожидается
 
 Ветка build/p00.4-integration-graph. В apps/desktop добавлен диагностический
