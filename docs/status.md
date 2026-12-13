@@ -148,3 +148,7 @@ control — 0 (1052 пакета, только разрешение графа �
 - `cargo test --workspace --locked` — PASS, 3/3: нулевой ID отклоняется, значения до u64::MAX сохраняются, разные ID различимы.
 - `cargo run --locked -p aether` — PASS: `Aether 0.1.0-dev | domain smoke: TabId(1)`.
 - Linux и macOS, GPU, sandbox, упаковка, CI — NOT RUN. GPUI и Servo ещё не подключены; результат не подтверждает совместимость стека.
+
+## P00.4 · Повторяемость smoke на Windows
+
+До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.

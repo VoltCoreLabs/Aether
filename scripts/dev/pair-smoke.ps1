@@ -1,7 +1,6 @@
 param([string]$Report = 'target/pair-smoke.txt')
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-Set-Location $root
 $ui = Join-Path $root 'target/debug/aether.exe'
 $engine = Join-Path $root 'apps/engine-host/target/debug/aether-engine-host.exe'
 foreach ($file in @($ui, $engine)) {
@@ -25,6 +24,7 @@ try {
 }
 if (!$process.HasExited) { throw 'GPUI test process did not stop' }
 $records += 'GPUI test process stopped by harness'
+$previousHost = $env:AETHER_ENGINE_HOST
 $env:AETHER_ENGINE_HOST = $engine
 try {
     $output = & $ui --engine-smoke 2>&1
@@ -32,7 +32,7 @@ try {
         throw "Servo host failed: $output"
     }
 } finally {
-    Remove-Item Env:AETHER_ENGINE_HOST -ErrorAction SilentlyContinue
+    $env:AETHER_ENGINE_HOST = $previousHost
 }
 $records += 'GPUI launcher -> Servo host lifecycle exit=0'
 $records += "disk_free_bytes=$((Get-PSDrive -Name ((Get-Item $root).PSDrive.Name)).Free)"
