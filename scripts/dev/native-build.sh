@@ -21,6 +21,6 @@ cargo test --locked --workspace --all-features
 (
     cd apps/engine-host
     check_host
-    cargo build --locked --example fixture
+    cargo build --locked --example fixture --example resize
     cargo test --locked
 )

@@ -57,6 +57,10 @@ IPC, sandbox и GPU bridge NOT RUN; они относятся к дальней�
 - [ ] macOS arm64: зафиксировать SDK, deployment target, проверить Metal и sandbox на минимальной версии.
 - [ ] macOS Intel: проверить тот же сценарий отдельно и решить, оставлять ли цель экспериментальной.
 
+
+## P01.5 · Локальная проверка
+
+Windows: cargo run --locked --example resize в apps/engine-host. Три цикла WebView, девять кадров 320×180, 640×360, 480×270 при 1×, 2×, 1.5×. После двойного close нет кадра, заголовка или событий при следующем tick. Завершение с кодом 0. ShellCheck и actionlint прошли. Изменение размера из GPUI ещё не подключено. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
 ## 2026-12-13 · P00.3 · DONE; P00.4 · IN_PROGRESS
 
 PR #3 объединён merge commit b630206 без squash после CI на SHA 2895de5:
