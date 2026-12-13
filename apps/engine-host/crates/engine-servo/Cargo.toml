@@ -10,3 +10,4 @@ unsafe_code = "forbid"
 servo = "=0.9.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 browser-engine = { version = "=0.1.0-dev", path = "../browser-engine" }
+url = "2.5"

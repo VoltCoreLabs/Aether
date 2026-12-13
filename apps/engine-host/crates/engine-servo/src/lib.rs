@@ -6,14 +6,46 @@ use servo::{
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::Duration;
+#[derive(Clone)]
+struct Wake(SyncSender<()>);
+impl servo::EventLoopWaker for Wake {
+    fn clone_box(&self) -> Box<dyn servo::EventLoopWaker> {
+        Box::new(self.clone())
+    }
+    fn wake(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 #[derive(Default)]
 struct Probe {
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
+    events: RefCell<Vec<Event>>,
 }
 
+#[derive(Debug)]
+pub enum Event {
+    Title(Option<String>),
+    Url(url::Url),
+    Load(servo::LoadStatus),
+    Error(String),
+}
 impl WebViewDelegate for Probe {
+    fn notify_url_changed(&self, _: WebView, url: url::Url) {
+        self.events.borrow_mut().push(Event::Url(url));
+    }
+    fn notify_load_status_changed(&self, _: WebView, status: servo::LoadStatus) {
+        self.events.borrow_mut().push(Event::Load(status));
+    }
+    fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
+        self.events.borrow_mut().push(Event::Error(reason));
+    }
+
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
+        self.events.borrow_mut().push(Event::Title(title.clone()));
         self.title.replace(title);
     }
     fn notify_new_frame_ready(&self, _: WebView) {
@@ -21,32 +53,53 @@ impl WebViewDelegate for Probe {
     }
 }
 
+impl Engine {
+    pub fn notifier(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        move || {
+            let _ = tx.try_send(());
+        }
+    }
+    pub fn events(&self) -> Vec<Event> {
+        self.probe.events.take()
+    }
+    pub fn wait(&self, timeout: Duration) -> bool {
+        self.rx.recv_timeout(timeout).is_ok()
+    }
+}
 pub struct Engine {
+    rx: Receiver<()>,
+    tx: SyncSender<()>,
     view: Option<WebView>,
     probe: Rc<Probe>,
     context: Rc<SoftwareRenderingContext>,
     engine: servo::Servo,
 }
 
-fn start() -> servo::Servo {
+fn start(wake: Wake) -> servo::Servo {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("TLS provider");
-    ServoBuilder::default().build()
+    ServoBuilder::default()
+        .event_loop_waker(Box::new(wake))
+        .build()
 }
 
 pub fn lifecycle_smoke() {
-    start().spin_event_loop();
+    start(Wake(sync_channel(1).0)).spin_event_loop();
 }
 
 pub fn create() -> Engine {
     let context = Rc::new(SoftwareRenderingContext::new((320u32, 180u32).into()).expect("surface"));
     context.make_current().expect("current surface");
+    let (tx, rx) = sync_channel(1);
     Engine {
+        rx,
+        tx: tx.clone(),
         view: None,
         probe: Rc::default(),
         context,
-        engine: start(),
+        engine: start(Wake(tx)),
     }
 }
 
@@ -93,5 +146,21 @@ impl BrowserEngine for Engine {
 
     fn shutdown(mut self) {
         self.close();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use servo::EventLoopWaker;
+    #[test]
+    fn wake_bursts_coalesce_and_closed_receiver_is_safe() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake(tx);
+        wake.wake();
+        wake.clone_box().wake();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        wake.wake();
     }
 }
