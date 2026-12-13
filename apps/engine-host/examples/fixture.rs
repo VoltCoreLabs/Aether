@@ -1,4 +1,6 @@
 use browser_engine::BrowserEngine;
+use engine_servo::Action;
+use render_bridge::control::Control;
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
@@ -24,21 +26,50 @@ fn main() {
     });
     let mut engine = engine_servo::create();
     engine.open_local(port);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
     if stream {
         println!("AE01");
         let wake = engine.notifier();
         std::thread::spawn(move || {
-            let _ = io::stdin().read_exact(&mut [0]);
-            let _ = tx.send(());
+            let mut bytes = [0; 13];
+            let mut input = io::stdin().lock();
+            while input.read_exact(&mut bytes).is_ok() {
+                if let Some(cmd) = Control::decode(bytes) {
+                    if tx.send(Some(cmd)).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+            }
+            let _ = tx.send(None);
             wake();
         });
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut painted = false;
-    while stream || Instant::now() < deadline {
-        if rx.try_recv().is_ok() {
-            break;
+    'session: while stream || Instant::now() < deadline {
+        for _ in 0..64 {
+            let Ok(cmd) = rx.try_recv() else {
+                break;
+            };
+            match cmd {
+                None => break 'session,
+                Some(Control::Pointer(tag, x, y, d)) => {
+                    let action = match tag {
+                        b'D' => {
+                            engine.focus(true);
+                            Action::Down
+                        }
+                        b'U' => Action::Up,
+                        b'W' => Action::Wheel(d.into()),
+                        _ => Action::Move,
+                    };
+                    engine.pointer(x, y, 1., action);
+                }
+                Some(Control::Text(c)) => engine.text(&c.to_string()),
+                Some(Control::Enter) => engine.edit_key(true),
+                Some(Control::Backspace) => engine.edit_key(false),
+            }
         }
         engine.tick();
         for event in engine.events() {
