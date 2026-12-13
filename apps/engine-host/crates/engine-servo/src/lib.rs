@@ -16,11 +16,11 @@ struct Probe {
 }
 
 impl WebViewDelegate for Probe {
-    fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        self.cursor.set(Some(cursor));
-    }
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         self.title.replace(title);
+    }
+    fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
+        self.cursor.set(Some(cursor));
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.frame.set(true);
