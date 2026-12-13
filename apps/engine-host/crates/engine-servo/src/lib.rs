@@ -1,4 +1,6 @@
+mod input;
 use browser_engine::BrowserEngine;
+pub use input::Action;
 use servo::{
     DeviceIntPoint, DeviceIntRect, RenderingContext, ServoBuilder, SoftwareRenderingContext,
     WebView, WebViewBuilder, WebViewDelegate,
@@ -21,6 +23,7 @@ impl servo::EventLoopWaker for Wake {
 
 #[derive(Default)]
 struct Probe {
+    cursor: Cell<Option<servo::Cursor>>,
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
     events: RefCell<Vec<Event>>,
@@ -47,6 +50,9 @@ impl WebViewDelegate for Probe {
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         self.events.borrow_mut().push(Event::Title(title.clone()));
         self.title.replace(title);
+    }
+    fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
+        self.cursor.set(Some(cursor));
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.frame.set(true);
