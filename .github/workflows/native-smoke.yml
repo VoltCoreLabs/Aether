@@ -54,6 +54,15 @@ jobs:
             libxkbcommon-x11-dev libxmu-dev xauth xvfb
       - name: Check host and build both native examples
         run: bash scripts/dev/native-build.sh "${{ matrix.host }}"
+      - name: Verify the GPUI launcher and separate Servo host
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked -p aether
+          Push-Location apps/engine-host
+          cargo build --locked
+          Pop-Location
+          ./scripts/dev/pair-smoke.ps1
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host

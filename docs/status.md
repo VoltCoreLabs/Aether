@@ -1,5 +1,47 @@
 # Aether — состояние разработки
 
+## 2026-12-13 · P00.4 · IN_PROGRESS — локальные проверки PASS, CI ожидается
+
+Ветка build/p00.4-integration-graph. В apps/desktop добавлен диагностический
+`--engine-smoke`: приложение запускает настоящий Servo host из явного
+`AETHER_ENGINE_HOST`, требует успешный код выхода и сообщение о завершении.
+При отсутствии или неверном пути — fail closed (2/2 теста). В обычном режиме
+окно работает без запуска движка. В `pair-smoke.ps1` проверены два бинарника,
+раздельные SHA-256, окно GPUI и запуск host дочерним процессом (exit 0).
+Последний запуск: UI 29 436 416 байт, host 179 499 008 байт, UI working set
+58 990 592 байта, свободно на D: 75 215 433 728 байт. Результаты находятся
+в `target/pair-smoke.txt`; это измерение Windows x64, не бюджет всех платформ.
+Cargo tree: UI содержит gpui 0.3.0 и gpui_platform 0.3.0, host содержит
+servo 0.9.0. Конфликты FreeType/Unicode/ICU остаются разведены по двум
+lockfile; бинарники не линкуются в один адресный простор. Пути ресурсов:
+приложение берёт host только из переменной окружения, встроенный Servo
+fixture загружается из `include_str!`, сетевых ресурсов нет.
+
+`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`
+для обоих workspace — PASS (5/5 + 1/1). actionlint — PASS. Проверка актуальности
+Servo — PASS. Первое выполнение cargo test FAIL: оставшийся скрытый процесс
+держал aether.exe; остановлен конкретный процесс и повторная проверка PASS.
+Первый pair-smoke FAIL на закрытии скрытого окна через CloseMainWindow;
+harness теперь завершает тестовый процесс принудительно и не заявляет clean
+shutdown. Windows job в native-smoke.yml расширен на проверку пары.
+IPC, sandbox и GPU bridge NOT RUN; они относятся к дальнейшим задачам.
+Следующее действие: CI на PR этой ветки, затем P00.5.
+
+## 2026-12-13 · P00.3 · DONE; P00.4 · IN_PROGRESS
+
+PR #3 объединён merge commit b630206 без squash после CI на SHA 2895de5:
+Linux x64, Windows x64, macOS ARM64 и macOS Intel — все 4 native-smoke jobs PASS.
+Это сборка и тесты отдельных приложений, не интеграция Servo в окно GPUI.
+
+P00.4 выполняется локально в ветке build/p00.4-integration-graph.
+Добавлен scripts/dev/pair-smoke.ps1. После cargo build --locked в обоих
+workspace он проверил два настоящих бинарника: GPUI окно оставалось открытым
+2 секунды, host Servo завершился с exit=0. SHA-256 и размеры записаны в
+target/pair-smoke.txt. Первый запуск скрипта FAIL: CloseMainWindow для
+скрытого тестового окна не обеспечил чистое завершение; исправлено явной
+остановкой harness и честной записью результата. IPC и GPU bridge NOT RUN.
+Следующий шаг P00.4: измерить ресурсы и проверить границу/обмен между процессами.
+
 ## 2026-12-12 · P00.3 · IN_PROGRESS — запуск desktop
 
 В apps/desktop/Cargo.toml включён native-ui по умолчанию. В src/main.rs и
