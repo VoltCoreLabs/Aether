@@ -7,7 +7,7 @@ case "${1:-}" in
     *) echo "usage: $0 [--locked]" >&2; exit 2 ;;
 esac
 ui_tree=$(cargo tree --locked -p aether --features native-ui --prefix none --depth 1)
-engine_tree=$(cd apps/engine-host && cargo tree --locked --prefix none --depth 1)
+engine_tree=$(cd apps/engine-host && cargo tree -p engine-servo --locked --prefix none --depth 1)
 printf '%s\n%s\n' "$ui_tree" "$engine_tree"
 printf '%s\n' "$ui_tree" | grep -q '^gpui v'
 printf '%s\n' "$ui_tree" | grep -q '^gpui_platform v'

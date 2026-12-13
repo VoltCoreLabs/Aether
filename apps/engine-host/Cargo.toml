@@ -11,8 +11,10 @@ publish = false
 unsafe_code = "forbid"
 
 [dependencies]
-servo = "=0.9.0"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+engine-servo = { version = "=0.1.0-dev", path = "crates/engine-servo" }
+
+[dev-dependencies]
+browser-engine = { version = "=0.1.0-dev", path = "crates/browser-engine" }
 
 [patch.crates-io]
 webdriver = { path = "compat/webdriver" }
