@@ -2,7 +2,7 @@
 
 Проект нативного браузера на Rust для Windows, Linux и macOS. В планах — интерфейс на GPUI с иконками Phosphor, вертикальные вкладки и рендеринг страниц через Servo.
 
-По умолчанию приложение проверяет идентификатор вкладки и завершает работу. Отдельно доступны проверки GPUI без окна и жизненного цикла Servo без загрузки страниц.
+По умолчанию запускается окно Aether. Оно остаётся открытым, пока вы его не закроете. Отдельные [нативные проверки](docs/native-smoke.md) открывают окно GPUI и проверяют отрисовку локальной страницы в Servo. В самом окне GPUI страница пока не отображается.
 
 ## Запуск
 
@@ -12,7 +12,7 @@
 cargo run --locked -p aether
 ```
 
-Ожидаемый вывод: `Aether 0.1.0-dev | domain smoke: TabId(1)`.
+Закройте окно крестиком или Alt+F4 в Windows. Автотест `window_smoke`, в отличие от приложения, намеренно закрывает окно после кадра. Для консольной проверки без окна: `cargo run --locked -p aether --no-default-features`.
 
 ## Проверки
 
@@ -26,12 +26,12 @@ cargo test --workspace --locked
 ## Движок и UI
 
 Два независимых Cargo workspace: GPUI в корне, Servo в `apps/engine-host`.
-Запуск из корня без флагов по-прежнему проверяет только доменную модель.
+Для запуска интерфейса достаточно команды из раздела «Запуск».
 Обычный `--workspace` не охватывает движок. Для расширенной проверки:
 
 ```sh
 sh scripts/dev/check-deps.sh
-cargo run --locked -p aether --features native-ui
+cargo run --locked -p aether --example window_smoke
 (cd apps/engine-host && cargo build --locked && cargo test --locked)
 ```
 
@@ -41,6 +41,6 @@ cargo run --locked -p aether --features native-ui
 
 ## Работа с Git
 
-Одна задача — одна ветка от `main` и один PR. У каждого коммита обязателен тип, например `feat(tabs): add tab selection` или `fix(tabs): restore focus`. Push только после выполнения задачи и успешных проверок. Публикуем коммиты как есть, объединяем через merge commit без squash и rebase. Подробности — в §8 плана.
+Одна задача — одна ветка от `main` и один PR. У каждого коммита обязателен тип, например `feat(tabs): add tab selection` или `fix(tabs): restore focus`. После успешных локальных проверок публикуем ветку и открываем PR. Слияние в main — только после успешного CI на последнем коммите. Публикуем коммиты как есть, объединяем через merge commit без squash и rebase. Подробности — в §8 плана.
 
 [План](docs/plan.md) · [Результаты и следующий шаг](docs/status.md)
