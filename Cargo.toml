@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop", "crates/browser-domain"]
+members = ["apps/desktop", "crates/browser-domain", "crates/render-bridge"]
 exclude = ["apps/engine-host"]
 resolver = "3"
 
