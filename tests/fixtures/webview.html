@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Loading</title>
+<style>body { background: #121827; color: white; }</style>
+<form><label>Aether <input name="query" value="Servo"></label></form>
+<script>
+const form = document.forms[0];
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  document.title = "Aether: " + form.elements.query.value + " DOM ready";
+});
+form.requestSubmit();
+</script>
