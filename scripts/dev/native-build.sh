@@ -15,6 +15,7 @@ check_host() {
 }
 
 check_host
+bash scripts/dev/platform-report.sh "$expected"
 cargo build --locked -p aether --features native-ui --example window_smoke
 cargo test --locked --workspace --all-features
 (

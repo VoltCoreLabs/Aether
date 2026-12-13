@@ -27,6 +27,15 @@ shutdown. Windows job в native-smoke.yml расширен на проверку
 IPC, sandbox и GPU bridge NOT RUN; они относятся к дальнейшим задачам.
 Следующее действие: CI на PR этой ветки, затем P00.5.
 
+## P00.7 · Локальный список проверок платформ
+
+В native-build.sh добавлен отчёт scripts/dev/platform-report.sh. На Windows тест прошёл: x86_64-pc-windows-msvc, runtime 10.0.26300.0, неверный target отклонён. ShellCheck и fmt/clippy/build/test обоих workspace прошли. Проверенный runtime не является нижней границей поддержки. См. [матрицу](platform-support.md).
+
+- [ ] Windows x64: проверить старейший заявляемый build, GPU и sandbox.
+- [ ] Linux x64: сверить glibc и ядро на целевом дистрибутиве, повторить запуск без Xvfb с аппаратным GPU и проверить sandbox.
+- [ ] macOS arm64: зафиксировать SDK, deployment target, проверить Metal и sandbox на минимальной версии.
+- [ ] macOS Intel: проверить тот же сценарий отдельно и решить, оставлять ли цель экспериментальной.
+
 ## 2026-12-13 · P00.3 · DONE; P00.4 · IN_PROGRESS
 
 PR #3 объединён merge commit b630206 без squash после CI на SHA 2895de5:
