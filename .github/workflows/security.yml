@@ -1,0 +1,38 @@
+name: Security baseline
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+      - name: Audit UI dependency graph
+        run: cargo audit --file Cargo.lock
+      - name: Audit Servo dependency graph
+        working-directory: apps/engine-host
+        run: cargo audit --file Cargo.lock
+      - name: Check both dependency policies
+        run: |
+          cargo deny --config deny.toml check
+          cargo deny --manifest-path apps/engine-host/Cargo.toml --config deny.toml check

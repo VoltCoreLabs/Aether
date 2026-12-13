@@ -1,0 +1,13 @@
+[package]
+name = "rusqlite"
+version = "0.38.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[features]
+bundled = ["upstream/bundled"]
+fallible_uint = ["upstream/fallible_uint"]
+
+[dependencies]
+upstream = { package = "rusqlite", version = "=0.41.0" }
