@@ -1,5 +1,20 @@
 # Aether — состояние разработки
 
+## 2026-12-13 · P00.3 · DONE; P00.4 · IN_PROGRESS
+
+PR #3 объединён merge commit b630206 без squash после CI на SHA 2895de5:
+Linux x64, Windows x64, macOS ARM64 и macOS Intel — все 4 native-smoke jobs PASS.
+Это сборка и тесты отдельных приложений, не интеграция Servo в окно GPUI.
+
+P00.4 выполняется локально в ветке build/p00.4-integration-graph.
+Добавлен scripts/dev/pair-smoke.ps1. После cargo build --locked в обоих
+workspace он проверил два настоящих бинарника: GPUI окно оставалось открытым
+2 секунды, host Servo завершился с exit=0. SHA-256 и размеры записаны в
+target/pair-smoke.txt. Первый запуск скрипта FAIL: CloseMainWindow для
+скрытого тестового окна не обеспечил чистое завершение; исправлено явной
+остановкой harness и честной записью результата. IPC и GPU bridge NOT RUN.
+Следующий шаг P00.4: измерить ресурсы и проверить границу/обмен между процессами.
+
 ## 2026-12-12 · P00.3 · IN_PROGRESS — запуск desktop
 
 В apps/desktop/Cargo.toml включён native-ui по умолчанию. В src/main.rs и
