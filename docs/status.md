@@ -13,6 +13,10 @@ Windows: форма вызвала JS-обработчик, заголовок �
 - Windows: fmt, clippy, build, test обоих workspace прошли. cargo audit: 0 уязвимостей, 5 предупреждений UI и 8 движка. cargo deny: все четыре категории прошли, лицензии пяти зависимостей разрешены точечно, собственные непубликуемые пакеты не требуют лицензии. RustSec ignore пуст.
 - actionlint и Gitleaks прошли. Локальная команда ci-gate: failure/skipped/cancelled → 1, все success → 0. Первая передача через PowerShell добавила BOM (127); повтор без BOM. Реальный gate и матрицу проверять на последнем SHA PR до слияния.
 
+
+## P01.4 · Локальная проверка
+
+В apps/engine-host команда cargo run --locked --example input показала hover A, link clicked, focused, typed a, scrolled при масштабе 2. События синтетические, в настоящем WebView. Курсор вернул None. Передача пользовательского ввода из GPUI ещё не подключена. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
 ## 2026-12-13 · P00.4 · IN_PROGRESS — локальные проверки PASS, CI ожидается
 
 Ветка build/p00.4-integration-graph. В apps/desktop добавлен диагностический
