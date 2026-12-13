@@ -3,7 +3,11 @@ use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 
-use render_bridge::Packet;
+use gpui::{FocusHandle, Pixels, Point};
+use render_bridge::{Packet, control::Control};
+use std::cell::Cell;
+use std::io::Write;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(IntoElement)]
@@ -16,12 +20,14 @@ impl RenderOnce for WebContent {
 struct StartPage {
     frame: Option<Arc<gpui::RenderImage>>,
     status: String,
-    _stop: Option<std::sync::mpsc::Sender<()>>,
+    input: Option<std::sync::mpsc::SyncSender<Control>>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    focus: FocusHandle,
     tab: TabId,
 }
 
 impl Render for StartPage {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.frame.is_some() && std::env::var_os("AETHER_FRAME_TRACE").is_some() {
             window.on_next_frame(|_, _| eprintln!("WebContent presented"));
         }
@@ -34,7 +40,63 @@ impl Render for StartPage {
             .gap_3()
             .bg(rgb(0x121827))
             .text_color(rgb(0xc8f4eb))
-            .children(self.frame.clone().map(WebContent))
+            .when_some(self.frame.clone(), |root, image| {
+                let bounds = self.bounds.clone();
+                root.child(
+                    div()
+                        .relative()
+                        .w(px(320.))
+                        .h(px(180.))
+                        .track_focus(&self.focus)
+                        .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
+                            this.pointer(e.position, b'M', 0.)
+                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                                w.focus(&this.focus, cx);
+                                this.pointer(e.position, b'D', 0.);
+                            }),
+                        )
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
+                                this.pointer(e.position, b'U', 0.)
+                            }),
+                        )
+                        .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
+                            this.pointer(
+                                e.position,
+                                b'W',
+                                -f32::from(e.delta.pixel_delta(px(16.)).y),
+                            )
+                        }))
+                        .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
+                            let k = &e.keystroke;
+                            if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
+                                return;
+                            }
+                            match k.key.as_str() {
+                                "enter" => this.send(Control::Enter),
+                                "backspace" => this.send(Control::Backspace),
+                                "space" => this.send(Control::Text(' ')),
+                                _ => {
+                                    if let Some(chars) = &k.key_char {
+                                        for c in chars.chars() {
+                                            this.send(Control::Text(c));
+                                        }
+                                    }
+                                }
+                            }
+                        }))
+                        .child(WebContent(image))
+                        .child(
+                            gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+            })
             .child(self.status.clone())
             .child(div().text_size(px(48.)).child("Aether"))
             .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
@@ -73,19 +135,38 @@ pub fn run(tab: TabId) {
 }
 
 impl StartPage {
+    fn send(&self, c: Control) {
+        if let Some(tx) = &self.input {
+            let _ = tx.try_send(c);
+        }
+    }
+    fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
+        let bounds = self.bounds.get();
+        if bounds.contains(&pos) {
+            let offset = pos - bounds.origin;
+            self.send(Control::Pointer(
+                tag,
+                f32::from(offset.x),
+                f32::from(offset.y),
+                delta,
+            ));
+        }
+    }
     fn new(tab: TabId, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             tab,
             frame: None,
             status: String::new(),
-            _stop: None,
+            input: None,
+            bounds: Rc::default(),
+            focus: cx.focus_handle(),
         };
         let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
             return page;
         };
         let (tx, rx) = async_channel::bounded(2);
-        let (stop, closed) = std::sync::mpsc::channel::<()>();
-        page._stop = Some(stop);
+        let (stop, closed) = std::sync::mpsc::sync_channel::<Control>(128);
+        page.input = Some(stop);
         std::thread::spawn(move || {
             use std::process::{Command, Stdio};
             let Ok(mut child) = Command::new(path)
@@ -106,12 +187,15 @@ impl StartPage {
                     }
                 }
             });
-            while closed
-                .recv_timeout(std::time::Duration::from_secs(1))
-                .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
+            while let Ok(cmd) = closed.recv() {
+                if child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(&cmd.encode())
+                    .is_err()
+                {
+                    break;
                 }
             }
             drop(child.stdin.take());

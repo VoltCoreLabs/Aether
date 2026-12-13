@@ -1,3 +1,4 @@
+pub mod control;
 use std::io::{self, BufRead, Read};
 pub enum Packet {
     Frame(Vec<u8>),

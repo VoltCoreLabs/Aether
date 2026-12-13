@@ -63,6 +63,15 @@ impl Engine {
             )));
         }
     }
+    pub fn edit_key(&self, enter: bool) {
+        let key = Key::Named(if enter {
+            servo::NamedKey::Enter
+        } else {
+            servo::NamedKey::Backspace
+        });
+        self.key(key.clone(), true);
+        self.key(key, false);
+    }
     pub fn text(&self, text: &str) {
         for c in text.chars() {
             let key = Key::Character(c.to_string());

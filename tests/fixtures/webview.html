@@ -1,9 +1,14 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Loading</title>
-<style>body { background: #121827; color: white; }</style>
+<style>body { min-height: 1600px; background: #121827; color: white; }</style>
 <form><label>Aether <input name="query" value="Servo"></label></form>
+<a style="color:white" href="#more">More</a><p style="margin-top:240px" id="more">Aether</p>
 <script>
+document.querySelector("input").oninput=e=>document.title="Input: "+e.target.value;
+onscroll=()=>document.title="Scroll: "+scrollY;
+onwheel=e=>{document.title="Wheel: "+e.deltaY;scrollBy(0,-e.deltaY);};
+
 const form = document.forms[0];
 form.addEventListener("submit", event => {
   event.preventDefault();
