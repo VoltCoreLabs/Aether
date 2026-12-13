@@ -2,7 +2,7 @@
 
 Проект нативного браузера на Rust для Windows, Linux и macOS. В планах — интерфейс на GPUI с иконками Phosphor, вертикальные вкладки и рендеринг страниц через Servo.
 
-По умолчанию запускается окно Aether. Оно остаётся открытым, пока вы его не закроете. Отдельные [нативные проверки](docs/native-smoke.md) открывают окно GPUI и проверяют отрисовку локальной страницы в Servo. В самом окне GPUI страница пока не отображается.
+По умолчанию запускается окно Aether. Оно остаётся открытым, пока вы его не закроете. Отдельные [нативные проверки](docs/native-smoke.md) открывают окно GPUI и проверяют отрисовку локальной страницы в Servo. Для вывода страницы в GPUI задайте AETHER_WEBVIEW, как показано ниже.
 
 ## Запуск
 
@@ -50,3 +50,36 @@ cargo run --locked -p aether --example window_smoke
 Одна задача — одна ветка от `main` и один PR. У каждого коммита обязателен тип, например `feat(tabs): add tab selection` или `fix(tabs): restore focus`. После успешных локальных проверок публикуем ветку и открываем PR. Слияние в main — только после успешного CI на последнем коммите. Публикуем коммиты как есть, объединяем через merge commit без squash и rebase. Подробности — в §8 плана.
 
 [План](docs/plan.md) · [Результаты и следующий шаг](docs/status.md)
+
+### Живая страница Servo в GPUI (Windows, PowerShell)
+
+Из корня проекта после установки нативных зависимостей:
+
+```powershell
+$env:CARGO_PROFILE_DEV_DEBUG = "0"
+Push-Location apps/engine-host
+cargo build --locked --example fixture
+Pop-Location
+$env:AETHER_WEBVIEW = (Resolve-Path apps/engine-host/target/debug/examples/fixture.exe).Path
+$env:AETHER_FRAME_TRACE = "1"
+cargo run --locked -p aether
+```
+
+В окне должна появиться форма с полем Servo. Цвет надписи Aether меняется каждые полсекунды.
+Щёлкните в поле, введите букву и прокрутите страницу. Закройте окно крестиком.
+Чтобы вернуться к обычному стартовому экрану, выполните
+`Remove-Item Env:AETHER_WEBVIEW, Env:AETHER_FRAME_TRACE -ErrorAction SilentlyContinue`.
+Используйте только собственную сборку: переменная задаёт путь к исполняемому файлу.
+
+### Проверка кадров и ресурсов P01.6
+
+После сборки fixture запустите из корня `py -3 -B scripts/dev/evidence.py`.
+На Linux с Xvfb: `LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a python3 -B scripts/dev/evidence.py`.
+Скрипт копирует только исполняемый файл во временный каталог, проверяет загрузку
+встроенной HTTP-страницы, JS, цвет фона CSS и получение двух разных кадров.
+PNG сохраняются в `target/servo-evidence`. В Linux CI они и engine.log доступны
+в артефакте servo-evidence-x86_64-unknown-linux-gnu в течение семи дней.
+
+Это кадры Servo, а не снимки окна GPUI. Размер потока фиксирован (320×180).
+Проверка использует системные библиотеки и шрифты; она не заменяет тест
+установщика, аппаратного GPU или физической клавиатуры и мыши.
