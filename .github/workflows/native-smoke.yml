@@ -65,6 +65,9 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked -p aether
+          $ico=(Get-ChildItem target/debug/build -Recurse -Filter aether.ico | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+          python scripts/dev/test-windows-icon.py target/debug/aether.exe $ico
+          if ($LASTEXITCODE) { exit 1 }
           Push-Location apps/engine-host
           cargo build --locked
           Pop-Location
