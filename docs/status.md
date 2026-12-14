@@ -135,7 +135,18 @@ IPC, sandbox и GPU bridge NOT RUN; они относятся к дальней�
 
 ## P00.7 · Локальный список проверок платформ
 
-В native-build.sh добавлен отчёт scripts/dev/platform-report.sh. На Windows тест прошёл: x86_64-pc-windows-msvc, runtime 10.0.26300.0, неверный target отклонён. ShellCheck и fmt/clippy/build/test обоих workspace прошли. Проверенный runtime не является нижней границей поддержки. См. [матрицу](platform-support.md).
+Отчёт `scripts/dev/platform-report.sh` и его тест проходят на Windows
+(`x86_64-pc-windows-msvc`, runtime 10.0.26300.0; проверка неверного target
+отклонена) и Linux (`x86_64-unknown-linux-gnu`, Arch rolling, glibc 2.44,
+kernel 7.3.7; `minimum=unverified`). Последняя полная native matrix в
+[Actions run 49153573940](https://github.com/VoltCoreLabs/Aether/actions/runs/49153573940)
+на SHA `7bf55576fb0ebabc7a5b898d4d000d4996398ff1` прошла для всех четырёх
+targets. Обновлена [матрица](platform-support.md). CI runner и локальные версии
+не задают minimum supported OS/runtime.
+
+Проверки `bash scripts/dev/test-platform-report.sh`, отчёт для Linux и
+`git diff --check` — PASS. Остались проверки минимальных версий, аппаратной
+графики и sandbox для Windows/Linux/macOS; по Intel macOS нужно принять решение.
 
 - [ ] Windows x64: проверить старейший заявляемый build, GPU и sandbox.
 - [ ] Linux x64: сверить glibc и ядро на целевом дистрибутиве, повторить запуск без Xvfb с аппаратным GPU и проверить sandbox.
