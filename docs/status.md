@@ -127,6 +127,10 @@ IPC и передача кадров отсутствуют.
 Windows: форма вызвала JS-обработчик, заголовок изменился, проверены цвет фона CSS и неоднородность кадра. После close заголовок и кадр отсутствуют. Вывод: Aether: Servo DOM ready; 320x180 non-uniform frame; shutdown complete (код 0). Предупреждение surfman о выборе GPU; аппаратный GPU не проверен. Оба workspace: fmt, clippy, build, test прошли; cargo deny движка прошёл. Временный polling только для примера; вывод кадра в окно GPUI ещё не реализован.
 
 
+## P02.4 · IN_PROGRESS · Windows x64
+
+В CPU-пути исключена промежуточная копия RGBA (14 745 600 байт на QHD-кадр). cargo test --locked --example fixture проверяет формат и границы, evidence.py получил два разных кадра. Это не GPU zero-copy. fmt, clippy, build, test обоих workspace прошли.
+
 ## P01.3 · Локальная проверка
 
 Требуется #11: AETHER_WEBVIEW задаёт абсолютный путь к fixture.exe, AETHER_FRAME_TRACE=1 включает диагностику. Получены 11 кадров по 230400 байт за 5 с, проверены размеры и перестановка каналов. В скрытом окне callback показа не получен, нужна проверка на экране. fmt, clippy, build, test обоих workspace прошли. CI ожидается.

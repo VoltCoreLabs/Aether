@@ -15,12 +15,21 @@ fn packet(tag: u8, data: &[u8]) -> io::Result<()> {
     out.write_all(data)?;
     out.flush()
 }
-fn frame_packet(width: u32, height: u32, frame: &[u8]) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(8 + frame.len());
-    payload.extend_from_slice(&width.to_le_bytes());
-    payload.extend_from_slice(&height.to_le_bytes());
-    payload.extend_from_slice(frame);
-    packet(b'F', &payload)
+fn write_frame(out: &mut impl Write, width: u32, height: u32, frame: &[u8]) -> io::Result<()> {
+    if !(1..=4096).contains(&width)
+        || !(1..=4096).contains(&height)
+        || frame.len() != (width * height * 4) as usize
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut header = [0; 13];
+    header[0] = b'F';
+    header[1..5].copy_from_slice(&(8 + frame.len() as u32).to_le_bytes());
+    header[5..9].copy_from_slice(&width.to_le_bytes());
+    header[9..].copy_from_slice(&height.to_le_bytes());
+    out.write_all(&header)?;
+    out.write_all(frame)?;
+    out.flush()
 }
 fn main() {
     let stream = std::env::args().nth(1).as_deref() == Some("--stream");
@@ -100,7 +109,7 @@ fn main() {
             }
         }
         if let Some(frame) = engine.take_frame() {
-            if stream && frame_packet(size.0, size.1, &frame).is_err() {
+            if stream && write_frame(&mut io::stdout().lock(), size.0, size.1, &frame).is_err() {
                 break;
             }
             let background = frame
@@ -133,4 +142,26 @@ fn main() {
         "fixture timeout: title={:?}, painted={painted}",
         engine.title()
     );
+}
+#[test]
+fn frame_wire_format_and_bounds() {
+    let mut bytes = Vec::new();
+    for (w, h) in [(0, 1), (4097, 1), (1, 2)] {
+        assert!(write_frame(&mut bytes, w, h, &[1, 2, 3, 4]).is_err());
+    }
+    assert!(bytes.is_empty());
+    write_frame(&mut bytes, 1, 1, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(
+        bytes,
+        [b'F', 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4]
+    );
+    let render_bridge::Packet::Frame {
+        width,
+        height,
+        rgba,
+    } = render_bridge::read_packet(&mut bytes.as_slice()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((width, height, rgba), (1, 1, vec![3, 2, 1, 4]));
 }
