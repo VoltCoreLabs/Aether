@@ -2,10 +2,36 @@ import struct
 import unittest
 import zlib
 
-from evidence import png
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from evidence import capture, png
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_duplicate_and_resize_are_not_animation(self):
+        def packet(tag, payload):
+            return struct.pack("<cI", tag, len(payload)) + payload
+
+        def frame(w, h, value):
+            pixels = bytes((18, 24, 39, 255)) * (w * h - 1) + bytes([value] * 4)
+            return packet(b"F", struct.pack("<II", w, h) + pixels)
+
+        start = (b"AE01\n" + packet(b"E", b"Aether: Servo DOM ready")
+                 + packet(b"E", b"Load(Complete)"))
+        for w, h in [(320, 180), (640, 360)]:
+            with self.subTest(width=w), TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                original = frame(w, h, 1)
+                resized = frame(w * 2, h, 1)
+                stream = start + original * 2 + resized + frame(w * 2, h, 2)
+                capture(BytesIO(stream), out)
+                for name, value in [("first", 1), ("changed", 2)]:
+                    expected = frame(w * 2, h, value)[13:]
+                    self.assertEqual((out / (name + ".png")).read_bytes(),
+                                     png(expected, w * 2, h))
+
     def test_bad_size(self):
         for size in (0, 127, 129):
             with self.assertRaises(ValueError):

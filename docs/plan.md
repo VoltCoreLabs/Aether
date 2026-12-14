@@ -610,6 +610,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 **Критерий G2:** стабильный интерактивный render path на обязательных платформах, измеренные бюджеты и известные ограничения; split из двух живых страниц, no unbounded frame queue. Если G2 не выполнен, не вкладывать месяцы в production UI поверх непроверенной интеграции.
 
+**Проверка P02.6:** CI сравнивает пиксели двух кадров одного размера. При resize отсчёт начинается заново; дубли не считаются анимацией.
+
 ### P03 — Browser Core и навигация
 
 - [ ] **P03.1** Domain IDs и модели Tab/Profile/Workspace/Window; invariants, reducer, command/event contract, typed errors. Unit/property tests.

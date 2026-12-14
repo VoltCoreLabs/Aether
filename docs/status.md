@@ -153,6 +153,10 @@ Windows: форма вызвала JS-обработчик, заголовок �
 root, fixture check и input example прошли. Физические действия мышью и
 клавиатурой в окне GPUI ещё не наблюдались, поэтому P01.4 остаётся открытой.
 
+## P02.6 · IN_PROGRESS · Windows x64
+
+Тесты evidence.py воспроизвели ложное распознавание смены кадра и фиксированный порог 320×180. После исправления прошли три теста и два запуска Servo с разными PNG и Clean shutdown. fmt, clippy, build, test обоих workspace прошли.
+
 ## P01.6 · Локальная проверка
 
 Windows: из временной папки с одной копией fixture.exe получены Load(Complete), два разных PNG 320×180 и Clean shutdown; PNG повторно открыты через System.Drawing.
