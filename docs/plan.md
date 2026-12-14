@@ -603,6 +603,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 - [ ] **P02.1** Измерить CPU readback: 720p/1080p/QHD, frame time, copy bandwidth, CPU/GPU usage, input latency; задокументировать reference machines и baseline.
 - [ ] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
+  - ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован.
 - [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline.
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
 - [ ] **P02.5** Multi-WebView: две/четыре поверхности, правильные boundaries/focus, inactive views не рендерятся без нужды. Handle context loss/resize, HiDPI, fullscreen, monitor switch, clip, overlays.
