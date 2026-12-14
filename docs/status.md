@@ -304,6 +304,10 @@ cargo clippy --all-targets --locked -- -D warnings и cargo test --locked
 4. Linux, macOS и нативная CI-матрица NOT RUN. Нет подтверждения передачи кадров
    между процессами. P00.3 не публиковать до завершения проверок.
 
+## P02.3 · IN_PROGRESS · DXGI
+
+Windows x64, RTX 5070: tools/gpu-probe/test.ps1 и три повтора interop.exe прошли. Проверены два процесса, смена цветов и размеров. Реальные Servo и GPUI ещё не подключены. Оба Rust workspace прошли fmt, clippy, build, test.
+
 ## 2026-12-12 · P00.2 · DONE
 
 Windows x86_64-pc-windows-msvc. Изменены конфигурации Cargo, оба lockfile,

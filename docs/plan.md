@@ -608,6 +608,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P02.5** Multi-WebView: две/четыре поверхности, правильные boundaries/focus, inactive views не рендерятся без нужды. Handle context loss/resize, HiDPI, fullscreen, monitor switch, clip, overlays.
 - [ ] **P02.6** Render stress/soak и CI test tiers. Создать documented hardware check procedure, performance report и architecture review. Зафиксировать go/no-go для GPUI + Servo на каждой ОС.
 
+P02.3: [аппаратный тест обмена текстурами](../tools/gpu-probe/README.md) прошёл на Windows. В браузере сохраняется CPU-передача.
+
 **Критерий G2:** стабильный интерактивный render path на обязательных платформах, измеренные бюджеты и известные ограничения; split из двух живых страниц, no unbounded frame queue. Если G2 не выполнен, не вкладывать месяцы в production UI поверх непроверенной интеграции.
 
 ### P03 — Browser Core и навигация
