@@ -576,7 +576,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P00.6** Создать CI `ci.yml`: format, clippy, unit test, actionlint, matrix native baseline, stable ci-gate. Добавить security baseline, Gitleaks/deny/audit с проверенной политикой. Скрипты/xtask bootstrap для ОС по фактическим командам. Проверить failed job и gate. Подготовить инструкции владельцу для GitHub remote/rulesets/secrets; не создавать remote без разрешения.
   - Матрица, аудит и ci-gate работают. Осталось подтвердить блокировку слияния при сбое в Actions, проверить bootstrap и инструкции владельцу.
 - [ ] **P00.7** Зафиксировать platform matrix, minimum OS/runtime и критерии обязательных/experimental targets. Создать GitHub issues/milestones при наличии разрешения, либо локальный backlog в status.md.
-  - Матрица и локальный список проверок готовы. Минимальные версии ОС и runtime ещё не установлены.
+  - Матрица обновлена по Actions run 49153573940 (все четыре native targets PASS) и локальным Windows/Linux отчётам. Минимальные версии ОС/runtime, аппаратная графика и sandbox ещё не проверены; список оставшихся проверок — в status.md и platform-support.md.
 
 **Критерий:** чистый checkout воспроизводимо собирает минимальное приложение; pinned revisions; upstream samples запущены/ограничения явно задокументированы; CI с настоящим тестом и корректным failure gate; нет фиктивных результатов. Если CI remote ещё отсутствует, статус соответствующей части BLOCKED до первого реального run.
 
