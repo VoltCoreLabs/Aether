@@ -592,7 +592,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
   - Servo cursor events передаются в GPUI CursorStyle; GPUI focus/blur преобразуются в команды Servo. Link click, text input, scroll/JS mutation и scale проверены в настоящем WebView через тестовый канал. Осталось проверить физический ввод в окне GPUI.
 - [x] **P01.5** Resize/repaint, окно, basic HiDPI, clean shutdown и no dangling callbacks. Тест многократного open/close.
   - Локально на Linux x86_64 проверена связка GPUI → Servo: кадр изменился с 320×180 на размер WebContent 627×731; отдельный smoke передал масштабы 1×, 2× и 1.5× в трёх циклах open/close. Servo host вернул кадры 640×360 и 320×180 по командам изменения размера.
-- [ ] **P01.6** Добавить native CI engine smoke и fixture server, артефакты логов/screenshots, проверку package resources на уровне dev build. Записать воспроизводимый demo и ограничения.
+- [x] **P01.6** Добавить native CI engine smoke и fixture server, артефакты логов/screenshots, проверку package resources на уровне dev build. Записать воспроизводимый demo и ограничения.
+  - Проверено в [Actions run 49223557992](https://github.com/VoltCoreLabs/Aether/actions/runs/49223557992): staged fixture без дерева исходников, локальная страница, два разных PNG, чистое завершение; артефакт с engine.log и PNG сохранён. Demo и ограничения записаны в README.
   - В [#16](https://github.com/VoltCoreLabs/Aether/pull/16) локально проверены два PNG и запуск вне дерева исходников. Осталось проверить артефакты Linux CI и слияние.
 
 **Критерий G1:** окно GPUI показывает живой локальный сайт через Servo, навигация/клики/прокрутка/ввод/resize работают, процесс завершается чисто; smoke автоматизирован. Внешний browsing не считается безопасным до G3.

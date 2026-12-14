@@ -112,7 +112,16 @@ root, fixture check и input example прошли. Физические дейс
 
 ## P01.6 · Локальная проверка
 
-Windows: из временной папки с одной копией fixture.exe получены Load(Complete), два разных PNG 320×180 и Clean shutdown. PNG повторно открыты через System.Drawing. Два теста кодирования и actionlint прошли. Проверена dev-сборка, не установочный пакет. Инструкция в README. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
+Windows: из временной папки с одной копией fixture.exe получены Load(Complete), два разных PNG 320×180 и Clean shutdown; PNG повторно открыты через System.Drawing.
+
+Linux CI: [run 49223557992](https://github.com/VoltCoreLabs/Aether/actions/runs/49223557992)
+на SHA `382f1d6169e3b5ed37e1c746a87476047ae4c1a8` завершился success на всех
+четырёх native targets, lint, security и ci-gate. В артефакте
+`servo-evidence-x86_64-unknown-linux-gnu` скачаны и проверены `first.png`,
+`changed.png` (оба 320×180 RGBA) и `engine.log`: fixture скопирован во временный
+каталог без дерева исходников, зафиксированы Load(Complete), две разные суммы
+SHA-256 и Clean shutdown. Dev resource check пройден; установочный пакет не
+проверялся. Demo и ограничения записаны в README.
 ## 2026-12-13 · P00.4 · IN_PROGRESS — локальные проверки PASS, CI ожидается
 
 Ветка build/p00.4-integration-graph. В apps/desktop добавлен диагностический
