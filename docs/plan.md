@@ -574,7 +574,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P00.5** Создать threat model v0 и ADR-002 engine ownership/event loop/process topology; выяснить фактическую доступность sandbox и API isolation для каждой ОС. Отдельно отметить разницу локального POC и production.
   - Есть ADR-002 и модель угроз. Осталось проверить sandbox и изоляцию API на Windows, Linux и macOS.
 - [ ] **P00.6** Создать CI `ci.yml`: format, clippy, unit test, actionlint, matrix native baseline, stable ci-gate. Добавить security baseline, Gitleaks/deny/audit с проверенной политикой. Скрипты/xtask bootstrap для ОС по фактическим командам. Проверить failed job и gate. Подготовить инструкции владельцу для GitHub remote/rulesets/secrets; не создавать remote без разрешения.
-  - Матрица, аудит и ci-gate работают. Осталось подтвердить блокировку слияния при сбое в Actions, проверить bootstrap и инструкции владельцу.
+  - P00.6: `ci-gate.sh` проверяет native/security/lint; локальный тест покрывает success/failure/skipped/cancelled/unknown и неверное число аргументов. В `ci.yml` добавлен workflow_dispatch probe, который пропускает обычные jobs, намеренно проваливает один required job и должен провалить gate. Probe ещё не запускался. Осталось записать фактический run, подготовить bootstrap инструкции по системным зависимостям и проверить настройки владельца.
 - [ ] **P00.7** Зафиксировать platform matrix, minimum OS/runtime и критерии обязательных/experimental targets. Создать GitHub issues/milestones при наличии разрешения, либо локальный backlog в status.md.
   - Матрица и локальный список проверок готовы. Минимальные версии ОС и runtime ещё не установлены.
 

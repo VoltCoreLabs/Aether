@@ -1,5 +1,27 @@
 # Aether — состояние разработки
 
+## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
+
+В `ci.yml` gate теперь вызывает `scripts/dev/ci-gate.sh` и требует ровно
+`success` для native, security и lint. Добавлены тесты для failure, skipped,
+cancelled, неизвестного статуса и неверного числа аргументов; lint job запускает
+эти тесты до публикации результатов. Checkout gate job использует pinned SHA.
+
+- Сначала regression test завершился ожидаемой ошибкой: `ci-gate.sh` ещё не
+  существовал. После реализации `sh scripts/dev/test-ci-gate.sh` — PASS;
+  `sh scripts/dev/ci-gate.sh success success success` — PASS.
+- `sh -n scripts/dev/ci-gate.sh scripts/dev/test-ci-gate.sh`, actionlint 1.7.12
+  и `git diff --check` — PASS.
+- NOT RUN: намеренно проваленный required job в GitHub Actions, bootstrap
+  зависимостей чистых ОС и проверка владельцем rulesets/secrets. Поэтому P00.6
+  остаётся незавершённой; CI не сливать при красном или отсутствующем gate.
+
+В `ci.yml` добавлен manual `probe_required_job_failure`: при явном запуске он
+пропускает обычные тяжёлые jobs, запускает преднамеренно неуспешный required-job
+и оставляет `ci-gate` проверять полученные статусы. Этот run нужен только для
+проверки реакции gate и не является обычным PR check. На момент этой записи он
+ещё не запускался.
+
 ## Сверка плана с main · 4e763de
 
 - DONE: P00.4, P01.1, P01.3. В видимом окне Windows x64 подтверждены повторные WebContent presented. Это дополняет прежнюю проверку скрытого окна.

@@ -2,16 +2,25 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      probe_required_job_failure:
+        description: Intentionally fail a required job to verify ci-gate
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   native:
+    if: github.event_name != 'workflow_dispatch' || inputs.probe_required_job_failure != true
     uses: ./.github/workflows/native-smoke.yml
   security:
+    if: github.event_name != 'workflow_dispatch' || inputs.probe_required_job_failure != true
     uses: ./.github/workflows/security.yml
   lint:
+    if: github.event_name != 'workflow_dispatch' || inputs.probe_required_job_failure != true
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -30,16 +39,27 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/actionlint"
           "$RUNNER_TEMP/gitleaks" git --redact
+      - name: Test CI gate result handling
+        run: sh scripts/dev/test-ci-gate.sh
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path apps/engine-host/Cargo.toml --all -- --check
-  ci-gate:
-    if: always()
-    needs: [native, security, lint]
+  gate-probe:
+    if: github.event_name == 'workflow_dispatch' && inputs.probe_required_job_failure == true
     runs-on: ubuntu-24.04
     steps:
+      - name: Deliberately fail the required-job probe
+        run: exit 1
+  ci-gate:
+    if: always()
+    needs: [native, security, lint, gate-probe]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Require all checks to succeed
         env:
           NATIVE: ${{ needs.native.result }}
           SECURITY: ${{ needs.security.result }}
           LINT: ${{ needs.lint.result }}
-        run: test "$NATIVE:$SECURITY:$LINT" = success:success:success
+        run: sh scripts/dev/ci-gate.sh "$NATIVE" "$SECURITY" "$LINT"
