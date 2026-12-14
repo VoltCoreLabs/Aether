@@ -607,6 +607,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
 - [ ] **P02.5** Multi-WebView: две/четыре поверхности, правильные boundaries/focus, inactive views не рендерятся без нужды. Handle context loss/resize, HiDPI, fullscreen, monitor switch, clip, overlays.
 - [ ] **P02.6** Render stress/soak и CI test tiers. Создать documented hardware check procedure, performance report и architecture review. Зафиксировать go/no-go для GPUI + Servo на каждой ОС.
+  - Проверены 30 циклов открытия, изменения размера и закрытия Servo на Windows. Для длительного прогона: resize --cycles N (1–1000), по умолчанию 3.
 
 **Критерий G2:** стабильный интерактивный render path на обязательных платформах, измеренные бюджеты и известные ограничения; split из двух живых страниц, no unbounded frame queue. Если G2 не выполнен, не вкладывать месяцы в production UI поверх непроверенной интеграции.
 
