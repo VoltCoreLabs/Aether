@@ -148,6 +148,7 @@ pub fn run(tab: TabId) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             icon: Some(Arc::new(icon)),
+            app_id: Some("com.voltcorelabs.aether".into()),
             ..Default::default()
         };
         let open = cx.open_window(options, move |window, cx| {
