@@ -1,5 +1,3 @@
-# Aether — состояние разработки
-
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
 В `ci.yml` gate теперь вызывает `scripts/dev/ci-gate.sh` и требует ровно
@@ -22,6 +20,31 @@ cancelled, неизвестного статуса и неверного чис�
 пропускает обычные тяжёлые jobs, запускает преднамеренно неуспешный required-job
 и оставляет `ci-gate` проверять полученные статусы. Этот run нужен только для
 проверки реакции gate и не является обычным PR check; выше записан результат.
+
+## 2026-12-14 · P01.5 · DONE — локальные проверки Linux x86_64
+
+В `feat/p01.5-gpui-resize` GPUI теперь измеряет область WebContent, переводит
+размер в физические пиксели с учетом `Window::scale_factor()` и передаёт Servo
+команду Resize. Servo host возвращает кадры с явными width/height; GPUI создаёт
+изображение фактического размера. Команды и кадры ограничены 4096×4096, а
+неверные размеры кадра отклоняются до выделения буфера пикселей.
+
+- `cargo run --locked --example resize` в apps/engine-host — PASS: три цикла,
+  девять кадров 320×180 / 640×360 / 480×270 при масштабах 1× / 2× / 1.5×,
+  clean shutdown и отсутствие событий после close.
+- `python3 -B scripts/dev/webview-smoke.py` — PASS: Servo получил запросы
+  640×360 и 320×180, затем прошли клик, ввод текста и прокрутка.
+- Живое окно GPUI на Wayland: после стартового кадра 320×180 получены и
+  показаны повторные кадры 627×731, что соответствует измеренной области окна.
+- `python3 -B scripts/dev/evidence.py` — PASS: staged fixture отдал два PNG
+  320×180; завершение Servo с кодом 0.
+- README проверки root workspace: fmt, clippy, build, test — PASS (10 тестов).
+  apps/engine-host: fmt, clippy, build, test — PASS (2 integration tests).
+  `cargo run --locked -p aether --example window_smoke` — PASS.
+- `sh scripts/dev/check-deps.sh` — PASS, Servo 0.9.0 совпадает с crates.io.
+
+Физический GPU не проверялся. Linux, x86_64; Windows/macOS CI для этого SHA
+ещё ожидает запуска. Следом закрыть недостающие проверки P01.2/P01.4 и P01.6.
 
 ## Сверка плана с main · 4e763de
 
