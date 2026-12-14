@@ -14,7 +14,7 @@ use std::sync::Arc;
 struct WebContent(Arc<gpui::RenderImage>);
 impl RenderOnce for WebContent {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        gpui::img(self.0).w(px(320.)).h(px(180.))
+        gpui::img(self.0).size_full()
     }
 }
 struct StartPage {
@@ -22,6 +22,8 @@ struct StartPage {
     status: String,
     input: Option<std::sync::mpsc::SyncSender<Control>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_size: Rc<Cell<(u32, u32, u32)>>,
+    scale: Rc<Cell<f32>>,
     focus: FocusHandle,
     tab: TabId,
 }
@@ -42,11 +44,15 @@ impl Render for StartPage {
             .text_color(rgb(0xc8f4eb))
             .when_some(self.frame.clone(), |root, image| {
                 let bounds = self.bounds.clone();
+                let last_size = self.last_size.clone();
+                let resize = self.input.clone();
+                let scale = self.scale.clone();
                 root.child(
                     div()
                         .relative()
-                        .w(px(320.))
-                        .h(px(180.))
+                        .flex_1()
+                        .w_full()
+                        .h_full()
                         .track_focus(&self.focus)
                         .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
                             this.pointer(e.position, b'M', 0.)
@@ -91,9 +97,28 @@ impl Render for StartPage {
                         }))
                         .child(WebContent(image))
                         .child(
-                            gpui::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                                .absolute()
-                                .inset_0(),
+                            gpui::canvas(
+                                move |b, window, _| {
+                                    bounds.set(b);
+                                    let factor = window.scale_factor();
+                                    scale.set(factor);
+                                    let width = (f32::from(b.size.width) * factor).round() as u32;
+                                    let height = (f32::from(b.size.height) * factor).round() as u32;
+                                    if width > 0
+                                        && height > 0
+                                        && width <= 4096
+                                        && height <= 4096
+                                        && last_size.replace((width, height, factor.to_bits()))
+                                            != (width, height, factor.to_bits())
+                                        && let Some(tx) = &resize
+                                    {
+                                        let _ = tx.try_send(Control::Resize(width, height, factor));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
                         ),
                 )
             })
@@ -146,9 +171,9 @@ impl StartPage {
             let offset = pos - bounds.origin;
             self.send(Control::Pointer(
                 tag,
-                f32::from(offset.x),
-                f32::from(offset.y),
-                delta,
+                f32::from(offset.x) * self.scale.get(),
+                f32::from(offset.y) * self.scale.get(),
+                delta * self.scale.get(),
             ));
         }
     }
@@ -159,6 +184,8 @@ impl StartPage {
             status: String::new(),
             input: None,
             bounds: Rc::default(),
+            last_size: Rc::new(Cell::new((0, 0, 0))),
+            scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
         };
         let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
@@ -217,11 +244,19 @@ impl StartPage {
                     .update(cx, |this, cx| {
                         match packet {
                             Packet::Event(s) => this.status = s,
-                            Packet::Frame(data) => {
+                            Packet::Frame {
+                                width,
+                                height,
+                                rgba,
+                            } => {
                                 if std::env::var_os("AETHER_FRAME_TRACE").is_some() {
-                                    eprintln!("WebContent received {}", data.len());
+                                    eprintln!(
+                                        "WebContent received {width}x{height} frame ({} bytes)",
+                                        rgba.len()
+                                    );
                                 }
-                                let buffer = image::RgbaImage::from_raw(320, 180, data).unwrap();
+                                let buffer =
+                                    image::RgbaImage::from_raw(width, height, rgba).unwrap();
                                 let img = gpui::RenderImage::new(vec![image::Frame::new(buffer)]);
                                 if let Some(old) = this.frame.replace(Arc::new(img)) {
                                     cx.drop_image(old, None);

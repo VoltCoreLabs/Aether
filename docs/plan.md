@@ -590,8 +590,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
   - Проверено: два разных кадра Servo, в видимом окне Windows получены повторные WebContent presented. Поток пока 320×180.
 - [ ] **P01.4** Input router: mouse move/down/up, scroll, keyboard, text, focus, cursor. Тест local link click, text input, scroll/JS mutation. Координаты и scale factor.
   - Клик, ввод и прокрутка проверены через канал управления. Осталось подтвердить курсор и физический ввод в окне GPUI.
-- [ ] **P01.5** Resize/repaint, окно, basic HiDPI, clean shutdown и no dangling callbacks. Тест многократного open/close.
-  - В [#15](https://github.com/VoltCoreLabs/Aether/pull/15) проверены три цикла WebView и три масштаба. Осталось связать размер окна GPUI с поверхностью Servo.
+- [x] **P01.5** Resize/repaint, окно, basic HiDPI, clean shutdown и no dangling callbacks. Тест многократного open/close.
+  - Локально на Linux x86_64 проверена связка GPUI → Servo: кадр изменился с 320×180 на размер WebContent 627×731; отдельный smoke передал масштабы 1×, 2× и 1.5× в трёх циклах open/close. Servo host вернул кадры 640×360 и 320×180 по командам изменения размера.
 - [ ] **P01.6** Добавить native CI engine smoke и fixture server, артефакты логов/screenshots, проверку package resources на уровне dev build. Записать воспроизводимый demo и ограничения.
   - В [#16](https://github.com/VoltCoreLabs/Aether/pull/16) локально проверены два PNG и запуск вне дерева исходников. Осталось проверить артефакты Linux CI и слияние.
 
