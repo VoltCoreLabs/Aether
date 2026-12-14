@@ -5,6 +5,7 @@ pub enum Control {
     Enter,
     Backspace,
     Resize(u32, u32, f32),
+    Focus(bool),
 }
 impl Control {
     pub fn encode(self) -> [u8; 13] {
@@ -22,6 +23,8 @@ impl Control {
             }
             Self::Enter => b[0] = b'E',
             Self::Backspace => b[0] = b'B',
+            Self::Focus(true) => b[0] = b'G',
+            Self::Focus(false) => b[0] = b'g',
             Self::Resize(width, height, scale) => {
                 b[0] = b'R';
                 b[1..5].copy_from_slice(&width.to_le_bytes());
@@ -51,6 +54,8 @@ impl Control {
             }
             b'E' => Some(Self::Enter),
             b'B' => Some(Self::Backspace),
+            b'G' => Some(Self::Focus(true)),
+            b'g' => Some(Self::Focus(false)),
             _ => None,
         }
     }
@@ -63,6 +68,14 @@ mod tests {
         let msg = Control::Pointer(b'D', 42., 10., 0.);
         assert_eq!(Control::decode(msg.encode()), Some(msg));
         assert_eq!(Control::decode([255; 13]), None);
+        assert_eq!(
+            Control::decode(Control::Focus(true).encode()),
+            Some(Control::Focus(true))
+        );
+        assert_eq!(
+            Control::decode(Control::Focus(false).encode()),
+            Some(Control::Focus(false))
+        );
         assert_eq!(
             Control::decode(Control::Pointer(b'M', f32::NAN, 1., 0.).encode()),
             None

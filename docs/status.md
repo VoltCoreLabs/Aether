@@ -101,7 +101,14 @@ Windows: форма вызвала JS-обработчик, заголовок �
 
 ## P01.4 · Локальная проверка
 
-В apps/engine-host команда cargo run --locked --example input показала hover A, link clicked, focused, typed a, scrolled при масштабе 2. События синтетические, в настоящем WebView. Курсор вернул None. Передача пользовательского ввода из GPUI ещё не подключена. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
+В `engine-servo` cursor event добавлен в поток событий, приложение преобразует
+состояния Servo в GPUI CursorStyle. Прогон `cargo run --locked --example input`
+подтвердил hover A, Cursor::Pointer, link clicked, focused, typed a и scrolled
+на масштабе 2; всё выполняется в настоящем WebView. GPUI focus/blur listeners
+однократно подключены к протоколу управления. Unit checks сопоставления cursor
+и round-trip focus control, тесты root workspace и engine-servo, clippy/build
+root, fixture check и input example прошли. Физические действия мышью и
+клавиатурой в окне GPUI ещё не наблюдались, поэтому P01.4 остаётся открытой.
 
 ## P01.6 · Локальная проверка
 

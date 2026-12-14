@@ -20,6 +20,7 @@ impl RenderOnce for WebContent {
 struct StartPage {
     frame: Option<Arc<gpui::RenderImage>>,
     status: String,
+    cursor: gpui::CursorStyle,
     input: Option<std::sync::mpsc::SyncSender<Control>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     last_size: Rc<Cell<(u32, u32, u32)>>,
@@ -49,6 +50,7 @@ impl Render for StartPage {
                 let scale = self.scale.clone();
                 root.child(
                     div()
+                        .cursor(self.cursor)
                         .relative()
                         .flex_1()
                         .w_full()
@@ -150,7 +152,7 @@ pub fn run(tab: TabId) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, cx))
+            cx.new(|cx| StartPage::new(tab, window, cx))
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -181,17 +183,26 @@ impl StartPage {
             ));
         }
     }
-    fn new(tab: TabId, cx: &mut Context<Self>) -> Self {
+    fn new(tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             tab,
             frame: None,
             status: String::new(),
+            cursor: gpui::CursorStyle::Arrow,
             input: None,
             bounds: Rc::default(),
             last_size: Rc::new(Cell::new((0, 0, 0))),
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
         };
+        cx.on_focus(&page.focus, window, |this, _, _| {
+            this.send(Control::Focus(true));
+        })
+        .detach();
+        cx.on_blur(&page.focus, window, |this, _, _| {
+            this.send(Control::Focus(false));
+        })
+        .detach();
         let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
             return page;
         };
@@ -247,7 +258,12 @@ impl StartPage {
                 if this
                     .update(cx, |this, cx| {
                         match packet {
-                            Packet::Event(s) => this.status = s,
+                            Packet::Event(s) => {
+                                if let Some(cursor) = cursor_style(&s) {
+                                    this.cursor = cursor;
+                                }
+                                this.status = s;
+                            }
                             Packet::Frame {
                                 width,
                                 height,
@@ -281,5 +297,59 @@ impl StartPage {
         })
         .detach();
         page
+    }
+}
+
+fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
+    use gpui::CursorStyle as G;
+    let name = event.strip_prefix("Cursor(")?.strip_suffix(')')?;
+    Some(match name {
+        "Default" | "None" | "Progress" | "Wait" | "Help" | "Cell" | "Move" | "NoDrop"
+        | "AllScroll" | "ZoomIn" | "ZoomOut" => G::Arrow,
+        "Pointer" => G::PointingHand,
+        "ContextMenu" => G::ContextualMenu,
+        "Crosshair" => G::Crosshair,
+        "Text" => G::IBeam,
+        "VerticalText" => G::IBeamCursorForVerticalLayout,
+        "Alias" => G::DragLink,
+        "Copy" => G::DragCopy,
+        "NotAllowed" => G::OperationNotAllowed,
+        "Grab" => G::OpenHand,
+        "Grabbing" => G::ClosedHand,
+        "EResize" => G::ResizeLeftRight,
+        "NResize" => G::ResizeUp,
+        "NeResize" => G::ResizeUpRightDownLeft,
+        "NwResize" => G::ResizeUpLeftDownRight,
+        "SResize" => G::ResizeDown,
+        "SeResize" => G::ResizeUpLeftDownRight,
+        "SwResize" => G::ResizeUpRightDownLeft,
+        "WResize" => G::ResizeLeft,
+        "EwResize" => G::ResizeLeftRight,
+        "NsResize" => G::ResizeUpDown,
+        "NeswResize" => G::ResizeUpLeftDownRight,
+        "NwseResize" => G::ResizeUpRightDownLeft,
+        "ColResize" => G::ResizeColumn,
+        "RowResize" => G::ResizeRow,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn maps_servo_cursor_events_and_ignores_other_engine_events() {
+        assert_eq!(
+            cursor_style("Cursor(Pointer)"),
+            Some(gpui::CursorStyle::PointingHand)
+        );
+        assert_eq!(cursor_style("Cursor(Text)"), Some(gpui::CursorStyle::IBeam));
+        assert_eq!(
+            cursor_style("Cursor(Default)"),
+            Some(gpui::CursorStyle::Arrow)
+        );
+        assert_eq!(cursor_style("Title(Some page)"), None);
+        assert_eq!(cursor_style("Cursor(unknown)"), None);
     }
 }

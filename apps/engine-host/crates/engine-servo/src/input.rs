@@ -22,7 +22,7 @@ impl Engine {
         }
     }
     pub fn cursor(&self) -> Option<servo::Cursor> {
-        self.probe.cursor.get()
+        self.view.as_ref().map(servo::WebView::cursor)
     }
     pub fn pointer(&self, x: f32, y: f32, scale: f32, action: Action) {
         let (Some(view), Some(p)) = (&self.view, point(x, y, scale, self.size)) else {

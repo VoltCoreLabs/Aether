@@ -47,7 +47,8 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
         std::thread::sleep(Duration::from_millis(30));
     }
     until(&mut engine, "hover A");
-    println!("cursor {:?}", engine.cursor());
+    assert_eq!(format!("{:?}", engine.cursor()), "Some(Pointer)");
+    println!("cursor Pointer");
     for (y, state) in [(5., "link clicked"), (30., "focused")] {
         for action in [Action::Move, Action::Down, Action::Up] {
             engine.pointer(10., y, 2., action);
