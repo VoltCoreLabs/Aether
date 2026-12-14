@@ -286,3 +286,9 @@ control — 0 (1052 пакета, только разрешение графа �
 ## P01.2 · Локальная проверка
 
 Servo просыпается по сигналу без опроса каждые 5 мс. В режиме fixture --stream проверены URL, title, Load(Complete), два разных кадра и остановка с кодом 0. Приём в GPUI вынесен в P01.3. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
+
+После P01.5 `window_smoke` проверяет GPUI close lifecycle: следующий frame
+callback вызывает `Window::remove_window`, `on_window_closed` фиксирует закрытие
+последнего окна и завершает event loop. Команда с 30-секундным пределом завершилась
+успешно: `Aether: GPUI rendered a frame and closed the window cleanly`.
+Проверены `cargo fmt --all -- --check` и запуск примера.
