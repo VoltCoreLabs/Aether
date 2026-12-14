@@ -584,8 +584,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 - [x] **P01.1** Создать `browser-engine` и `engine-servo` только с необходимыми API. Минимальный embedder на pinned libservo, один WebView, локальный HTTP fixture с CSS/JS/form. Собрать lifecycle create/load/close/shutdown.
   - Проверено в [#10](https://github.com/VoltCoreLabs/Aether/pull/10): HTTP, CSS, JS, форма, кадр и завершение Servo.
-- [ ] **P01.2** Интегрировать waker, правильный поток и event scheduling с GPUI. Тест без busy-loop и deadlock при close. Реализовать basic title/URL/load/error events.
-  - Waker и события подключены. Остался автоматический тест закрытия окна GPUI без зависания и активного ожидания.
+- [x] **P01.2** Интегрировать waker, правильный поток и event scheduling с GPUI. Тест без busy-loop и deadlock при close. Реализовать basic title/URL/load/error events.
+  - Проверены сигнальное пробуждение Servo, события URL/title/load, обработка кадра и остановка host. `window_smoke` закрывает окно из next-frame callback, получает `on_window_closed` и выходит через event loop.
 - [x] **P01.3** Создать `render-bridge` с диагностическим CPU path и GPUI custom WebContent element. Показывать реальные изменяющиеся кадры, не статический screenshot.
   - Проверено: два разных кадра Servo, в видимом окне Windows получены повторные WebContent presented. Поток пока 320×180.
 - [ ] **P01.4** Input router: mouse move/down/up, scroll, keyboard, text, focus, cursor. Тест local link click, text input, scroll/JS mutation. Координаты и scale factor.

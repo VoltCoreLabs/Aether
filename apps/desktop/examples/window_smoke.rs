@@ -9,9 +9,9 @@ struct Smoke(Rc<Cell<bool>>);
 impl Render for Smoke {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let rendered = self.0.clone();
-        window.on_next_frame(move |_, cx| {
+        window.on_next_frame(move |window, _| {
             rendered.set(true);
-            cx.quit();
+            window.remove_window();
         });
         div()
             .size_full()
@@ -27,8 +27,17 @@ impl Render for Smoke {
 
 fn main() {
     let rendered = Rc::new(Cell::new(false));
+    let closed = Rc::new(Cell::new(false));
     let flag = rendered.clone();
+    let closed_flag = closed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.on_window_closed(move |cx, _| {
+            closed_flag.set(true);
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -51,5 +60,6 @@ fn main() {
         cx.activate(true);
     });
     assert!(rendered.get(), "GPUI stopped before the next frame");
-    println!("Aether: GPUI render and next-frame callback completed");
+    assert!(closed.get(), "GPUI stopped before the window closed");
+    println!("Aether: GPUI rendered a frame and closed the window cleanly");
 }
