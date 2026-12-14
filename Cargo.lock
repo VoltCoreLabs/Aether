@@ -119,6 +119,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "render-bridge",
+ "url",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+url = "2.5"
 render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge", optional = true }
 async-channel = { version = "2.5", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }

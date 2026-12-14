@@ -616,6 +616,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P03.2** Engine registry, TabId ↔ engine view mapping, generation, navigation ID, pending requests, ownership. Mock adapter только в test build; настоящий Servo integration tests.
 - [ ] **P03.3** Create/activate/close/duplicate tabs, MRU, close fallback, recently closed. Race tests: close during load, stale callbacks, engine crash.
 - [ ] **P03.4** Omnibox parsing, search engine URL encoding, back/forward/reload/stop, title, loading, favicon (подтвердить API), redirects, error page, zoom. TLS/security indicator из trusted engine information; no fabricated lock.
+  - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. Только локальный разбор, без подключения к сети и интерфейсу.
 - [ ] **P03.5** New-window/target=_blank/popups, window manager baseline, focus handling. Policies default deny where unsupported. Local fixtures for navigation.
 - [ ] **P03.6** Integration CI на всех подтверждённых обязательных ОС, API docs и lifecycle tests. Shutdown closes engine and workers, no profile data race.
 
