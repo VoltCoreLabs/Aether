@@ -10,7 +10,7 @@ workspace = true
 [dependencies]
 render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge", optional = true }
 async-channel = { version = "2.5", optional = true }
-image = { version = "0.25", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 browser-domain = { version = "=0.1.0-dev", path = "../../crates/browser-domain" }
 gpui = { version = "=0.3.0", optional = true }
 gpui_platform = { version = "=0.3.0", optional = true, default-features = false, features = ["font-kit", "wayland", "x11"] }

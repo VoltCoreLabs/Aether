@@ -140,8 +140,12 @@ pub fn run(tab: TabId) {
         })
         .detach();
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
+        let icon = image::load_from_memory(include_bytes!("../assets/aether-icon.png"))
+            .expect("decode embedded Aether app icon")
+            .into_rgba8();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            icon: Some(Arc::new(icon)),
             ..Default::default()
         };
         let open = cx.open_window(options, move |window, cx| {
