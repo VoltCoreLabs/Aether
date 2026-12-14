@@ -7,7 +7,7 @@
 <script>
 document.querySelector("input").oninput=e=>document.title="Input: "+e.target.value;
 onscroll=()=>document.title="Scroll: "+scrollY;
-onwheel=e=>{document.title="Wheel: "+e.deltaY;scrollBy(0,-e.deltaY);};
+onwheel=e=>document.title="Wheel: "+e.deltaY;
 
 const form = document.forms[0];
 form.addEventListener("submit", event => {

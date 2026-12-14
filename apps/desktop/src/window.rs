@@ -76,7 +76,7 @@ impl Render for StartPage {
                             this.pointer(
                                 e.position,
                                 b'W',
-                                -f32::from(e.delta.pixel_delta(px(16.)).y),
+                                servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
                             )
                         }))
                         .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
@@ -303,6 +303,10 @@ impl StartPage {
     }
 }
 
+fn servo_wheel_delta(delta: Pixels) -> f32 {
+    f32::from(delta)
+}
+
 fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
     use gpui::CursorStyle as G;
     let name = event.strip_prefix("Cursor(")?.strip_suffix(')')?;
@@ -354,5 +358,16 @@ mod cursor_tests {
         );
         assert_eq!(cursor_style("Title(Some page)"), None);
         assert_eq!(cursor_style("Cursor(unknown)"), None);
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_gpui_scroll_direction_for_servo() {
+        assert_eq!(servo_wheel_delta(px(12.)), 12.);
+        assert_eq!(servo_wheel_delta(px(-12.)), -12.);
     }
 }
