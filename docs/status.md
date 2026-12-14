@@ -25,6 +25,10 @@ Windows: форма вызвала JS-обработчик, заголовок �
 ## P01.4 · Локальная проверка
 
 В apps/engine-host команда cargo run --locked --example input показала hover A, link clicked, focused, typed a, scrolled при масштабе 2. События синтетические, в настоящем WebView. Курсор вернул None. Передача пользовательского ввода из GPUI ещё не подключена. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
+
+## P01.6 · Локальная проверка
+
+Windows: из временной папки с одной копией fixture.exe получены Load(Complete), два разных PNG 320×180 и Clean shutdown. PNG повторно открыты через System.Drawing. Два теста кодирования и actionlint прошли. Проверена dev-сборка, не установочный пакет. Инструкция в README. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
 ## 2026-12-13 · P00.4 · IN_PROGRESS — локальные проверки PASS, CI ожидается
 
 Ветка build/p00.4-integration-graph. В apps/desktop добавлен диагностический
