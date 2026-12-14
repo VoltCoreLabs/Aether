@@ -14,17 +14,39 @@ if sys.platform == "win32":
 def check():
     with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as host:
-        def wait_for(expected):
+        def packet():
             while True:
                 tag = host.stdout.read(1)
                 if tag not in (b"E", b"F"):
-                    raise RuntimeError(f"Stream stopped before {expected!r}")
+                    raise RuntimeError("Unexpected end of Servo stream")
                 size = int.from_bytes(host.stdout.read(4), "little")
-                if size > 230400:
+                if size > 67_108_872:
                     raise ValueError("Oversized packet")
                 data = host.stdout.read(size)
-                if tag == b"E" and expected in data:
-                    print(data.decode())
+                if len(data) != size:
+                    raise ValueError("Truncated packet")
+                if tag == b"E":
+                    yield data
+                else:
+                    if size < 8:
+                        raise ValueError("Invalid frame packet")
+                    width, height = struct.unpack("<II", data[:8])
+                    if len(data) != 8 + width * height * 4:
+                        raise ValueError("Frame dimensions do not match payload")
+                    yield (width, height)
+
+        packets = packet()
+
+        def wait_for(expected):
+            for value in packets:
+                if isinstance(value, bytes) and expected in value:
+                    print(value.decode())
+                    return
+
+        def wait_for_frame_size(width, height):
+            for value in packets:
+                if value == (width, height):
+                    print(f"Servo frame: {width}x{height}")
                     return
 
         timer = threading.Timer(20, host.kill)
@@ -36,6 +58,12 @@ def check():
             else:
                 raise RuntimeError("Missing handshake")
             wait_for(b"Load(Complete)")
+            host.stdin.write(b"R" + struct.pack("<IIf", 640, 360, 2.0))
+            host.stdin.flush()
+            wait_for_frame_size(640, 360)
+            host.stdin.write(b"R" + struct.pack("<IIf", 320, 180, 1.0))
+            host.stdin.flush()
+            wait_for_frame_size(320, 180)
             time.sleep(0.25)
             for tag in (b"M", b"D", b"U"):
                 host.stdin.write(tag + struct.pack("<fff", 110, 17, 0))
