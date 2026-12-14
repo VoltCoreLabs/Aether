@@ -13,13 +13,13 @@ printf '#!/bin/sh\nexit 0\n' > "$fixture"
 chmod +x "$fixture"
 
 "$root/scripts/dev/install-linux.sh" "$fixture"
-desktop="$XDG_DATA_HOME/applications/com.voltcorelabs.aether.desktop"
+desktop="$XDG_DATA_HOME/applications/Aether.desktop"
 [[ -x "$HOME/.local/bin/aether" ]]
 [[ -f "$desktop" ]]
-grep -Fx 'StartupWMClass=com.voltcorelabs.aether' "$desktop"
-grep -Fx 'Icon=com.voltcorelabs.aether' "$desktop"
+grep -Fx 'StartupWMClass=Aether' "$desktop"
+grep -Fx 'Icon=Aether' "$desktop"
 for size in 16 32 48 64 128 256; do
-    icon="$XDG_DATA_HOME/icons/hicolor/${size}x${size}/apps/com.voltcorelabs.aether.png"
+    icon="$XDG_DATA_HOME/icons/hicolor/${size}x${size}/apps/Aether.png"
     [[ -s "$icon" ]]
     python3 - "$icon" "$size" <<'PY'
 import struct
@@ -35,4 +35,5 @@ PY
 done
 desktop-file-validate "$desktop"
 grep -F "Exec=\"$HOME/.local/bin/aether\"" "$desktop"
-rg -q 'app_id: Some\("com\.voltcorelabs\.aether"\.into\(\)\)' "$root/apps/desktop/src/window.rs"
+rg -q 'app_id: Some\("Aether"\.into\(\)\)' "$root/apps/desktop/src/window.rs"
+rg -q 'set_app_identity\("Aether", "Aether"\)' "$root/apps/desktop/src/window.rs"

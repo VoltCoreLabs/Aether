@@ -7,7 +7,7 @@ if [[ $# -ne 1 || ! -x "$1" ]]; then
 fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-icon_name=com.voltcorelabs.aether
+icon_name=Aether
 data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 bin_dir=${AETHER_BIN_DIR:-"$HOME/.local/bin"}
 binary="$bin_dir/aether"
