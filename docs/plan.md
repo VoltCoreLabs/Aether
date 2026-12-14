@@ -569,21 +569,31 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [x] **P00.1** Инвентаризировать репозиторий. Если пуст — создать минимальный Cargo workspace с `apps/desktop`, одним pure Rust crate для domain smoke и root configs; README, AGENTS.md (короткие постоянные правила + ссылка на plan.md), docs/status.md. Инициализировать git только если отсутствует. Не добавлять пустые crates будущих фаз.
 - [x] **P00.2** Изучить актуальные Servo Book, embedding examples, source, GPUI docs/README и native build instructions. Выбрать совместимые exact revisions + Rust toolchain, зафиксировать Cargo.lock, ADR-001, dependency matrix. Проверить license notices. Вести список native dependencies/OS.
 - [x] **P00.3** Собрать upstream Servo/servoshell отдельно, запустить на локальном fixture. Собрать минимальное GPUI окно отдельно. Повторить на обязательных targets или записать реальный blocker. При отсутствии машины — CI native build как минимум, hardware check остаётся NOT RUN.
-- [ ] **P00.4** Проверить Cargo dependency graph совместного приложения: native library conflicts, feature flags, toolchain, resource paths, disk/RAM; создать минимальное приложение, связывающее реальные зависимости. Не переходить к feature-разработке при несовместимых версиях.
+- [x] **P00.4** Проверить Cargo dependency graph совместного приложения: native library conflicts, feature flags, toolchain, resource paths, disk/RAM; создать минимальное приложение, связывающее реальные зависимости. Не переходить к feature-разработке при несовместимых версиях.
+  - Проверено: GPUI запускает отдельный Servo host. Два графа Cargo устранили конфликт нативных библиотек. Измерения Windows — в [журнале](status.md).
 - [ ] **P00.5** Создать threat model v0 и ADR-002 engine ownership/event loop/process topology; выяснить фактическую доступность sandbox и API isolation для каждой ОС. Отдельно отметить разницу локального POC и production.
+  - Есть ADR-002 и модель угроз. Осталось проверить sandbox и изоляцию API на Windows, Linux и macOS.
 - [ ] **P00.6** Создать CI `ci.yml`: format, clippy, unit test, actionlint, matrix native baseline, stable ci-gate. Добавить security baseline, Gitleaks/deny/audit с проверенной политикой. Скрипты/xtask bootstrap для ОС по фактическим командам. Проверить failed job и gate. Подготовить инструкции владельцу для GitHub remote/rulesets/secrets; не создавать remote без разрешения.
+  - Матрица, аудит и ci-gate работают. Осталось подтвердить блокировку слияния при сбое в Actions, проверить bootstrap и инструкции владельцу.
 - [ ] **P00.7** Зафиксировать platform matrix, minimum OS/runtime и критерии обязательных/experimental targets. Создать GitHub issues/milestones при наличии разрешения, либо локальный backlog в status.md.
+  - Матрица и локальный список проверок готовы. Минимальные версии ОС и runtime ещё не установлены.
 
 **Критерий:** чистый checkout воспроизводимо собирает минимальное приложение; pinned revisions; upstream samples запущены/ограничения явно задокументированы; CI с настоящим тестом и корректным failure gate; нет фиктивных результатов. Если CI remote ещё отсутствует, статус соответствующей части BLOCKED до первого реального run.
 
 ### P01 — Servo embedding proof of concept (G1)
 
-- [ ] **P01.1** Создать `browser-engine` и `engine-servo` только с необходимыми API. Минимальный embedder на pinned libservo, один WebView, локальный HTTP fixture с CSS/JS/form. Собрать lifecycle create/load/close/shutdown.
+- [x] **P01.1** Создать `browser-engine` и `engine-servo` только с необходимыми API. Минимальный embedder на pinned libservo, один WebView, локальный HTTP fixture с CSS/JS/form. Собрать lifecycle create/load/close/shutdown.
+  - Проверено в [#10](https://github.com/VoltCoreLabs/Aether/pull/10): HTTP, CSS, JS, форма, кадр и завершение Servo.
 - [ ] **P01.2** Интегрировать waker, правильный поток и event scheduling с GPUI. Тест без busy-loop и deadlock при close. Реализовать basic title/URL/load/error events.
-- [ ] **P01.3** Создать `render-bridge` с диагностическим CPU path и GPUI custom WebContent element. Показывать реальные изменяющиеся кадры, не статический screenshot.
+  - Waker и события подключены. Остался автоматический тест закрытия окна GPUI без зависания и активного ожидания.
+- [x] **P01.3** Создать `render-bridge` с диагностическим CPU path и GPUI custom WebContent element. Показывать реальные изменяющиеся кадры, не статический screenshot.
+  - Проверено: два разных кадра Servo, в видимом окне Windows получены повторные WebContent presented. Поток пока 320×180.
 - [ ] **P01.4** Input router: mouse move/down/up, scroll, keyboard, text, focus, cursor. Тест local link click, text input, scroll/JS mutation. Координаты и scale factor.
+  - Клик, ввод и прокрутка проверены через канал управления. Осталось подтвердить курсор и физический ввод в окне GPUI.
 - [ ] **P01.5** Resize/repaint, окно, basic HiDPI, clean shutdown и no dangling callbacks. Тест многократного open/close.
+  - В [#15](https://github.com/VoltCoreLabs/Aether/pull/15) проверены три цикла WebView и три масштаба. Осталось связать размер окна GPUI с поверхностью Servo.
 - [ ] **P01.6** Добавить native CI engine smoke и fixture server, артефакты логов/screenshots, проверку package resources на уровне dev build. Записать воспроизводимый demo и ограничения.
+  - В [#16](https://github.com/VoltCoreLabs/Aether/pull/16) локально проверены два PNG и запуск вне дерева исходников. Осталось проверить артефакты Linux CI и слияние.
 
 **Критерий G1:** окно GPUI показывает живой локальный сайт через Servo, навигация/клики/прокрутка/ввод/resize работают, процесс завершается чисто; smoke автоматизирован. Внешний browsing не считается безопасным до G3.
 
