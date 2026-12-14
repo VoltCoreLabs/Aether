@@ -12,15 +12,16 @@ cancelled, неизвестного статуса и неверного чис�
   `sh scripts/dev/ci-gate.sh success success success` — PASS.
 - `sh -n scripts/dev/ci-gate.sh scripts/dev/test-ci-gate.sh`, actionlint 1.7.12
   и `git diff --check` — PASS.
-- NOT RUN: намеренно проваленный required job в GitHub Actions, bootstrap
-  зависимостей чистых ОС и проверка владельцем rulesets/secrets. Поэтому P00.6
-  остаётся незавершённой; CI не сливать при красном или отсутствующем gate.
+- Workflow-dispatch [run #49222593892](https://github.com/VoltCoreLabs/Aether/actions/runs/49222593892)
+  — PASS как failure-probe: обычные jobs skipped, `gate-probe` failure,
+  `ci-gate` failure. Gate не пропустил намеренный сбой.
+- NOT RUN: bootstrap зависимостей чистых ОС и проверка владельцем
+  rulesets/secrets. Поэтому P00.6 остаётся незавершённой.
 
 В `ci.yml` добавлен manual `probe_required_job_failure`: при явном запуске он
 пропускает обычные тяжёлые jobs, запускает преднамеренно неуспешный required-job
 и оставляет `ci-gate` проверять полученные статусы. Этот run нужен только для
-проверки реакции gate и не является обычным PR check. На момент этой записи он
-ещё не запускался.
+проверки реакции gate и не является обычным PR check; выше записан результат.
 
 ## Сверка плана с main · 4e763de
 
