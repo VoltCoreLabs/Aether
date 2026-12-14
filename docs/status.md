@@ -13,8 +13,15 @@ cancelled, неизвестного статуса и неверного чис�
 - Workflow-dispatch [run #49222593892](https://github.com/VoltCoreLabs/Aether/actions/runs/49222593892)
   — PASS как failure-probe: обычные jobs skipped, `gate-probe` failure,
   `ci-gate` failure. Gate не пропустил намеренный сбой.
-- NOT RUN: bootstrap зависимостей чистых ОС и проверка владельцем
-  rulesets/secrets. Поэтому P00.6 остаётся незавершённой.
+- `bash scripts/dev/test-bootstrap-linux.sh`, `bash -n` обоих bootstrap-скриптов
+  и проверка точного package list через `--print` — PASS. Список совпадает с
+  Ubuntu 24.04 CI job; `--install` ограничен Ubuntu 24.04 и локально не запускался.
+- Добавлены [инструкция разработки](development-setup.md) и
+  [чеклист владельца CI](ci-owner-setup.md) для Linux/Windows/macOS и защиты main.
+- Read-only GitHub audit 14.12.2026: branch protection endpoint вернул
+  `Branch not protected`, rulesets пусты, Actions включены, workflow secrets
+  не нужны. Настройки не изменялись. P00.6 остаётся незавершённой, пока владелец
+  не потребует `ci-gate` для main и не проверит блокировку слияния.
 
 В `ci.yml` добавлен manual `probe_required_job_failure`: при явном запуске он
 пропускает обычные тяжёлые jobs, запускает преднамеренно неуспешный required-job
