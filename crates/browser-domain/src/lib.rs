@@ -66,10 +66,16 @@ pub struct BrowserWindow {
     profile_id: ProfileId,
     workspace_id: WorkspaceId,
     tabs: Vec<TabId>,
-    active_tab: Option<TabId>,
+    mru: Vec<TabId>,
+    closed: Vec<TabId>,
 }
 
 impl BrowserWindow {
+    /// Most recently closed first, scoped to this window.
+    pub fn recently_closed(&self) -> &[TabId] {
+        &self.closed
+    }
+
     pub fn id(&self) -> WindowId {
         self.id
     }
@@ -87,7 +93,7 @@ impl BrowserWindow {
     }
 
     pub fn active_tab(&self) -> Option<TabId> {
-        self.active_tab
+        self.mru.last().copied()
     }
 }
 
@@ -127,6 +133,10 @@ pub enum BrowserCommand {
         id: TabId,
         window_id: WindowId,
     },
+    CloseTab {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
     ActivateTab {
         window_id: WindowId,
         tab_id: TabId,
@@ -152,6 +162,10 @@ pub enum BrowserEvent {
     TabOpened {
         id: TabId,
         window_id: WindowId,
+    },
+    TabClosed {
+        window_id: WindowId,
+        tab_id: TabId,
     },
     TabActivated {
         window_id: WindowId,
@@ -225,6 +239,9 @@ impl BrowserState {
                 workspace_id,
             },
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
+            BrowserCommand::CloseTab { window_id, tab_id } => {
+                BrowserEvent::TabClosed { window_id, tab_id }
+            }
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
             }
@@ -288,7 +305,8 @@ impl BrowserState {
                         profile_id,
                         workspace_id,
                         tabs: Vec::new(),
-                        active_tab: None,
+                        mru: vec![],
+                        closed: vec![],
                     },
                 );
             }
@@ -301,8 +319,24 @@ impl BrowserState {
                     .get_mut(&window_id)
                     .ok_or(BrowserError::WindowNotFound)?;
                 window.tabs.push(id);
-                window.active_tab = Some(id);
+                window.mru.push(id);
+                window.closed.retain(|t| *t != id);
                 self.tabs.insert(id, Tab { id, window_id });
+            }
+            BrowserEvent::TabClosed { window_id, tab_id } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                let tab = self.tabs.get(&tab_id).ok_or(BrowserError::TabNotFound)?;
+                if tab.window_id != window_id {
+                    return Err(BrowserError::TabNotInWindow);
+                }
+                self.tabs.remove(&tab_id);
+                window.tabs.retain(|t| *t != tab_id);
+                window.mru.retain(|t| *t != tab_id);
+                window.closed.insert(0, tab_id);
+                window.closed.truncate(20);
             }
             BrowserEvent::TabActivated { window_id, tab_id } => {
                 let window = self
@@ -313,7 +347,8 @@ impl BrowserState {
                 if tab.window_id != window_id {
                     return Err(BrowserError::TabNotInWindow);
                 }
-                window.active_tab = Some(tab_id);
+                window.mru.retain(|t| *t != tab_id);
+                window.mru.push(tab_id);
             }
         }
         Ok(())

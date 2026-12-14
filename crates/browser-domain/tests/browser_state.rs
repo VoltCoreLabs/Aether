@@ -26,6 +26,65 @@ fn workspace(state: &mut BrowserState, profile_id: ProfileId) -> WorkspaceId {
 }
 
 #[test]
+fn close_is_replayable_and_returns_to_mru_without_crossing_windows() {
+    let mut state = BrowserState::default();
+    let profile_id = profile(&mut state);
+    let workspace_id = workspace(&mut state, profile_id);
+    let window_id = WindowId::new(1).unwrap();
+    let other = WindowId::new(2).unwrap();
+    for id in [window_id, other] {
+        state
+            .dispatch(BrowserCommand::OpenWindow {
+                id,
+                profile_id,
+                workspace_id,
+            })
+            .unwrap();
+    }
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| TabId::new(n).unwrap());
+    for id in [a, b, c, d] {
+        state
+            .dispatch(BrowserCommand::OpenTab { id, window_id })
+            .unwrap();
+    }
+    for tab_id in [c, b, c] {
+        state
+            .dispatch(BrowserCommand::ActivateTab { window_id, tab_id })
+            .unwrap();
+    }
+    let before = state.clone();
+    assert_eq!(
+        state.dispatch(BrowserCommand::CloseTab {
+            window_id: other,
+            tab_id: c
+        }),
+        Err(BrowserError::TabNotInWindow)
+    );
+    assert_eq!(state, before);
+    let mut replay = before;
+    for (tab_id, expected) in [(d, Some(c)), (c, Some(b)), (b, Some(a)), (a, None)] {
+        let events = state
+            .dispatch(BrowserCommand::CloseTab { window_id, tab_id })
+            .unwrap();
+        for event in events {
+            replay.reduce(event).unwrap();
+        }
+        assert_eq!(state, replay);
+        assert_eq!(state.window(window_id).unwrap().active_tab(), expected);
+        assert!(state.tab(tab_id).is_none());
+        assert_eq!(
+            state.dispatch(BrowserCommand::CloseTab { window_id, tab_id }),
+            Err(BrowserError::TabNotFound)
+        );
+    }
+    assert_eq!(
+        state.window(window_id).unwrap().recently_closed(),
+        &[a, b, c, d]
+    );
+    assert!(state.window(other).unwrap().recently_closed().is_empty());
+}
+
+#[test]
 fn creates_a_consistent_window_and_activates_its_first_tab() {
     let mut state = BrowserState::default();
     let profile_id = profile(&mut state);
