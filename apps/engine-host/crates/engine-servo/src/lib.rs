@@ -23,7 +23,6 @@ impl servo::EventLoopWaker for Wake {
 
 #[derive(Default)]
 struct Probe {
-    cursor: Cell<Option<servo::Cursor>>,
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
     events: RefCell<Vec<Event>>,
@@ -35,6 +34,7 @@ pub enum Event {
     Url(url::Url),
     Load(servo::LoadStatus),
     Error(String),
+    Cursor(servo::Cursor),
 }
 impl WebViewDelegate for Probe {
     fn notify_url_changed(&self, _: WebView, url: url::Url) {
@@ -52,7 +52,7 @@ impl WebViewDelegate for Probe {
         self.title.replace(title);
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        self.cursor.set(Some(cursor));
+        self.events.borrow_mut().push(Event::Cursor(cursor));
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.frame.set(true);
