@@ -1,3 +1,26 @@
+## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
+
+В `ci.yml` gate теперь вызывает `scripts/dev/ci-gate.sh` и требует ровно
+`success` для native, security и lint. Добавлены тесты для failure, skipped,
+cancelled, неизвестного статуса и неверного числа аргументов; lint job запускает
+эти тесты до публикации результатов. Checkout gate job использует pinned SHA.
+
+- Сначала regression test завершился ожидаемой ошибкой: `ci-gate.sh` ещё не
+  существовал. После реализации `sh scripts/dev/test-ci-gate.sh` — PASS;
+  `sh scripts/dev/ci-gate.sh success success success` — PASS.
+- `sh -n scripts/dev/ci-gate.sh scripts/dev/test-ci-gate.sh`, actionlint 1.7.12
+  и `git diff --check` — PASS.
+- Workflow-dispatch [run #49222593892](https://github.com/VoltCoreLabs/Aether/actions/runs/49222593892)
+  — PASS как failure-probe: обычные jobs skipped, `gate-probe` failure,
+  `ci-gate` failure. Gate не пропустил намеренный сбой.
+- NOT RUN: bootstrap зависимостей чистых ОС и проверка владельцем
+  rulesets/secrets. Поэтому P00.6 остаётся незавершённой.
+
+В `ci.yml` добавлен manual `probe_required_job_failure`: при явном запуске он
+пропускает обычные тяжёлые jobs, запускает преднамеренно неуспешный required-job
+и оставляет `ci-gate` проверять полученные статусы. Этот run нужен только для
+проверки реакции gate и не является обычным PR check; выше записан результат.
+
 ## 2026-12-14 · P00.5 · DONE — проверка архитектуры и upstream API
 
 Обновлены `docs/architecture/ADR-002.md`, `docs/security/threat-model-v0.md`
