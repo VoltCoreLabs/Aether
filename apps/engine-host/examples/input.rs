@@ -29,7 +29,7 @@ document.querySelector("a").onclick=()=>document.title="link clicked";
 const field=document.querySelector("input");
 field.onfocus=()=>document.title="focused";
 field.oninput=()=>document.title="typed "+field.value;
-onwheel=e=>{scrollBy(0,Math.abs(e.deltaY));};
+onwheel=e=>document.title="Wheel: "+e.deltaY;
 onscroll=()=>{if(scrollY>0)document.title="scrolled";};
 requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
 </script>"##;
@@ -57,7 +57,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     }
     engine.text("a");
     until(&mut engine, "typed a");
-    engine.pointer(20., 100., 1., Action::Wheel(50.));
+    engine.pointer(20., 100., 1., Action::Wheel(-50.));
     until(&mut engine, "scrolled");
     engine.focus(false);
     engine.shutdown();

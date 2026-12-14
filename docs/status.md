@@ -1,3 +1,18 @@
+## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
+
+Убрана инверсия scroll delta GPUI перед Servo, а из обоих тестовых HTML fixture
+удалён ручной `scrollBy`, конфликтовавший со штатной прокруткой Servo. Regression
+test проверяет оба знака. Владелец подтвердил физическим wheel вводом в видимом
+GPUI окне, что страница движется вниз и вверх, а `Scroll` меняется без рывков.
+
+- Сначала regression test упал до реализации converter. После исправления
+  `cargo test --locked -p aether` и root `cargo fmt`, `clippy`, `build`, `test`
+  прошли; полные engine-host tests, сборка fixture и `cargo run --locked
+  --example input` прошли. Smoke с `Wheel(-50)` дал реальный `scrolled` от Servo.
+- `sh scripts/dev/check-deps.sh` — PASS; Servo 0.9.0 совпадает с crates.io.
+- Локальный rerun пользователь подтвердил на Linux/Hyprland. Плавную анимацию
+  прокрутки отложили; она не входит в эту правку.
+
 ## 2026-12-14 · P04.2 · IN_PROGRESS — Linux app icon
 
 GPUI задаёт отображаемые имя и app ID `Aether`. Добавлены desktop entry
