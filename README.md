@@ -16,6 +16,8 @@ cargo run --locked -p aether
 
 Закройте окно крестиком или Alt+F4 в Windows. Автотест `window_smoke`, в отличие от приложения, намеренно закрывает окно после кадра. Для консольной проверки без окна: `cargo run --locked -p aether --no-default-features`.
 
+На Linux установите собранное приложение вместе с desktop entry и значками для Wayland/X11: `./scripts/dev/install-linux.sh target/debug/aether`. Это добавит Aether в меню приложений и позволит панели задач найти значок по app ID.
+
 ## Проверки
 
 ```sh

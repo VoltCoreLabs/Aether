@@ -135,6 +135,7 @@ impl Render for StartPage {
 
 pub fn run(tab: TabId) {
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.set_app_identity("Aether", "Aether");
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -144,10 +145,12 @@ pub fn run(tab: TabId) {
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         let icon = image::load_from_memory(include_bytes!("../assets/aether-icon.png"))
             .expect("decode embedded Aether app icon")
+            .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
             .into_rgba8();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             icon: Some(Arc::new(icon)),
+            app_id: Some("Aether".into()),
             ..Default::default()
         };
         let open = cx.open_window(options, move |window, cx| {

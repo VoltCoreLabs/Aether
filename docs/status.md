@@ -1,3 +1,24 @@
+## 2026-12-14 · P04.2 · IN_PROGRESS — Linux app icon
+
+GPUI задаёт отображаемые имя и app ID `Aether`. Добавлены desktop entry
+`Aether.desktop` и hicolor значки от 16 до 256 px, пересобранные из исходного
+1254×1254 PNG пользователя; `scripts/dev/install-linux.sh` ставит их в
+XDG-каталоги пользователя и копирует бинарник в `~/.local/bin`. На Wayland
+панель задач сопоставляет app ID с установленным desktop entry; на X11 GPUI
+передаёт PNG напрямую.
+
+- Regression test сначала упал до появления установщика; затем
+  `scripts/dev/test-linux-app-icon.sh`, `desktop-file-validate`, `bash -n` и
+  `git diff --check` прошли. Тест установил приложение во временный XDG-профиль
+  и проверил все размеры и запуск с путём, содержащим пробел.
+- В живой Hyprland/Wayland-сессии `WAYLAND_DEBUG=client` подтвердил
+  `xdg_toplevel.set_app_id("Aether")`; GPUI title и desktop entry также имеют
+  отображаемое имя `Aether`.
+- README проверки root workspace (fmt, clippy, build, test), Servo build/test и
+  `sh scripts/dev/check-deps.sh` — PASS; Servo 0.9.0 актуален.
+- Физический значок в сторонних панелях/desktop shell проверяется после установки
+  приложения; P04.2 остаётся незавершённой до полного браузерного окна.
+
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
 В `ci.yml` gate теперь вызывает `scripts/dev/ci-gate.sh` и требует ровно
