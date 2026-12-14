@@ -1,5 +1,30 @@
 # Aether — состояние разработки
 
+## 2026-12-14 · P00.5 · DONE — проверка архитектуры и upstream API
+
+Обновлены `docs/architecture/ADR-002.md`, `docs/security/threat-model-v0.md`
+и `docs/plan.md`. Документы теперь описывают текущий ограниченный stdin/stdout
+протокол между GPUI и отдельным Servo host, вместо прежнего утверждения, что
+IPC и передача кадров отсутствуют.
+
+- Код Aether проверен: host стартует отдельным дочерним процессом обычным
+  `Command::new`; путь приходит из `AETHER_WEBVIEW`, UI и host работают с
+  правами пользователя, OS sandbox/ACL не включены. Контракт — `AE01`,
+  фиксированные команды и bounded сообщения; он не аутентифицирует peer и
+  не является production security boundary.
+- Исходник Servo v0.9.0 проверен по закреплённому тегу: sandboxed multiprocess
+  path есть для Linux x86_64 и macOS; Windows path запускает только unsandboxed
+  child, а sandbox profile завершает работу как неподдерживаемый. `Opts::default`
+  держит `multiprocess` и `sandbox` выключенными; Aether их не включает.
+- Runtime sandbox, filesystem/API negative tests, Windows restricted token,
+  macOS entitlements, Linux namespaces/seccomp — NOT RUN. Эти ограничения
+  перенесены в threat model и ADR как blockers для внешнего browsing.
+- Проверка: source review точного Servo tag и `git diff --check` — PASS.
+  Код не менялся, поэтому Cargo проверки не запускались.
+
+Следующий пункт плана: P00.6 — подтвердить failure gate в CI и записать
+инструкции для владельца GitHub settings.
+
 ## Сверка плана с main · 4e763de
 
 - DONE: P00.4, P01.1, P01.3. В видимом окне Windows x64 подтверждены повторные WebContent presented. Это дополняет прежнюю проверку скрытого окна.
