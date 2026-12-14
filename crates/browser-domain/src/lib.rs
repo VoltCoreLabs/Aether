@@ -1,15 +1,330 @@
-use std::num::NonZeroU64;
+use std::{collections::HashMap, num::NonZeroU64};
 
-/// Идентификатор вкладки, независимый от её позиции. Ноль зарезервирован.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct TabId(NonZeroU64);
+macro_rules! id_type {
+    ($name:ident) => {
+        /// Typed identifier; zero is reserved.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(NonZeroU64);
 
-impl TabId {
-    pub fn new(value: u64) -> Option<Self> {
-        NonZeroU64::new(value).map(Self)
+        impl $name {
+            pub fn new(value: u64) -> Option<Self> {
+                NonZeroU64::new(value).map(Self)
+            }
+
+            pub fn get(self) -> u64 {
+                self.0.get()
+            }
+        }
+    };
+}
+
+id_type!(TabId);
+id_type!(ProfileId);
+id_type!(WorkspaceId);
+id_type!(WindowId);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Profile {
+    id: ProfileId,
+    name: String,
+}
+
+impl Profile {
+    pub fn id(&self) -> ProfileId {
+        self.id
     }
 
-    pub fn get(self) -> u64 {
-        self.0.get()
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Workspace {
+    id: WorkspaceId,
+    profile_id: ProfileId,
+    name: String,
+}
+
+impl Workspace {
+    pub fn id(&self) -> WorkspaceId {
+        self.id
+    }
+
+    pub fn profile_id(&self) -> ProfileId {
+        self.profile_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrowserWindow {
+    id: WindowId,
+    profile_id: ProfileId,
+    workspace_id: WorkspaceId,
+    tabs: Vec<TabId>,
+    active_tab: Option<TabId>,
+}
+
+impl BrowserWindow {
+    pub fn id(&self) -> WindowId {
+        self.id
+    }
+
+    pub fn profile_id(&self) -> ProfileId {
+        self.profile_id
+    }
+
+    pub fn workspace_id(&self) -> WorkspaceId {
+        self.workspace_id
+    }
+
+    pub fn tabs(&self) -> &[TabId] {
+        &self.tabs
+    }
+
+    pub fn active_tab(&self) -> Option<TabId> {
+        self.active_tab
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tab {
+    id: TabId,
+    window_id: WindowId,
+}
+
+impl Tab {
+    pub fn id(&self) -> TabId {
+        self.id
+    }
+
+    pub fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrowserCommand {
+    CreateProfile {
+        id: ProfileId,
+        name: String,
+    },
+    CreateWorkspace {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
+    OpenWindow {
+        id: WindowId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
+    OpenTab {
+        id: TabId,
+        window_id: WindowId,
+    },
+    ActivateTab {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrowserEvent {
+    ProfileCreated {
+        id: ProfileId,
+        name: String,
+    },
+    WorkspaceCreated {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
+    WindowOpened {
+        id: WindowId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
+    TabOpened {
+        id: TabId,
+        window_id: WindowId,
+    },
+    TabActivated {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserError {
+    DuplicateProfileId,
+    DuplicateWorkspaceId,
+    DuplicateWindowId,
+    DuplicateTabId,
+    EmptyName,
+    ProfileNotFound,
+    WorkspaceNotFound,
+    WorkspaceProfileMismatch,
+    WindowNotFound,
+    TabNotFound,
+    TabNotInWindow,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrowserState {
+    profiles: HashMap<ProfileId, Profile>,
+    workspaces: HashMap<WorkspaceId, Workspace>,
+    windows: HashMap<WindowId, BrowserWindow>,
+    tabs: HashMap<TabId, Tab>,
+}
+
+impl BrowserState {
+    pub fn profile(&self, id: ProfileId) -> Option<&Profile> {
+        self.profiles.get(&id)
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Option<&Workspace> {
+        self.workspaces.get(&id)
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&BrowserWindow> {
+        self.windows.get(&id)
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.get(&id)
+    }
+
+    pub fn profiles(&self) -> impl Iterator<Item = &Profile> {
+        self.profiles.values()
+    }
+
+    pub fn dispatch(&mut self, command: BrowserCommand) -> Result<Vec<BrowserEvent>, BrowserError> {
+        let event = match command {
+            BrowserCommand::CreateProfile { id, name } => BrowserEvent::ProfileCreated { id, name },
+            BrowserCommand::CreateWorkspace {
+                id,
+                profile_id,
+                name,
+            } => BrowserEvent::WorkspaceCreated {
+                id,
+                profile_id,
+                name,
+            },
+            BrowserCommand::OpenWindow {
+                id,
+                profile_id,
+                workspace_id,
+            } => BrowserEvent::WindowOpened {
+                id,
+                profile_id,
+                workspace_id,
+            },
+            BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
+            BrowserCommand::ActivateTab { window_id, tab_id } => {
+                BrowserEvent::TabActivated { window_id, tab_id }
+            }
+        };
+        self.reduce(event.clone())?;
+        Ok(vec![event])
+    }
+
+    pub fn reduce(&mut self, event: BrowserEvent) -> Result<(), BrowserError> {
+        match event {
+            BrowserEvent::ProfileCreated { id, name } => {
+                if self.profiles.contains_key(&id) {
+                    return Err(BrowserError::DuplicateProfileId);
+                }
+                let name = normalized_name(name)?;
+                self.profiles.insert(id, Profile { id, name });
+            }
+            BrowserEvent::WorkspaceCreated {
+                id,
+                profile_id,
+                name,
+            } => {
+                if self.workspaces.contains_key(&id) {
+                    return Err(BrowserError::DuplicateWorkspaceId);
+                }
+                if !self.profiles.contains_key(&profile_id) {
+                    return Err(BrowserError::ProfileNotFound);
+                }
+                let name = normalized_name(name)?;
+                self.workspaces.insert(
+                    id,
+                    Workspace {
+                        id,
+                        profile_id,
+                        name,
+                    },
+                );
+            }
+            BrowserEvent::WindowOpened {
+                id,
+                profile_id,
+                workspace_id,
+            } => {
+                if self.windows.contains_key(&id) {
+                    return Err(BrowserError::DuplicateWindowId);
+                }
+                if !self.profiles.contains_key(&profile_id) {
+                    return Err(BrowserError::ProfileNotFound);
+                }
+                let workspace = self
+                    .workspaces
+                    .get(&workspace_id)
+                    .ok_or(BrowserError::WorkspaceNotFound)?;
+                if workspace.profile_id != profile_id {
+                    return Err(BrowserError::WorkspaceProfileMismatch);
+                }
+                self.windows.insert(
+                    id,
+                    BrowserWindow {
+                        id,
+                        profile_id,
+                        workspace_id,
+                        tabs: Vec::new(),
+                        active_tab: None,
+                    },
+                );
+            }
+            BrowserEvent::TabOpened { id, window_id } => {
+                if self.tabs.contains_key(&id) {
+                    return Err(BrowserError::DuplicateTabId);
+                }
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                window.tabs.push(id);
+                window.active_tab = Some(id);
+                self.tabs.insert(id, Tab { id, window_id });
+            }
+            BrowserEvent::TabActivated { window_id, tab_id } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                let tab = self.tabs.get(&tab_id).ok_or(BrowserError::TabNotFound)?;
+                if tab.window_id != window_id {
+                    return Err(BrowserError::TabNotInWindow);
+                }
+                window.active_tab = Some(tab_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalized_name(name: String) -> Result<String, BrowserError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(BrowserError::EmptyName)
+    } else {
+        Ok(name.to_owned())
     }
 }
