@@ -1,7 +1,3 @@
-## P02.6 · IN_PROGRESS
-
-Windows x64: из apps/engine-host выполнено cargo run --locked --example resize -- --cycles 30. Получены 90 кадров, shutdown complete, код 0. Нулевое число циклов отклонено. Тест границ и fmt, clippy, build, test обоих workspace прошли. Это короткий стресс-тест, не оценка утечек или GPU.
-
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
 Убрана инверсия scroll delta GPUI перед Servo, а из обоих тестовых HTML fixture
@@ -16,6 +12,10 @@ GPUI окне, что страница движется вниз и вверх, 
 - `sh scripts/dev/check-deps.sh` — PASS; Servo 0.9.0 совпадает с crates.io.
 - Локальный rerun пользователь подтвердил на Linux/Hyprland. Плавную анимацию
   прокрутки отложили; она не входит в эту правку.
+
+## P02.6 · IN_PROGRESS
+
+Windows x64: из apps/engine-host выполнено cargo run --locked --example resize -- --cycles 30. Получены 90 кадров, shutdown complete, код 0. Нулевое число циклов отклонено. Тест границ и fmt, clippy, build, test обоих workspace прошли. Это короткий стресс-тест, не оценка утечек или GPU.
 
 ## 2026-12-14 · P04.2 · IN_PROGRESS — Linux app icon
 
