@@ -82,6 +82,7 @@ fn main() {
                         size = (width, height);
                     }
                 }
+                Some(Control::Focus(focused)) => engine.focus(focused),
             }
         }
         engine.tick();

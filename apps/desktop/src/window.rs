@@ -148,7 +148,7 @@ pub fn run(tab: TabId) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, cx))
+            cx.new(|cx| StartPage::new(tab, window, cx))
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -179,7 +179,7 @@ impl StartPage {
             ));
         }
     }
-    fn new(tab: TabId, cx: &mut Context<Self>) -> Self {
+    fn new(tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
             tab,
             frame: None,
@@ -191,6 +191,14 @@ impl StartPage {
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
         };
+        cx.on_focus(&page.focus, window, |this, _, _| {
+            this.send(Control::Focus(true));
+        })
+        .detach();
+        cx.on_blur(&page.focus, window, |this, _, _| {
+            this.send(Control::Focus(false));
+        })
+        .detach();
         let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
             return page;
         };
