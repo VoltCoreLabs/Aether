@@ -1,3 +1,18 @@
+## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
+
+В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели
+Profile/Workspace/BrowserWindow/Tab и reducer с контрактом BrowserCommand →
+BrowserEvent. Первый таб становится активным; переключение разрешено только
+между вкладками того же окна. Reducer отклоняет дубли ID, пустые имена,
+несуществующие связи и workspace другого профиля без частичного изменения state.
+
+- Regression-тест сначала не собрался из-за отсутствующих моделей и команд.
+  После реализации `cargo test --locked -p browser-domain` — PASS (9 тестов).
+- Проверены создание и replay события профиля, создание окна с вкладкой,
+  переключение вкладки, границы ID, duplicate ID/name validation и связи профиля.
+- Полные root workspace проверки и CI будут записаны после их запуска. Следом —
+  P03.2, engine registry и mapping вкладок к Servo view.
+
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
 Убрана инверсия scroll delta GPUI перед Servo, а из обоих тестовых HTML fixture
