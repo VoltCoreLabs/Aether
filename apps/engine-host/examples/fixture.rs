@@ -15,6 +15,13 @@ fn packet(tag: u8, data: &[u8]) -> io::Result<()> {
     out.write_all(data)?;
     out.flush()
 }
+fn frame_packet(width: u32, height: u32, frame: &[u8]) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(8 + frame.len());
+    payload.extend_from_slice(&width.to_le_bytes());
+    payload.extend_from_slice(&height.to_le_bytes());
+    payload.extend_from_slice(frame);
+    packet(b'F', &payload)
+}
 fn main() {
     let stream = std::env::args().nth(1).as_deref() == Some("--stream");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -47,6 +54,7 @@ fn main() {
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut painted = false;
+    let mut size = (320, 180);
     'session: while stream || Instant::now() < deadline {
         for _ in 0..64 {
             let Ok(cmd) = rx.try_recv() else {
@@ -69,6 +77,11 @@ fn main() {
                 Some(Control::Text(c)) => engine.text(&c.to_string()),
                 Some(Control::Enter) => engine.edit_key(true),
                 Some(Control::Backspace) => engine.edit_key(false),
+                Some(Control::Resize(width, height, scale)) => {
+                    if engine.resize(width, height, scale) {
+                        size = (width, height);
+                    }
+                }
             }
         }
         engine.tick();
@@ -86,7 +99,7 @@ fn main() {
             }
         }
         if let Some(frame) = engine.take_frame() {
-            if stream && packet(b'F', &frame).is_err() {
+            if stream && frame_packet(size.0, size.1, &frame).is_err() {
                 break;
             }
             let background = frame

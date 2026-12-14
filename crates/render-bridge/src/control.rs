@@ -4,6 +4,7 @@ pub enum Control {
     Text(char),
     Enter,
     Backspace,
+    Resize(u32, u32, f32),
 }
 impl Control {
     pub fn encode(self) -> [u8; 13] {
@@ -21,6 +22,12 @@ impl Control {
             }
             Self::Enter => b[0] = b'E',
             Self::Backspace => b[0] = b'B',
+            Self::Resize(width, height, scale) => {
+                b[0] = b'R';
+                b[1..5].copy_from_slice(&width.to_le_bytes());
+                b[5..9].copy_from_slice(&height.to_le_bytes());
+                b[9..13].copy_from_slice(&scale.to_le_bytes());
+            }
         }
         b
     }
@@ -29,10 +36,19 @@ impl Control {
         match b[0] {
             b'M' | b'D' | b'U' | b'W' => {
                 let [x, y, d] = [1, 5, 9].map(|i| f32::from_le_bytes(word(i)));
-                ((0.0..320.).contains(&x) && (0.0..180.).contains(&y) && d.is_finite())
+                ((0.0..4096.).contains(&x) && (0.0..4096.).contains(&y) && d.is_finite())
                     .then_some(Self::Pointer(b[0], x, y, d))
             }
             b'T' => char::from_u32(u32::from_le_bytes(word(1))).map(Self::Text),
+            b'R' => {
+                let width = u32::from_le_bytes(word(1));
+                let height = u32::from_le_bytes(word(5));
+                let scale = f32::from_le_bytes(word(9));
+                ((1..=4096).contains(&width)
+                    && (1..=4096).contains(&height)
+                    && (0.5..=4.0).contains(&scale))
+                .then_some(Self::Resize(width, height, scale))
+            }
             b'E' => Some(Self::Enter),
             b'B' => Some(Self::Backspace),
             _ => None,
@@ -54,6 +70,17 @@ mod tests {
         assert_eq!(
             Control::decode(Control::Text('?').encode()),
             Some(Control::Text('?'))
+        );
+    }
+
+    #[test]
+    fn resize_round_trips_and_rejects_out_of_range_values() {
+        let resize = Control::Resize(960, 600, 2.0);
+        assert_eq!(Control::decode(resize.encode()), Some(resize));
+        assert_eq!(Control::decode(Control::Resize(0, 600, 1.0).encode()), None);
+        assert_eq!(
+            Control::decode(Control::Resize(960, 600, f32::NAN).encode()),
+            None
         );
     }
 }
