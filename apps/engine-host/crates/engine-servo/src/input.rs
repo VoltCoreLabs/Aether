@@ -10,9 +10,10 @@ pub enum Action {
     Up,
     Wheel(f64),
 }
-fn point(x: f32, y: f32, scale: f32) -> Option<DevicePoint> {
+fn point(x: f32, y: f32, scale: f32, size: (u32, u32)) -> Option<DevicePoint> {
     let p = DevicePoint::new(x * scale, y * scale);
-    (scale > 0. && (0.0..320.).contains(&p.x) && (0.0..180.).contains(&p.y)).then_some(p)
+    (scale > 0. && (0.0..size.0 as f32).contains(&p.x) && (0.0..size.1 as f32).contains(&p.y))
+        .then_some(p)
 }
 impl Engine {
     pub fn focus(&self, on: bool) {
@@ -24,7 +25,7 @@ impl Engine {
         self.probe.cursor.get()
     }
     pub fn pointer(&self, x: f32, y: f32, scale: f32, action: Action) {
-        let (Some(view), Some(p)) = (&self.view, point(x, y, scale)) else {
+        let (Some(view), Some(p)) = (&self.view, point(x, y, scale, self.size)) else {
             return;
         };
         let p = p.into();
@@ -85,11 +86,11 @@ mod tests {
     use super::*;
     #[test]
     fn scaled_points_are_clipped() {
-        assert_eq!(point(11., 8., 2.).unwrap().x, 22.);
+        assert_eq!(point(11., 8., 2., (320, 180)).unwrap().x, 22.);
         for scale in [0., -1., f32::NAN, f32::INFINITY] {
-            assert!(point(0., 0., scale).is_none());
+            assert!(point(0., 0., scale, (320, 180)).is_none());
         }
-        assert!(point(160., 0., 2.).is_none());
-        assert!(point(0., 180., 1.).is_none());
+        assert!(point(160., 0., 2., (320, 180)).is_none());
+        assert!(point(0., 180., 1., (320, 180)).is_none());
     }
 }

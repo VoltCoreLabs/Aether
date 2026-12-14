@@ -60,6 +60,24 @@ impl WebViewDelegate for Probe {
 }
 
 impl Engine {
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> bool {
+        let Some(view) = self.view.as_ref() else {
+            return false;
+        };
+        if !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+            || !(0.5..=4.).contains(&scale)
+        {
+            return false;
+        }
+        let mut factor = view.hidpi_scale_factor();
+        factor.0 = scale;
+        view.set_hidpi_scale_factor(factor);
+        view.resize((width, height).into());
+        self.size = (width, height);
+        true
+    }
+
     pub fn notifier(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
         move || {
@@ -74,6 +92,7 @@ impl Engine {
     }
 }
 pub struct Engine {
+    size: (u32, u32),
     rx: Receiver<()>,
     tx: SyncSender<()>,
     view: Option<WebView>,
@@ -100,6 +119,7 @@ pub fn create() -> Engine {
     context.make_current().expect("current surface");
     let (tx, rx) = sync_channel(1);
     Engine {
+        size: (320, 180),
         rx,
         tx: tx.clone(),
         view: None,
@@ -137,7 +157,10 @@ impl BrowserEngine for Engine {
             return None;
         }
         view.paint();
-        let rect = DeviceIntRect::new(DeviceIntPoint::origin(), DeviceIntPoint::new(320, 180));
+        let rect = DeviceIntRect::new(
+            DeviceIntPoint::origin(),
+            DeviceIntPoint::new(self.size.0 as i32, self.size.1 as i32),
+        );
         let image = self.context.read_to_image(rect)?;
         self.context.present();
         Some(image.into_raw())
