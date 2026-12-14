@@ -15,12 +15,13 @@ def chunk(tag, data):
             + struct.pack(">I", zlib.crc32(tag + data)))
 
 
-def png(pixels):
-    if len(pixels) != 320 * 180 * 4:
+def png(pixels, width, height):
+    if len(pixels) != width * height * 4:
         raise ValueError("Invalid RGBA frame size")
-    rows = b"".join(bytes(1) + pixels[i:i + 1280]
-                    for i in range(0, len(pixels), 1280))
-    header = struct.pack(">IIBBBBB", 320, 180, 8, 6, 0, 0, 0)
+    stride = width * 4
+    rows = b"".join(bytes(1) + pixels[i:i + stride]
+                    for i in range(0, len(pixels), stride))
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     return (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
@@ -39,7 +40,7 @@ def capture(stream, output):
             raise RuntimeError("Early EOF or capture timeout")
         tag, size = struct.unpack("<cI", header)
         if not ((tag == b"E" and size <= 4096) or
-                (tag == b"F" and size == 230400)):
+                (tag == b"F" and 8 <= size <= 67_108_872)):
             raise ValueError("Invalid packet")
         data = stream.read(size)
         if len(data) != size:
@@ -49,15 +50,20 @@ def capture(stream, output):
             ready |= b"Aether: Servo DOM ready" in data
             loaded |= b"Load(Complete)" in data
         elif ready and loaded and data != first:
-            background = data.count(bytes((18, 24, 39, 255)))
+            width, height = struct.unpack("<II", data[:8])
+            pixels = data[8:]
+            if not (1 <= width <= 4096 and 1 <= height <= 4096
+                    and len(pixels) == width * height * 4):
+                raise ValueError("Invalid frame dimensions")
+            background = pixels.count(bytes((18, 24, 39, 255)))
             if not 28800 < background < 57600:
                 continue
             name = "first.png" if first is None else "changed.png"
-            (output / name).write_bytes(png(data))
-            print(name, hashlib.sha256(data).hexdigest())
+            (output / name).write_bytes(png(pixels, width, height))
+            print(name, f"{width}x{height}", hashlib.sha256(pixels).hexdigest())
             if first is not None:
                 return
-            first = data
+            first = pixels
 
 
 def main():
