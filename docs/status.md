@@ -351,3 +351,9 @@ callback вызывает `Window::remove_window`, `on_window_closed` фикси
 последнего окна и завершает event loop. Команда с 30-секундным пределом завершилась
 успешно: `Aether: GPUI rendered a frame and closed the window cleanly`.
 Проверены `cargo fmt --all -- --check` и запуск примера.
+
+## P02.3 · IN_PROGRESS · Windows x64
+
+- AETHER_GPU=1: GL_RENDERER NVIDIA GeForce RTX 5070/PCIe/SSE2, два разных PNG через evidence.py, три цикла resize и девять кадров. webview-smoke.py прошёл с 1 и 0 после исправления знака Wheel в тесте согласно #29. В обоих режимах Input: Servoa и Scroll: 60.
+- Бенчмарк readback из #30, dev, 20 измерений на размер, медиана/p95 take_frame в мс. GPU: 720p 2,616/2,954; 1080p 4,063/4,678; QHD 6,319/7,537. Стандартный путь: 2,550/2,854; 4,112/4,426; 6,316/6,854. Один прогон, не FPS. Выигрыш не подтверждён: передача всё ещё через CPU, стандартный режим не меняем.
+- Оба workspace: fmt, clippy, build, test прошли; cargo deny движка прошёл. Далее: импорт общей текстуры в GPUI и проверка потери устройства.

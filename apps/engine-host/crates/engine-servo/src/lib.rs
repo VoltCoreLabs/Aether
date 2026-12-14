@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod gpu;
 mod input;
 use browser_engine::BrowserEngine;
 pub use input::Action;
@@ -97,8 +99,10 @@ pub struct Engine {
     tx: SyncSender<()>,
     view: Option<WebView>,
     probe: Rc<Probe>,
-    context: Rc<SoftwareRenderingContext>,
+    context: Rc<dyn RenderingContext>,
     engine: servo::Servo,
+    #[cfg(windows)]
+    _host: Option<gpu::Host>,
 }
 
 fn start(wake: Wake) -> servo::Servo {
@@ -115,7 +119,24 @@ pub fn lifecycle_smoke() {
 }
 
 pub fn create() -> Engine {
-    let context = Rc::new(SoftwareRenderingContext::new((320u32, 180u32).into()).expect("surface"));
+    #[cfg(windows)]
+    let gpu = if std::env::var_os("AETHER_GPU").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        gpu::create()
+            .map_err(|err| eprintln!("Aether GPU unavailable: {err}; falling back"))
+            .ok()
+    } else {
+        None
+    };
+    let software = || -> Rc<dyn RenderingContext> {
+        Rc::new(SoftwareRenderingContext::new((320u32, 180u32).into()).expect("surface"))
+    };
+    #[cfg(windows)]
+    let (context, host) = match gpu {
+        Some((ctx, host)) => (ctx, Some(host)),
+        None => (software(), None),
+    };
+    #[cfg(not(windows))]
+    let context = software();
     context.make_current().expect("current surface");
     let (tx, rx) = sync_channel(1);
     Engine {
@@ -126,6 +147,8 @@ pub fn create() -> Engine {
         probe: Rc::default(),
         context,
         engine: start(Wake(tx)),
+        #[cfg(windows)]
+        _host: host,
     }
 }
 
@@ -192,4 +215,18 @@ mod tests {
         drop(rx);
         wake.wake();
     }
+}
+#[cfg(windows)]
+#[test]
+fn rejects_software_renderers() {
+    for name in [
+        "",
+        "llvmpipe (LLVM)",
+        "Microsoft Basic Render Driver",
+        "GDI Generic",
+        "SwiftShader",
+    ] {
+        assert!(!gpu::hardware_candidate(name));
+    }
+    assert!(gpu::hardware_candidate("NVIDIA GeForce RTX 5070"));
 }

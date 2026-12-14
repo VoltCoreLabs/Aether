@@ -72,7 +72,7 @@ def check():
             host.stdin.write(b"T" + struct.pack("<III", ord("a"), 0, 0))
             host.stdin.flush()
             wait_for(b"Input: ")
-            host.stdin.write(b"W" + struct.pack("<fff", 90, 110, 60))
+            host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -60))
             host.stdin.flush()
             wait_for(b"Scroll: 60")
             host.communicate(timeout=5)
