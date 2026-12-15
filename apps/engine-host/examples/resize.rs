@@ -2,7 +2,27 @@ use browser_engine::BrowserEngine;
 use std::time::{Duration, Instant};
 #[path = "support/http.rs"]
 mod http;
-fn main() {
+fn cycles(args: &[String]) -> Result<u32, &'static str> {
+    match args {
+        [] => Ok(3),
+        [flag, n] if flag == "--cycles" => n
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or("expected 1..=1000 cycles"),
+        _ => Err("usage: resize [--cycles N]"),
+    }
+}
+#[test]
+fn bounded_cycles() {
+    assert_eq!(cycles(&[]), Ok(3));
+    for n in ["0", "-1", "1001", "x"] {
+        assert!(cycles(&["--cycles".into(), n.into()]).is_err());
+    }
+    assert_eq!(cycles(&["--cycles".into(), "30".into()]), Ok(30));
+}
+fn main() -> Result<(), &'static str> {
+    let count = cycles(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     std::thread::spawn(move || {
@@ -12,7 +32,7 @@ fn main() {
     });
     let mut engine = engine_servo::create();
     assert!(!engine.resize(320, 180, 1.));
-    for cycle in 1..=3 {
+    for cycle in 1..=count {
         engine.open_local(port);
         assert!(!engine.resize(0, 180, 1.));
         assert!(!engine.resize(320, 180, f32::NAN));
@@ -43,4 +63,5 @@ fn main() {
     }
     engine.shutdown();
     println!("shutdown complete");
+    Ok(())
 }
