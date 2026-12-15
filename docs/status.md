@@ -53,9 +53,21 @@ XDG-каталоги пользователя и копирует бинарни
 - Физический значок в сторонних панелях/desktop shell проверяется после установки
   приложения; P04.2 остаётся незавершённой до полного браузерного окна.
 
-## P02.2 · IN_PROGRESS · Windows x64
+## P02.2 · DONE · исследование API GPUI 0.3.0
 
-ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
+Проверены исходники crates.io GPUI 0.3.0 из Cargo.lock: публичный `SurfaceSource`
+имеет только Apple `CVPixelBuffer`; D3D11 renderer получает surface batch, но
+ничего не рисует; WGPU renderer пропускает surface batch. Для продолжения выбран
+узкий backend-specific fork renderer с сохранением CPU baseline. ADR-003 содержит
+сравнение альтернатив, платформенные ограничения, имеющийся Windows DXGI PoC и
+критерии реальной интеграции.
+
+- Проверка: просмотр точных исходников зависимостей GPUI 0.3.0 — PASS;
+  `tools/gpu-probe/README.md` и реализация PoC сверены — PASS; `git diff --check` — PASS.
+- DXGI PoC проверялся ранее на Windows x64 / RTX 5070, но Servo и GPUI не
+  подключены; Linux/macOS GPU-путь не запускался. Это не zero-copy и не
+  результат производительности. Импорт реального Servo surface остаётся P02.3.
+- Изменены `docs/architecture/ADR-003.md`, `docs/plan.md`, `docs/status.md`.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
