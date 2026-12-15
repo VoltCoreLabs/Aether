@@ -6,12 +6,14 @@ desktop сам собирает engine-host отдельным Cargo workspace (
 locked, в отдельном `apps/engine-host/target`) и подключает его как дочерний
 процесс. При `AETHER_WEBVIEW` сохраняется явный override для fixtures. Новый
 `aether-engine-host --stream` отдаёт локальную стартовую страницу, события и
-живые кадры Servo, завершает цикл при EOF и корректно вызывает shutdown.
+живые кадры Servo, принимает bounded Navigate-команды, завершает цикл при EOF
+и корректно вызывает shutdown.
 
-- `cargo check --locked` root — PASS; `cargo run --locked` и
-  `cargo run --locked --all-features` — PASS: traced Servo frame received and
-  presented in the GPUI window. GPUI smoke closed cleanly. The environment logs
-  an existing xkbcommon warning about `/usr/share/omarchy/default/xcompose`.
+- После merge commit `1878139` проверено на main: `cargo run --locked
+  --all-features` собрал engine-host и GPUI получил живые Servo кадры.
+  Обычный `cargo run` и `--all-features` используют один профиль UI/host.
+  Окно завершилось по timeout smoke; xkbcommon вывел существующее предупреждение
+  об отсутствующем `/usr/share/omarchy/default/xcompose`.
 - Engine host fmt/clippy/build/test — PASS; прямой AE01 smoke получил кадр
   320×180 и после закрытия stdin завершился кодом 0.
 - Проверка профиля `cargo run` собирает engine-host в dev или release согласно
@@ -95,11 +97,12 @@ ADR-003 описывает ограничения GPUI 0.3.0. Два теста 
 В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
 существующий parser omnibox. В протоколе появилась bounded UTF-8 команда
 Navigate (до 2 КиБ) и структурированные события адреса, заголовка, загрузки и
-ошибки. BrowserEngine, адресная строка и Servo delegate разрешают навигацию
-только по HTTP к точному origin `127.0.0.1` с портом стартовой страницы; Servo
-отклоняет чужой main-frame origin. UI отображает текущий адрес, title и статус
-загрузки. Поиск и внешняя навигация отключены до security gate G3. Кнопки
-назад/вперёд/обновить и Alt+←/→, Ctrl/⌘+R, F5 сохранены.
+ошибки подключены к production `aether-engine-host --stream`. BrowserEngine,
+адресная строка и Servo delegate разрешают навигацию только по HTTP к точному
+origin `127.0.0.1` с портом стартовой страницы; Servo отклоняет чужой main-frame
+origin. UI отображает текущий адрес, title и статус загрузки. Поиск и внешняя
+навигация отключены до security gate G3. Кнопки назад/вперёд/обновить и
+Alt+←/→, Ctrl/⌘+R, F5 сохранены.
 
 - Сначала добавлен тест round-trip переменного Navigate frame и отказа от
   oversized payload. `cargo test --locked -p render-bridge` — PASS (7 unit и
@@ -111,11 +114,14 @@ Navigate (до 2 КиБ) и структурированные события а
   live navigation на `/about`, title/load events, resize, ввод, прокрутка,
   clean shutdown.
 - Root fmt/clippy/build/test и engine-host fmt/clippy/build/test — PASS.
-  ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого PR ещё не запускались.
-- GUI получает адресное событие от host и собранная GPUI проверена на compile;
-  физический ввод в адресную строку в окне ещё не проверен. Интеграцию обычного
-  `cargo run` обеспечивает отдельный PR #47. Stop, loading/title display,
-  redirects, error page, zoom, favicon и TLS UI остаются открытыми.
+  `cargo run --locked --example input` — PASS; live smoke прошёл и на fixture,
+  и на production engine-host (AE01, local `/about`, title, resize, clean exit).
+  После подключения host `cargo run --locked --all-features` снова показал кадры
+  Servo в GPUI. ОС/архитектура: Linux x86_64.
+- `sh scripts/dev/check-deps.sh` и CI этого обновлённого PR ещё не запускались.
+  Физический ввод с клавиатуры в адресную строку в окне ещё не проверен.
+  Search и remote browsing остаются закрыты до G3. Stop, favicon, error page,
+  zoom и TLS UI остаются открытыми.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 

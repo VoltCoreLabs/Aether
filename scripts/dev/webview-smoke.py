@@ -4,11 +4,15 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+import os
 import sys
 
-binary = Path("apps/engine-host/target/debug/examples/fixture")
+binary = Path(os.environ.get(
+    "AETHER_SMOKE_BINARY", "apps/engine-host/target/debug/examples/fixture"
+))
 if sys.platform == "win32":
-    binary = binary.with_suffix(".exe")
+    if not binary.suffix:
+        binary = binary.with_suffix(".exe")
 
 
 def check():
@@ -65,6 +69,17 @@ def check():
             host.stdin.write(b"R" + struct.pack("<IIf", 320, 180, 1.0))
             host.stdin.flush()
             wait_for_frame_size(320, 180)
+            if binary.name.startswith("aether-engine-host"):
+                target = address.rstrip("/") + "/about"
+                navigation = target.encode()
+                host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)
+                host.stdin.flush()
+                wait_for(b"AETHER_URL=" + target.encode())
+                wait_for("AETHER_TITLE=О проекте".encode())
+                host.communicate(timeout=5)
+                if host.returncode != 0:
+                    raise RuntimeError(f"Shutdown failed: {host.returncode}")
+                return
             time.sleep(0.25)
             for tag in (b"M", b"D", b"U"):
                 host.stdin.write(tag + struct.pack("<fff", 110, 17, 0))
