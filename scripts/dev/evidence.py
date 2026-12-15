@@ -49,21 +49,25 @@ def capture(stream, output):
             print(data.decode("utf8"))
             ready |= b"Aether: Servo DOM ready" in data
             loaded |= b"Load(Complete)" in data
-        elif ready and loaded and data != first:
+        elif ready and loaded:
             width, height = struct.unpack("<II", data[:8])
             pixels = data[8:]
             if not (1 <= width <= 4096 and 1 <= height <= 4096
                     and len(pixels) == width * height * 4):
                 raise ValueError("Invalid frame dimensions")
             background = pixels.count(bytes((18, 24, 39, 255)))
-            if not 28800 < background < 57600:
+            if not width * height // 2 < background < width * height:
+                continue
+            if first is not None and first[:2] != (width, height):
+                first = None
+            if first is not None and pixels == first[2]:
                 continue
             name = "first.png" if first is None else "changed.png"
             (output / name).write_bytes(png(pixels, width, height))
             print(name, f"{width}x{height}", hashlib.sha256(pixels).hexdigest())
             if first is not None:
                 return
-            first = pixels
+            first = (width, height, pixels)
 
 
 def main():
