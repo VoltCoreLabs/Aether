@@ -57,6 +57,27 @@ XDG-каталоги пользователя и копирует бинарни
 
 ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
 
+## P03.4 · IN_PROGRESS · Servo history controls
+
+Добавлены кнопки назад/вперёд/обновить в GPUI и клавиши Alt+←/→, Ctrl/⌘+R,
+F5. Новые команды кодируются в прежнем 13-байтовом control протоколе и вызывают
+`WebView::go_back`, `go_forward`, `reload`; переходы проверяют доступность
+истории. `examples/input` прошёл живой сценарий на Servo: ссылка добавила
+history entry, back/forward изменили состояние, reload повторно загрузил страницу.
+Сначала этот smoke выявил, что локальный HTTP сервер обслуживал только первый
+запрос; fixture переведён на цикл accept, после чего сценарий прошёл.
+
+- `cargo test --locked -p render-bridge` — PASS (8 тестов, включая round-trip
+  трёх новых control команд); Servo `cargo run --locked --example input` — PASS.
+- README проверки root workspace (fmt, clippy, build, test), engine-host
+  workspace (fmt, clippy, build, test) и `cargo run --locked -p aether --example
+  window_smoke` — PASS. GPUI smoke завершил окно корректно; xkbcommon сообщил,
+  что локальный include `/usr/share/omarchy/default/xcompose` отсутствует.
+- Изменения: control codec, BrowserEngine/Servo adapter, fixture и пример
+  проверки, GPUI toolbar/key bindings. P03.4 остаётся открытой: URL bar,
+  переход по адресу, stop, loading/title отображение и другие критерии ещё не
+  реализованы. ОС/архитектура локальной проверки: Linux x86_64.
+
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
 В `ci.yml` gate теперь вызывает `scripts/dev/ci-gate.sh` и требует ровно

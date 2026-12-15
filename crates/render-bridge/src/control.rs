@@ -6,6 +6,9 @@ pub enum Control {
     Backspace,
     Resize(u32, u32, f32),
     Focus(bool),
+    Back,
+    Forward,
+    Reload,
 }
 impl Control {
     pub fn encode(self) -> [u8; 13] {
@@ -25,6 +28,9 @@ impl Control {
             Self::Backspace => b[0] = b'B',
             Self::Focus(true) => b[0] = b'G',
             Self::Focus(false) => b[0] = b'g',
+            Self::Back => b[0] = b'b',
+            Self::Forward => b[0] = b'f',
+            Self::Reload => b[0] = b'l',
             Self::Resize(width, height, scale) => {
                 b[0] = b'R';
                 b[1..5].copy_from_slice(&width.to_le_bytes());
@@ -56,6 +62,9 @@ impl Control {
             b'B' => Some(Self::Backspace),
             b'G' => Some(Self::Focus(true)),
             b'g' => Some(Self::Focus(false)),
+            b'b' => Some(Self::Back),
+            b'f' => Some(Self::Forward),
+            b'l' => Some(Self::Reload),
             _ => None,
         }
     }
@@ -95,5 +104,12 @@ mod tests {
             Control::decode(Control::Resize(960, 600, f32::NAN).encode()),
             None
         );
+    }
+
+    #[test]
+    fn history_controls_round_trip() {
+        for control in [Control::Back, Control::Forward, Control::Reload] {
+            assert_eq!(Control::decode(control.encode()), Some(control));
+        }
     }
 }
