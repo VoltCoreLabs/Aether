@@ -189,6 +189,20 @@ impl BrowserEngine for Engine {
         Some(image.into_raw())
     }
 
+    fn hide(&self) {
+        if let Some(view) = &self.view {
+            view.set_focused(false);
+            view.hide();
+        }
+    }
+
+    fn show(&self) {
+        if let Some(view) = &self.view {
+            view.show();
+            view.set_focused(true);
+        }
+    }
+
     fn close(&mut self) {
         if self.view.take().is_some() {
             self.tick();

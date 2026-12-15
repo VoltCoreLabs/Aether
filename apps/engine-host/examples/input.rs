@@ -59,6 +59,11 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     until(&mut engine, "typed a");
     engine.pointer(20., 100., 1., Action::Wheel(-50.));
     until(&mut engine, "scrolled");
+    engine.hide();
+    engine.show();
+    engine.text("b");
+    until(&mut engine, "typed ab");
+    println!("hidden view restored with DOM state");
     engine.focus(false);
     engine.shutdown();
 }

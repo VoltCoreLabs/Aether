@@ -3,18 +3,23 @@
 В `browser-domain` добавлены `RestoreClosedTab` и `TabRestored`. Операция
 восстанавливает закрытый ID только в исходное окно, делает вкладку активной,
 убирает ID из списка recently closed и воспроизводится через event reducer.
-Повторное восстановление или попытка из другого окна возвращает typed error и
-не меняет состояние. Это модельное поведение; UI и Servo view restore пока не
-подключены.
+GPUI показывает «Закрыть вкладку»/«Восстановить закрытую вкладку»; close скрывает
+текущий Servo WebView и убирает его кадр из окна, restore показывает тот же view.
+Проверка `examples/input` скрыла и показала страницу, затем продолжила ввод в
+существующее поле: значение стало `typed ab`, без перезагрузки документа.
+IPC-команды Hide/Show round-trip проверены и прошли в `webview-smoke.py` вместе
+с реальным Servo host.
 
 - Regression-тест сначала не собрался из-за отсутствующих command/event/error.
   Затем первый прогон поймал неоднозначный error при повторном restore; порядок
   валидации исправлен. `cargo test --locked -p browser-domain --test
   recently_closed` — PASS (2 теста).
 - Root README проверки fmt/clippy/build/test и `cargo run --locked -p aether
-  --example window_smoke` — PASS. `sh scripts/dev/check-deps.sh` — PASS; Servo
-  0.9.0 совпадает с crates.io. Linux x86_64. Engine host не менялся.
-- Осталось в P03.3: duplicate page, реальный Servo mapping, race tests close/load.
+  --example window_smoke` — PASS; engine-host fmt/clippy/build/test — PASS.
+  `sh scripts/dev/check-deps.sh` — PASS; Servo 0.9.0 совпадает с crates.io.
+  Linux x86_64.
+- Остаются полноценное создание/переключение нескольких вкладок, duplicate page,
+  race tests close/load и восстановление view после аварии engine.
 
 ## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
 

@@ -92,6 +92,8 @@ fn main() {
                     }
                 }
                 Some(Control::Focus(focused)) => engine.focus(focused),
+                Some(Control::Hide) => engine.hide(),
+                Some(Control::Show) => engine.show(),
             }
         }
         engine.tick();
