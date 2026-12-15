@@ -47,13 +47,12 @@ fn stream() {
     let wake = engine.notifier();
     println!("AE01");
     let _ = io::stdout().flush();
+    let address = format!("AETHER_URL=http://127.0.0.1:{port}/");
+    let _ = write_packet(b'E', address.as_bytes());
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
-        let mut bytes = [0; 13];
-        while input.read_exact(&mut bytes).is_ok() {
-            if let Some(control) = Control::decode(bytes)
-                && control_tx.send(Some(control)).is_err()
-            {
+        while let Ok(Some(control)) = Control::read(&mut input) {
+            if control_tx.send(Some(control)).is_err() {
                 return;
             }
             wake();
@@ -89,6 +88,19 @@ fn stream() {
                 Control::Back => engine.go_back(),
                 Control::Forward => engine.go_forward(),
                 Control::Reload => engine.reload(),
+                Control::Navigate(value) => {
+                    let accepted = url::Url::parse(&value).is_ok_and(|url| engine.navigate(url));
+                    if !accepted
+                        && write_packet(
+                            b'E',
+                            "AETHER_ERROR=Доступны только страницы локального сервера Aether"
+                                .as_bytes(),
+                        )
+                        .is_err()
+                    {
+                        break 'session;
+                    }
+                }
                 Control::Hide => engine.hide(),
                 Control::Show => engine.show(),
                 Control::Resize(width, height, scale) => {
@@ -102,7 +114,7 @@ fn stream() {
 
         engine.tick();
         for event in engine.events() {
-            if write_packet(b'E', format!("{event:?}").as_bytes()).is_err() {
+            if write_packet(b'E', event.wire_message().as_bytes()).is_err() {
                 break 'session;
             }
         }

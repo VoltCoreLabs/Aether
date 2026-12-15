@@ -1,4 +1,8 @@
-#[derive(Debug, PartialEq, Clone, Copy)]
+use std::io::{self, Read};
+
+const MAX_NAVIGATION_BYTES: usize = 2048;
+
+#[derive(Debug, PartialEq, Clone)]
 pub enum Control {
     Pointer(u8, f32, f32, f32),
     Text(char),
@@ -9,22 +13,37 @@ pub enum Control {
     Back,
     Forward,
     Reload,
+    Navigate(String),
     Hide,
     Show,
 }
 impl Control {
-    pub fn encode(self) -> [u8; 13] {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        if let Self::Navigate(url) = &self {
+            let bytes = url.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > MAX_NAVIGATION_BYTES
+                || url.chars().any(char::is_control)
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut frame = Vec::with_capacity(5 + bytes.len());
+            frame.push(b'N');
+            frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            frame.extend_from_slice(bytes);
+            return Ok(frame);
+        }
         let mut b = [0; 13];
         match self {
             Self::Pointer(tag, x, y, d) => {
-                b[0] = tag;
+                b[0] = *tag;
                 for (dst, v) in b[1..].as_chunks_mut::<4>().0.iter_mut().zip([x, y, d]) {
                     dst.copy_from_slice(&v.to_le_bytes());
                 }
             }
             Self::Text(c) => {
                 b[0] = b'T';
-                b[1..5].copy_from_slice(&(c as u32).to_le_bytes());
+                b[1..5].copy_from_slice(&(*c as u32).to_le_bytes());
             }
             Self::Enter => b[0] = b'E',
             Self::Backspace => b[0] = b'B',
@@ -41,9 +60,41 @@ impl Control {
                 b[5..9].copy_from_slice(&height.to_le_bytes());
                 b[9..13].copy_from_slice(&scale.to_le_bytes());
             }
+            Self::Navigate(_) => unreachable!(),
         }
-        b
+        Ok(b.to_vec())
     }
+
+    pub fn read(reader: &mut impl Read) -> io::Result<Option<Self>> {
+        let mut tag = [0];
+        match reader.read(&mut tag)? {
+            0 => return Ok(None),
+            1 => {}
+            _ => unreachable!(),
+        }
+        if tag[0] == b'N' {
+            let mut length = [0; 4];
+            reader.read_exact(&mut length)?;
+            let length = u32::from_le_bytes(length) as usize;
+            if !(1..=MAX_NAVIGATION_BYTES).contains(&length) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes)?;
+            let url = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+            if url.chars().any(char::is_control) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(Some(Self::Navigate(url)));
+        }
+        let mut frame = [0; 13];
+        frame[0] = tag[0];
+        reader.read_exact(&mut frame[1..])?;
+        Self::decode(frame)
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
     pub fn decode(b: [u8; 13]) -> Option<Self> {
         let word = |i: usize| b[i..i + 4].try_into().unwrap();
         match b[0] {
@@ -78,25 +129,35 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     #[test]
     fn round_trip_and_reject_invalid() {
         let msg = Control::Pointer(b'D', 42., 10., 0.);
-        assert_eq!(Control::decode(msg.encode()), Some(msg));
+        assert_eq!(
+            Control::decode(msg.encode().unwrap().try_into().unwrap()),
+            Some(msg)
+        );
         assert_eq!(Control::decode([255; 13]), None);
         assert_eq!(
-            Control::decode(Control::Focus(true).encode()),
+            Control::decode(Control::Focus(true).encode().unwrap().try_into().unwrap()),
             Some(Control::Focus(true))
         );
         assert_eq!(
-            Control::decode(Control::Focus(false).encode()),
+            Control::decode(Control::Focus(false).encode().unwrap().try_into().unwrap()),
             Some(Control::Focus(false))
         );
         assert_eq!(
-            Control::decode(Control::Pointer(b'M', f32::NAN, 1., 0.).encode()),
+            Control::decode(
+                Control::Pointer(b'M', f32::NAN, 1., 0.)
+                    .encode()
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
             None
         );
         assert_eq!(
-            Control::decode(Control::Text('?').encode()),
+            Control::decode(Control::Text('?').encode().unwrap().try_into().unwrap()),
             Some(Control::Text('?'))
         );
     }
@@ -104,10 +165,28 @@ mod tests {
     #[test]
     fn resize_round_trips_and_rejects_out_of_range_values() {
         let resize = Control::Resize(960, 600, 2.0);
-        assert_eq!(Control::decode(resize.encode()), Some(resize));
-        assert_eq!(Control::decode(Control::Resize(0, 600, 1.0).encode()), None);
         assert_eq!(
-            Control::decode(Control::Resize(960, 600, f32::NAN).encode()),
+            Control::decode(resize.encode().unwrap().try_into().unwrap()),
+            Some(resize)
+        );
+        assert_eq!(
+            Control::decode(
+                Control::Resize(0, 600, 1.0)
+                    .encode()
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            Control::decode(
+                Control::Resize(960, 600, f32::NAN)
+                    .encode()
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
             None
         );
     }
@@ -121,7 +200,23 @@ mod tests {
             Control::Hide,
             Control::Show,
         ] {
-            assert_eq!(Control::decode(control.encode()), Some(control));
+            assert_eq!(
+                Control::decode(control.encode().unwrap().try_into().unwrap()),
+                Some(control)
+            );
         }
+    }
+
+    #[test]
+    fn navigation_control_round_trips_with_bounded_utf8_payload() {
+        let control = Control::Navigate("http://127.0.0.1:8080/about?q=tea".into());
+        let mut bytes = Cursor::new(control.clone().encode().unwrap());
+        assert_eq!(Control::read(&mut bytes).unwrap(), Some(control));
+
+        let mut oversized = Cursor::new([b'N', 1, 8, 0, 0]);
+        assert_eq!(
+            Control::read(&mut oversized).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 }
