@@ -31,6 +31,8 @@ struct StartPage {
     address: String,
     address_input: String,
     local_origin: Option<url::Url>,
+    page_title: String,
+    loading: bool,
     tab: TabId,
 }
 
@@ -118,7 +120,15 @@ impl Render for StartPage {
                                 if self.address.is_empty() {
                                     "Введите адрес или поисковый запрос".into()
                                 } else {
-                                    self.address.clone()
+                                    format!(
+                                        "{}{}",
+                                        if self.loading {
+                                            "Загрузка · "
+                                        } else {
+                                            ""
+                                        },
+                                        self.address
+                                    )
                                 }
                             } else {
                                 self.address_input.clone()
@@ -230,6 +240,7 @@ impl Render for StartPage {
                 )
             })
             .child(self.status.clone())
+            .child(self.page_title.clone())
             .child(div().text_size(px(48.)).child("Aether"))
             .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
                 "Вкладка {}   ·   Предпросмотр интерфейса",
@@ -329,6 +340,8 @@ impl StartPage {
             address: String::new(),
             address_input: String::new(),
             local_origin: None,
+            page_title: String::new(),
+            loading: false,
         };
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
@@ -393,8 +406,22 @@ impl StartPage {
                                     if let Ok(url) = url::Url::parse(value) {
                                         this.address = url.to_string();
                                         this.address_input.clear();
-                                        this.local_origin = Some(url);
+                                        if this.local_origin.is_none() {
+                                            this.local_origin = Some(url);
+                                        }
                                     }
+                                } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
+                                    this.page_title = title.to_owned();
+                                } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
+                                    this.loading = load != "Complete";
+                                    if this.loading {
+                                        this.status = "Загрузка страницы…".into();
+                                    } else if this.status.starts_with("Загрузка") {
+                                        this.status.clear();
+                                    }
+                                } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
+                                    this.loading = false;
+                                    this.status = format!("Ошибка Servo: {error}");
                                 } else if let Some(cursor) = cursor_style(&s) {
                                     this.cursor = cursor;
                                 } else {

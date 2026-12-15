@@ -70,11 +70,12 @@ ADR-003 описывает ограничения GPUI 0.3.0. Два теста 
 
 В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
 существующий parser omnibox. В протоколе появилась bounded UTF-8 команда
-Navigate (до 2 КиБ) и событие с адресом локальной страницы. BrowserEngine и
-Servo принимают только HTTP URL на точном origin `127.0.0.1` с портом стартовой
-страницы; UI и host повторно проверяют этот origin. Поиск и внешние сайты
-показывают статус и не загружаются до security gate G3. Кнопки назад/вперёд/
-обновить и Alt+←/→, Ctrl/⌘+R, F5 сохранены.
+Navigate (до 2 КиБ) и структурированные события адреса, заголовка, загрузки и
+ошибки. BrowserEngine, адресная строка и Servo delegate разрешают навигацию
+только по HTTP к точному origin `127.0.0.1` с портом стартовой страницы; Servo
+отклоняет чужой main-frame origin. UI отображает текущий адрес, title и статус
+загрузки. Поиск и внешняя навигация отключены до security gate G3. Кнопки
+назад/вперёд/обновить и Alt+←/→, Ctrl/⌘+R, F5 сохранены.
 
 - Сначала добавлен тест round-trip переменного Navigate frame и отказа от
   oversized payload. `cargo test --locked -p render-bridge` — PASS (7 unit и
@@ -83,7 +84,8 @@ Servo принимают только HTTP URL на точном origin `127.0.0
 - `cargo run --locked --example input` в `apps/engine-host` — PASS: Servo
   открыл локальный `/navigation`, удалённый URL отвергнут.
   `python3 -B scripts/dev/webview-smoke.py` — PASS: AE01, адрес fixture,
-  live navigation на `/about`, resize, ввод, прокрутка, clean shutdown.
+  live navigation на `/about`, title/load events, resize, ввод, прокрутка,
+  clean shutdown.
 - Root fmt/clippy/build/test и engine-host fmt/clippy/build/test — PASS.
   ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого PR ещё не запускались.
 - GUI получает адресное событие от host и собранная GPUI проверена на compile;

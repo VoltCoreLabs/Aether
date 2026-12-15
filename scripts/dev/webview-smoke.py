@@ -58,7 +58,7 @@ def check():
             else:
                 raise RuntimeError("Missing handshake")
             address = wait_for(b"AETHER_URL=").decode().split("=", 1)[1]
-            wait_for(b"Load(Complete)")
+            wait_for(b"AETHER_LOAD=Complete")
             host.stdin.write(b"R" + struct.pack("<IIf", 640, 360, 2.0))
             host.stdin.flush()
             wait_for_frame_size(640, 360)

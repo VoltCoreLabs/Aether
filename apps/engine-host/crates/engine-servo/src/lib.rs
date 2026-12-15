@@ -28,6 +28,7 @@ struct Probe {
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
     events: RefCell<Vec<Event>>,
+    local_port: Cell<Option<u16>>,
 }
 
 #[derive(Debug)]
@@ -37,6 +38,18 @@ pub enum Event {
     Load(servo::LoadStatus),
     Error(String),
     Cursor(servo::Cursor),
+}
+impl Event {
+    pub fn wire_message(&self) -> String {
+        match self {
+            Self::Title(Some(title)) => format!("AETHER_TITLE={title}"),
+            Self::Title(None) => "AETHER_TITLE=".into(),
+            Self::Url(url) => format!("AETHER_URL={url}"),
+            Self::Load(status) => format!("AETHER_LOAD={status:?}"),
+            Self::Error(error) => format!("AETHER_ERROR={error}"),
+            Self::Cursor(cursor) => format!("Cursor({cursor:?})"),
+        }
+    }
 }
 impl WebViewDelegate for Probe {
     fn notify_url_changed(&self, _: WebView, url: url::Url) {
@@ -55,6 +68,16 @@ impl WebViewDelegate for Probe {
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
         self.events.borrow_mut().push(Event::Cursor(cursor));
+    }
+    fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
+        let allowed = self.local_port.get().is_some_and(|port| {
+            is_allowed_local_url(std::num::NonZeroU16::new(port), &request.url)
+        });
+        if allowed {
+            request.allow();
+        } else {
+            request.deny();
+        }
     }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.frame.set(true);
@@ -168,6 +191,7 @@ impl BrowserEngine for Engine {
     fn open_local(&mut self, port: std::num::NonZeroU16) {
         self.close();
         self.probe = Rc::default();
+        self.probe.local_port.set(Some(port.get()));
         let view = WebViewBuilder::new(&self.engine, self.context.clone())
             .url(
                 format!("http://127.0.0.1:{port}/")

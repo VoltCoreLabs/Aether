@@ -109,7 +109,7 @@ fn main() {
         engine.tick();
         for event in engine.events() {
             if stream {
-                if packet(b'E', format!("{event:?}").as_bytes()).is_err() {
+                if packet(b'E', event.wire_message().as_bytes()).is_err() {
                     engine.shutdown();
                     return;
                 }
