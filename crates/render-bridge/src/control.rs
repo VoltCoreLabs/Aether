@@ -9,6 +9,8 @@ pub enum Control {
     Back,
     Forward,
     Reload,
+    Hide,
+    Show,
 }
 impl Control {
     pub fn encode(self) -> [u8; 13] {
@@ -31,6 +33,8 @@ impl Control {
             Self::Back => b[0] = b'b',
             Self::Forward => b[0] = b'f',
             Self::Reload => b[0] = b'l',
+            Self::Hide => b[0] = b'h',
+            Self::Show => b[0] = b's',
             Self::Resize(width, height, scale) => {
                 b[0] = b'R';
                 b[1..5].copy_from_slice(&width.to_le_bytes());
@@ -65,6 +69,8 @@ impl Control {
             b'b' => Some(Self::Back),
             b'f' => Some(Self::Forward),
             b'l' => Some(Self::Reload),
+            b'h' => Some(Self::Hide),
+            b's' => Some(Self::Show),
             _ => None,
         }
     }
@@ -108,7 +114,13 @@ mod tests {
 
     #[test]
     fn history_controls_round_trip() {
-        for control in [Control::Back, Control::Forward, Control::Reload] {
+        for control in [
+            Control::Back,
+            Control::Forward,
+            Control::Reload,
+            Control::Hide,
+            Control::Show,
+        ] {
             assert_eq!(Control::decode(control.encode()), Some(control));
         }
     }

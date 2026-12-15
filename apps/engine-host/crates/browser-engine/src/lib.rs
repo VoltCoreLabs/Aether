@@ -8,6 +8,8 @@ pub trait BrowserEngine {
     fn reload(&self);
     fn can_go_back(&self) -> bool;
     fn can_go_forward(&self) -> bool;
+    fn hide(&self);
+    fn show(&self);
     fn close(&mut self);
     fn shutdown(self);
 }

@@ -13,12 +13,15 @@ if sys.platform == "win32":
 
 def check():
     with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as host:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
         def packet():
             while True:
                 tag = host.stdout.read(1)
                 if tag not in (b"E", b"F"):
-                    raise RuntimeError("Unexpected end of Servo stream")
+                    error = host.stderr.read().decode("utf-8", "replace")
+                    raise RuntimeError(
+                        f"Unexpected end of Servo stream (exit={host.poll()}): {error}"
+                    )
                 size = int.from_bytes(host.stdout.read(4), "little")
                 if size > 67_108_872:
                     raise ValueError("Oversized packet")
@@ -72,6 +75,15 @@ def check():
             host.stdin.write(b"T" + struct.pack("<III", ord("a"), 0, 0))
             host.stdin.flush()
             wait_for(b"Input: ")
+            host.stdin.write(b"h" * 13)
+            host.stdin.flush()
+            time.sleep(0.15)
+            host.stdin.write(b"s" * 13)
+            host.stdin.flush()
+            time.sleep(0.15)
+            host.stdin.write(b"T" + struct.pack("<III", ord("b"), 0, 0))
+            host.stdin.flush()
+            wait_for(b"Input: Servoab")
             host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -60))
             host.stdin.flush()
             wait_for(b"Scroll: 60")

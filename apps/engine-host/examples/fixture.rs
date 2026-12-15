@@ -95,6 +95,8 @@ fn main() {
                 Some(Control::Back) => engine.go_back(),
                 Some(Control::Forward) => engine.go_forward(),
                 Some(Control::Reload) => engine.reload(),
+                Some(Control::Hide) => engine.hide(),
+                Some(Control::Show) => engine.show(),
             }
         }
         engine.tick();

@@ -447,9 +447,22 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.3 · IN_PROGRESS · Windows x64
+## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
 
-В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты. fmt, clippy, build, test обоих workspace прошли.
+GPUI-кнопки закрытия и восстановления подключены к BrowserState и production
+engine-host. Закрытие скрывает текущий Servo WebView, восстановление показывает
+его же с прежним DOM; история и состояние формы не теряются. History controls
+и root launcher остаются подключены.
+
+- Регрессионный `cargo run --locked --example input` проверяет hide/show и
+  продолжает ввод с `typed a` до `typed ab`; Servo history back/forward/reload
+  также проходит. `scripts/dev/webview-smoke.py` выполняет hide/show через IPC.
+- Root и engine-host fmt/clippy/build/test — PASS; P03.3 тесты browser-domain
+  проходят. ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого обновления
+  ещё не запускались.
+- P03.3 остаётся открытой: несколько активных вкладок и views, дублирование
+  страницы, fallback при закрытии активной вкладки и race/crash tests.
+
 
 ## P01.2 · Локальная проверка
 

@@ -1,4 +1,4 @@
-use browser_domain::TabId;
+use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
@@ -27,6 +27,9 @@ struct StartPage {
     scale: Rc<Cell<f32>>,
     focus: FocusHandle,
     tab: TabId,
+    browser: BrowserState,
+    window_id: WindowId,
+    closed: bool,
 }
 
 impl Render for StartPage {
@@ -60,112 +63,131 @@ impl Render for StartPage {
                     .child(div().child("↻").on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, _| this.send(Control::Reload)),
-                    )),
+                    ))
+                    .when(!self.closed, |row| {
+                        row.child(div().child("Закрыть вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_tab(cx)),
+                        ))
+                    })
+                    .when(self.closed, |row| {
+                        row.child(div().child("Восстановить закрытую вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.restore_tab(cx)),
+                        ))
+                    }),
             )
-            .when_some(self.frame.clone(), |root, image| {
-                let bounds = self.bounds.clone();
-                let last_size = self.last_size.clone();
-                let resize = self.input.clone();
-                let scale = self.scale.clone();
-                root.child(
-                    div()
-                        .cursor(self.cursor)
-                        .relative()
-                        .flex_1()
-                        .w_full()
-                        .h_full()
-                        .track_focus(&self.focus)
-                        .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
-                            this.pointer(e.position, b'M', 0.)
-                        }))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                w.focus(&this.focus, cx);
-                                this.pointer(e.position, b'D', 0.);
-                            }),
-                        )
-                        .on_mouse_up(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
-                                this.pointer(e.position, b'U', 0.)
-                            }),
-                        )
-                        .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
-                            this.pointer(
-                                e.position,
-                                b'W',
-                                servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
+            .when_some(
+                (!self.closed).then(|| self.frame.clone()).flatten(),
+                |root, image| {
+                    let bounds = self.bounds.clone();
+                    let last_size = self.last_size.clone();
+                    let resize = self.input.clone();
+                    let scale = self.scale.clone();
+                    root.child(
+                        div()
+                            .cursor(self.cursor)
+                            .relative()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .track_focus(&self.focus)
+                            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
+                                this.pointer(e.position, b'M', 0.)
+                            }))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                                    w.focus(&this.focus, cx);
+                                    this.pointer(e.position, b'D', 0.);
+                                }),
                             )
-                        }))
-                        .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
-                            let k = &e.keystroke;
-                            if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform {
-                                match k.key.as_str() {
-                                    "left" => {
-                                        this.send(Control::Back);
-                                        return;
+                            .on_mouse_up(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
+                                    this.pointer(e.position, b'U', 0.)
+                                }),
+                            )
+                            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
+                                this.pointer(
+                                    e.position,
+                                    b'W',
+                                    servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
+                                )
+                            }))
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
+                                let k = &e.keystroke;
+                                if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
+                                {
+                                    match k.key.as_str() {
+                                        "left" => {
+                                            this.send(Control::Back);
+                                            return;
+                                        }
+                                        "right" => {
+                                            this.send(Control::Forward);
+                                            return;
+                                        }
+                                        _ => {}
                                     }
-                                    "right" => {
-                                        this.send(Control::Forward);
-                                        return;
-                                    }
-                                    _ => {}
                                 }
-                            }
-                            if (k.modifiers.control || k.modifiers.platform)
-                                && k.key.eq_ignore_ascii_case("r")
-                            {
-                                this.send(Control::Reload);
-                                return;
-                            }
-                            if k.key == "f5" {
-                                this.send(Control::Reload);
-                                return;
-                            }
-                            if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
-                                return;
-                            }
-                            match k.key.as_str() {
-                                "enter" => this.send(Control::Enter),
-                                "backspace" => this.send(Control::Backspace),
-                                "space" => this.send(Control::Text(' ')),
-                                _ => {
-                                    if let Some(chars) = &k.key_char {
-                                        for c in chars.chars() {
-                                            this.send(Control::Text(c));
+                                if (k.modifiers.control || k.modifiers.platform)
+                                    && k.key.eq_ignore_ascii_case("r")
+                                {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
+                                if k.key == "f5" {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
+                                if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
+                                    return;
+                                }
+                                match k.key.as_str() {
+                                    "enter" => this.send(Control::Enter),
+                                    "backspace" => this.send(Control::Backspace),
+                                    "space" => this.send(Control::Text(' ')),
+                                    _ => {
+                                        if let Some(chars) = &k.key_char {
+                                            for c in chars.chars() {
+                                                this.send(Control::Text(c));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }))
-                        .child(WebContent(image))
-                        .child(
-                            gpui::canvas(
-                                move |b, window, _| {
-                                    bounds.set(b);
-                                    let factor = window.scale_factor();
-                                    scale.set(factor);
-                                    let width = (f32::from(b.size.width) * factor).round() as u32;
-                                    let height = (f32::from(b.size.height) * factor).round() as u32;
-                                    if width > 0
-                                        && height > 0
-                                        && width <= 4096
-                                        && height <= 4096
-                                        && last_size.replace((width, height, factor.to_bits()))
-                                            != (width, height, factor.to_bits())
-                                        && let Some(tx) = &resize
-                                    {
-                                        let _ = tx.try_send(Control::Resize(width, height, factor));
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-            })
+                            }))
+                            .child(WebContent(image))
+                            .child(
+                                gpui::canvas(
+                                    move |b, window, _| {
+                                        bounds.set(b);
+                                        let factor = window.scale_factor();
+                                        scale.set(factor);
+                                        let width =
+                                            (f32::from(b.size.width) * factor).round() as u32;
+                                        let height =
+                                            (f32::from(b.size.height) * factor).round() as u32;
+                                        if width > 0
+                                            && height > 0
+                                            && width <= 4096
+                                            && height <= 4096
+                                            && last_size.replace((width, height, factor.to_bits()))
+                                                != (width, height, factor.to_bits())
+                                            && let Some(tx) = &resize
+                                        {
+                                            let _ =
+                                                tx.try_send(Control::Resize(width, height, factor));
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                },
+            )
             .child(self.status.clone())
             .child(div().text_size(px(48.)).child("Aether"))
             .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
@@ -228,12 +250,69 @@ impl StartPage {
             ));
         }
     }
+    fn close_tab(&mut self, cx: &mut Context<Self>) {
+        match self.browser.dispatch(BrowserCommand::CloseTab {
+            window_id: self.window_id,
+            tab_id: self.tab,
+        }) {
+            Ok(_) => {
+                self.closed = true;
+                self.status = "Вкладка закрыта".into();
+                self.send(Control::Hide);
+                cx.notify();
+            }
+            Err(error) => self.status = format!("Не удалось закрыть вкладку: {error:?}"),
+        }
+    }
+
+    fn restore_tab(&mut self, cx: &mut Context<Self>) {
+        match self.browser.dispatch(BrowserCommand::RestoreClosedTab {
+            window_id: self.window_id,
+            tab_id: self.tab,
+        }) {
+            Ok(_) => {
+                self.closed = false;
+                self.status = "Вкладка восстановлена".into();
+                self.send(Control::Show);
+                cx.notify();
+            }
+            Err(error) => self.status = format!("Не удалось восстановить вкладку: {error:?}"),
+        }
+    }
+
     fn new(
         tab: TabId,
         engine_host: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let profile_id = ProfileId::new(1).expect("nonzero profile ID");
+        let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
+        let window_id = WindowId::new(1).expect("nonzero window ID");
+        let mut browser = BrowserState::default();
+        browser
+            .dispatch(BrowserCommand::CreateProfile {
+                id: profile_id,
+                name: "Default".into(),
+            })
+            .expect("create default profile");
+        browser
+            .dispatch(BrowserCommand::CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: "Personal".into(),
+            })
+            .expect("create default workspace");
+        browser
+            .dispatch(BrowserCommand::OpenWindow {
+                id: window_id,
+                profile_id,
+                workspace_id,
+            })
+            .expect("open default window");
+        browser
+            .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
+            .expect("open initial tab");
         let mut page = Self {
             tab,
             frame: None,
@@ -244,6 +323,9 @@ impl StartPage {
             last_size: Rc::new(Cell::new((0, 0, 0))),
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
+            browser,
+            window_id,
+            closed: false,
         };
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));

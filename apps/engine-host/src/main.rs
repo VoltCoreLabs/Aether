@@ -89,6 +89,8 @@ fn stream() {
                 Control::Back => engine.go_back(),
                 Control::Forward => engine.go_forward(),
                 Control::Reload => engine.reload(),
+                Control::Hide => engine.hide(),
+                Control::Show => engine.show(),
                 Control::Resize(width, height, scale) => {
                     if engine.resize(width, height, scale) {
                         size = (width, height);
