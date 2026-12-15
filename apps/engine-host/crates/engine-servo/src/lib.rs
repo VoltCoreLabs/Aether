@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod gpu;
 mod input;
 use browser_engine::BrowserEngine;
@@ -125,7 +125,7 @@ pub struct Engine {
     probe: Rc<Probe>,
     context: Rc<dyn RenderingContext>,
     engine: servo::Servo,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     _host: Option<gpu::Host>,
 }
 
@@ -153,7 +153,7 @@ pub fn lifecycle_smoke() {
 }
 
 pub fn create() -> Engine {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let gpu = if std::env::var_os("AETHER_GPU").as_deref() == Some(std::ffi::OsStr::new("1")) {
         gpu::create()
             .map_err(|err| eprintln!("Aether GPU unavailable: {err}; falling back"))
@@ -164,12 +164,12 @@ pub fn create() -> Engine {
     let software = || -> Rc<dyn RenderingContext> {
         Rc::new(SoftwareRenderingContext::new((320u32, 180u32).into()).expect("surface"))
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let (context, host) = match gpu {
         Some((ctx, host)) => (ctx, Some(host)),
         None => (software(), None),
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let context = software();
     context.make_current().expect("current surface");
     let (tx, rx) = sync_channel(1);
@@ -182,7 +182,7 @@ pub fn create() -> Engine {
         probe: Rc::default(),
         context,
         engine: start(Wake(tx)),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         _host: host,
     }
 }
@@ -334,7 +334,7 @@ mod tests {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn rejects_software_renderers() {
     for name in [

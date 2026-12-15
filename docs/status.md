@@ -545,3 +545,27 @@ README ссылается на `design.md` и уточняет, что файл 
 
 - `git diff --check` — PASS. Проверка Cargo не запускалась: изменена только
   документация.
+
+## 2026-12-15 · P02.3 · Linux GPU context · IN_PROGRESS
+
+Добавлен opt-in `AETHER_GPU=1` для Linux: Servo создаёт скрытое окно через
+Winit и аппаратный OpenGL context поверх Wayland/X11. Программные GL renderer
+отклоняются, ошибка инициализации сохраняет рабочий software fallback.
+Стандартный режим не изменён. Прямого импорта Servo texture в GPUI, GPU
+synchronization между процессами и device-loss recovery пока нет.
+
+- Regression test `rejects_software_renderers` — PASS. Linux live smoke под
+  Wayland получил кадры 640×360 и 320×180, выполнил ввод и локальную навигацию;
+  renderer сообщил `Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2)`.
+- Один 720p readback прогон, Linux x86_64 / Intel Iris Xe: software p50/p95
+  4361/10878 мкс, 641.2 MB/s; GPU p50/p95 4312/8264 мкс, 745.3 MB/s.
+  Синтетический input-to-CPU-frame p50/p95: software 19898/23782 мкс, GPU
+  19856/25499 мкс. Это единичное измерение и не доказывает ускорение или
+  задержку фактического показа; загрузка GPU не измерялась.
+- Root fmt/clippy/build/test и `cargo run --locked -p aether --example
+  window_smoke` — PASS. Engine host fmt/clippy/build/test,
+  `cargo run --locked --example input`, `cargo build --locked --example fixture`
+  и GPU `webview-smoke.py` — PASS. `sh scripts/dev/check-deps.sh` — PASS,
+  Servo 0.9.0 совпадает с crates.io. `git diff --check` — PASS.
+- CI ожидает запуска на опубликованной ветке. На других ОС аппаратный контекст
+  этим изменением не добавлен; P02.3 остаётся IN_PROGRESS.
