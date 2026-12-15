@@ -366,3 +366,7 @@ callback вызывает `Window::remove_window`, `on_window_closed` фикси
 последнего окна и завершает event loop. Команда с 30-секундным пределом завершилась
 успешно: `Aether: GPUI rendered a frame and closed the window cleanly`.
 Проверены `cargo fmt --all -- --check` и запуск примера.
+
+## P02.1 · IN_PROGRESS
+
+Windows x64: readback, 60 кадров Servo в трёх разрешениях. Тест перцентилей и пропускной способности, fmt, clippy, build, test обоих workspace прошли после cargo clean -p render-bridge. Результаты в docs/readback.md. Остались GPU и задержка ввода.
