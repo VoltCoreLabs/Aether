@@ -108,6 +108,10 @@ IPC и передача кадров отсутствуют.
 Следующий пункт плана: P00.6 — подтвердить failure gate в CI и записать
 инструкции для владельца GitHub settings.
 
+## P02.5 · IN_PROGRESS · Windows x64
+
+В apps/engine-host команда cargo run --locked -p engine-servo --example multi_view проверила шесть активаций в группах из двух и четырёх WebView: фокус только у активного, цвет центрального пикселя соответствует странице. Добавлен запуск на Linux CI, actionlint прошёл. Потеря контекста и смена монитора не проверены. fmt, clippy, build, test обоих workspace прошли.
+
 ## 2026-12-14 · P01.5 · DONE — локальные проверки Linux x86_64
 
 В `feat/p01.5-gpui-resize` GPUI теперь измеряет область WebContent, переводит

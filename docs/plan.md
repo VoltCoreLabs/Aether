@@ -609,6 +609,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
   - В CPU-пути исключена промежуточная копия RGBA (14 745 600 байт на QHD-кадр). cargo test --locked --example fixture проверяет формат и границы, evidence.py получил два разных кадра. Это не GPU zero-copy.
 - [ ] **P02.5** Multi-WebView: две/четыре поверхности, правильные boundaries/focus, inactive views не рендерятся без нужды. Handle context loss/resize, HiDPI, fullscreen, monitor switch, clip, overlays.
+  - В apps/engine-host команда cargo run --locked -p engine-servo --example multi_view проверила шесть активаций в группах из двух и четырёх WebView: фокус только у активного, цвет центрального пикселя соответствует странице. Добавлен запуск на Linux CI, actionlint прошёл. Потеря контекста и смена монитора не проверены.
 - [ ] **P02.6** Render stress/soak и CI test tiers. Создать documented hardware check procedure, performance report и architecture review. Зафиксировать go/no-go для GPUI + Servo на каждой ОС.
 
 P02.3: [аппаратный тест обмена текстурами](../tools/gpu-probe/README.md) прошёл на Windows. В браузере сохраняется CPU-передача.
