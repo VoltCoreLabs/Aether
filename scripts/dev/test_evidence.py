@@ -18,8 +18,9 @@ class EvidenceTest(unittest.TestCase):
             pixels = bytes((18, 24, 39, 255)) * (w * h - 1) + bytes([value] * 4)
             return packet(b"F", struct.pack("<II", w, h) + pixels)
 
-        start = (b"AE01\n" + packet(b"E", b"Aether: Servo DOM ready")
-                 + packet(b"E", b"Load(Complete)"))
+        start = (b"AE01\n"
+                 + packet(b"E", b"AETHER_TITLE=Aether: Servo DOM ready")
+                 + packet(b"E", b"AETHER_LOAD=Complete"))
         for w, h in [(320, 180), (640, 360)]:
             with self.subTest(width=w), TemporaryDirectory() as tmp:
                 out = Path(tmp)

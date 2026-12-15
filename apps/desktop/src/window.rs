@@ -1,3 +1,4 @@
+use aether::omnibox::{self, Intent};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -26,6 +27,12 @@ struct StartPage {
     last_size: Rc<Cell<(u32, u32, u32)>>,
     scale: Rc<Cell<f32>>,
     focus: FocusHandle,
+    address_focus: FocusHandle,
+    address: String,
+    address_input: String,
+    local_origin: Option<url::Url>,
+    page_title: String,
+    loading: bool,
     tab: TabId,
     browser: BrowserState,
     window_id: WindowId,
@@ -41,8 +48,6 @@ impl Render for StartPage {
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
             .gap_3()
             .bg(rgb(0x121827))
             .text_color(rgb(0xc8f4eb))
@@ -64,6 +69,74 @@ impl Render for StartPage {
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, _| this.send(Control::Reload)),
                     ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .bg(rgb(0x20243a))
+                            .text_color(rgb(0xe8eaf4))
+                            .track_focus(&self.address_focus)
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.address_focus, cx);
+                                }),
+                            )
+                            .on_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    let key = &event.keystroke;
+                                    if (key.modifiers.control || key.modifiers.platform)
+                                        && key.key.eq_ignore_ascii_case("l")
+                                    {
+                                        this.address_input.clear();
+                                        window.focus(&this.address_focus, cx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if key.modifiers.control
+                                        || key.modifiers.platform
+                                        || key.modifiers.alt
+                                    {
+                                        return;
+                                    }
+                                    match key.key.as_str() {
+                                        "enter" => this.submit_address(cx),
+                                        "backspace" => {
+                                            this.address_input.pop();
+                                            cx.notify();
+                                        }
+                                        "space" => {
+                                            this.address_input.push(' ');
+                                            cx.notify();
+                                        }
+                                        _ => {
+                                            if let Some(chars) = &key.key_char {
+                                                this.address_input.push_str(chars);
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(if self.address_input.is_empty() {
+                                if self.address.is_empty() {
+                                    "Введите адрес или поисковый запрос".into()
+                                } else {
+                                    format!(
+                                        "{}{}",
+                                        if self.loading {
+                                            "Загрузка · "
+                                        } else {
+                                            ""
+                                        },
+                                        self.address
+                                    )
+                                }
+                            } else {
+                                self.address_input.clone()
+                            }),
+                    )
                     .when(!self.closed, |row| {
                         row.child(div().child("Закрыть вкладку").on_mouse_down(
                             gpui::MouseButton::Left,
@@ -189,6 +262,7 @@ impl Render for StartPage {
                 },
             )
             .child(self.status.clone())
+            .child(self.page_title.clone())
             .child(div().text_size(px(48.)).child("Aether"))
             .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
                 "Вкладка {}   ·   Предпросмотр интерфейса",
@@ -237,6 +311,29 @@ impl StartPage {
         if let Some(tx) = &self.input {
             let _ = tx.try_send(c);
         }
+    }
+    fn submit_address(&mut self, cx: &mut Context<Self>) {
+        match omnibox::parse(&self.address_input) {
+            Ok(Intent::Navigate(url)) => {
+                let same_origin = self
+                    .local_origin
+                    .as_ref()
+                    .is_some_and(|current| allows_local_navigation(current, &url));
+                if same_origin {
+                    self.address = url.to_string();
+                    self.address_input.clear();
+                    self.status = "Загрузка локальной страницы…".into();
+                    self.send(Control::Navigate(url.to_string()));
+                } else {
+                    self.status = "Внешняя навигация отключена до проверки изоляции".into();
+                }
+            }
+            Ok(Intent::Search(_)) => {
+                self.status = "Поиск отключён до проверки изоляции".into();
+            }
+            Err(error) => self.status = format!("Некорректный адрес: {error:?}"),
+        }
+        cx.notify();
     }
     fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
         let bounds = self.bounds.get();
@@ -323,6 +420,12 @@ impl StartPage {
             last_size: Rc::new(Cell::new((0, 0, 0))),
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
+            address_focus: cx.focus_handle(),
+            address: String::new(),
+            address_input: String::new(),
+            local_origin: None,
+            page_title: String::new(),
+            loading: false,
             browser,
             window_id,
             closed: false,
@@ -359,13 +462,8 @@ impl StartPage {
                 }
             });
             while let Ok(cmd) = closed.recv() {
-                if child
-                    .stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(&cmd.encode())
-                    .is_err()
-                {
+                let Ok(bytes) = cmd.encode() else { break };
+                if child.stdin.as_mut().unwrap().write_all(&bytes).is_err() {
                     break;
                 }
             }
@@ -388,10 +486,31 @@ impl StartPage {
                     .update(cx, |this, cx| {
                         match packet {
                             Packet::Event(s) => {
-                                if let Some(cursor) = cursor_style(&s) {
+                                if let Some(value) = s.strip_prefix("AETHER_URL=") {
+                                    if let Ok(url) = url::Url::parse(value) {
+                                        this.address = url.to_string();
+                                        this.address_input.clear();
+                                        if this.local_origin.is_none() {
+                                            this.local_origin = Some(url);
+                                        }
+                                    }
+                                } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
+                                    this.page_title = title.to_owned();
+                                } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
+                                    this.loading = load != "Complete";
+                                    if this.loading {
+                                        this.status = "Загрузка страницы…".into();
+                                    } else if this.status.starts_with("Загрузка") {
+                                        this.status.clear();
+                                    }
+                                } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
+                                    this.loading = false;
+                                    this.status = format!("Ошибка Servo: {error}");
+                                } else if let Some(cursor) = cursor_style(&s) {
                                     this.cursor = cursor;
+                                } else {
+                                    this.status = s;
                                 }
-                                this.status = s;
                             }
                             Packet::Frame {
                                 width,
@@ -427,6 +546,14 @@ impl StartPage {
         .detach();
         page
     }
+}
+
+fn allows_local_navigation(current: &url::Url, target: &url::Url) -> bool {
+    target.origin() == current.origin()
+        && target.scheme() == "http"
+        && target.host_str() == Some("127.0.0.1")
+        && target.username().is_empty()
+        && target.password().is_none()
 }
 
 fn servo_wheel_delta(delta: Pixels) -> f32 {
@@ -465,6 +592,31 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
         "RowResize" => G::ResizeRow,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn address_bar_allows_only_the_current_local_origin() {
+        let current = url::Url::parse("http://127.0.0.1:8080/").unwrap();
+        assert!(allows_local_navigation(
+            &current,
+            &url::Url::parse("http://127.0.0.1:8080/about?q=local").unwrap()
+        ));
+        for denied in [
+            "https://127.0.0.1:8080/",
+            "http://127.0.0.1:8081/",
+            "http://localhost:8080/",
+            "http://127.0.0.1:8080@attacker.example/",
+        ] {
+            assert!(
+                !allows_local_navigation(&current, &url::Url::parse(denied).unwrap()),
+                "accepted {denied}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

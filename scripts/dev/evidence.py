@@ -47,8 +47,8 @@ def capture(stream, output):
             raise ValueError("Truncated packet")
         if tag == b"E":
             print(data.decode("utf8"))
-            ready |= b"Aether: Servo DOM ready" in data
-            loaded |= b"Load(Complete)" in data
+            ready |= b"AETHER_TITLE=Aether: Servo DOM ready" in data
+            loaded |= b"AETHER_LOAD=Complete" in data
         elif ready and loaded:
             width, height = struct.unpack("<II", data[:8])
             pixels = data[8:]

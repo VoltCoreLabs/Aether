@@ -631,7 +631,7 @@ P02.3: [аппаратный тест обмена текстурами](../tool
   - RestoreClosedTab восстановлена в исходном окне с прежним ID. GPUI close/restore скрывает и показывает тот же Servo WebView, сохраняя DOM; полноценные несколько активных вкладок, duplicate page и race handling остаются открытыми.
   - В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты.
 - [ ] **P03.4** Omnibox parsing, search engine URL encoding, back/forward/reload/stop, title, loading, favicon (подтвердить API), redirects, error page, zoom. TLS/security indicator из trusted engine information; no fabricated lock.
-  - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. Только локальный разбор, без подключения к сети и интерфейсу.
+  - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. В GPUI добавлена адресная строка, локальный переход через Servo и title/loading events; удалённый main-frame запрещён, search остаётся отключён до G3. Это частичный прогресс, критерий P03.4 остаётся открытым.
   - Назад/вперёд/обновить подключены через Servo и IPC; UI-кнопки и Alt+стрелки, Ctrl/⌘+R, F5 проверяются отдельно. Omnibox и оставшиеся пункты пока не завершены.
 - [ ] **P03.5** New-window/target=_blank/popups, window manager baseline, focus handling. Policies default deny where unsupported. Local fixtures for navigation.
 - [ ] **P03.6** Integration CI на всех подтверждённых обязательных ОС, API docs и lifecycle tests. Shutdown closes engine and workers, no profile data race.

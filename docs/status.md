@@ -6,12 +6,14 @@ desktop сам собирает engine-host отдельным Cargo workspace (
 locked, в отдельном `apps/engine-host/target`) и подключает его как дочерний
 процесс. При `AETHER_WEBVIEW` сохраняется явный override для fixtures. Новый
 `aether-engine-host --stream` отдаёт локальную стартовую страницу, события и
-живые кадры Servo, завершает цикл при EOF и корректно вызывает shutdown.
+живые кадры Servo, принимает bounded Navigate-команды, завершает цикл при EOF
+и корректно вызывает shutdown.
 
-- `cargo check --locked` root — PASS; `cargo run --locked` и
-  `cargo run --locked --all-features` — PASS: traced Servo frame received and
-  presented in the GPUI window. GPUI smoke closed cleanly. The environment logs
-  an existing xkbcommon warning about `/usr/share/omarchy/default/xcompose`.
+- После merge commit `1878139` проверено на main: `cargo run --locked
+  --all-features` собрал engine-host и GPUI получил живые Servo кадры.
+  Обычный `cargo run` и `--all-features` используют один профиль UI/host.
+  Окно завершилось по timeout smoke; xkbcommon вывел существующее предупреждение
+  об отсутствующем `/usr/share/omarchy/default/xcompose`.
 - Engine host fmt/clippy/build/test — PASS; прямой AE01 smoke получил кадр
   320×180 и после закрытия stdin завершился кодом 0.
 - Проверка профиля `cargo run` собирает engine-host в dev или release согласно
@@ -90,26 +92,50 @@ XDG-каталоги пользователя и копирует бинарни
 
 ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.4 · IN_PROGRESS · Servo history controls
+## P03.4 · IN_PROGRESS · адресная строка и локальная навигация Servo
 
-Добавлены кнопки назад/вперёд/обновить в GPUI и клавиши Alt+←/→, Ctrl/⌘+R,
-F5. Новые команды кодируются в прежнем 13-байтовом control протоколе и вызывают
-`WebView::go_back`, `go_forward`, `reload`; переходы проверяют доступность
-истории. `examples/input` прошёл живой сценарий на Servo: ссылка добавила
-history entry, back/forward изменили состояние, reload повторно загрузил страницу.
-Сначала этот smoke выявил, что локальный HTTP сервер обслуживал только первый
-запрос; fixture переведён на цикл accept, после чего сценарий прошёл.
+В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
+существующий parser omnibox. В протоколе появилась bounded UTF-8 команда
+Navigate (до 2 КиБ) и структурированные события адреса, заголовка, загрузки и
+ошибки подключены к production `aether-engine-host --stream`. BrowserEngine,
+адресная строка и Servo delegate разрешают навигацию только по HTTP к точному
+origin `127.0.0.1` с портом стартовой страницы; Servo отклоняет чужой main-frame
+origin. UI отображает текущий адрес, title и статус загрузки. Поиск и внешняя
+навигация отключены до security gate G3. Кнопки назад/вперёд/обновить и
+Alt+←/→, Ctrl/⌘+R, F5 сохранены.
 
-- `cargo test --locked -p render-bridge` — PASS (8 тестов, включая round-trip
-  трёх новых control команд); Servo `cargo run --locked --example input` — PASS.
-- README проверки root workspace (fmt, clippy, build, test), engine-host
-  workspace (fmt, clippy, build, test) и `cargo run --locked -p aether --example
-  window_smoke` — PASS. GPUI smoke завершил окно корректно; xkbcommon сообщил,
-  что локальный include `/usr/share/omarchy/default/xcompose` отсутствует.
-- Изменения: control codec, BrowserEngine/Servo adapter, fixture и пример
-  проверки, GPUI toolbar/key bindings. P03.4 остаётся открытой: URL bar,
-  переход по адресу, stop, loading/title отображение и другие критерии ещё не
-  реализованы. ОС/архитектура локальной проверки: Linux x86_64.
+- Сначала добавлен тест round-trip переменного Navigate frame и отказа от
+  oversized payload. `cargo test --locked -p render-bridge` — PASS (7 unit и
+  2 integration tests). GPUI policy test проверяет same-origin allowlist;
+  root workspace tests — PASS (3 desktop unit, 3 omnibox tests и остальные).
+- `cargo run --locked --example input` в `apps/engine-host` — PASS: Servo
+  открыл локальный `/navigation`, удалённый URL отвергнут.
+  `python3 -B scripts/dev/webview-smoke.py` — PASS: AE01, адрес fixture,
+  live navigation на `/about`, title/load events, resize, ввод, прокрутка,
+  clean shutdown.
+- Root fmt/clippy/build/test и engine-host fmt/clippy/build/test — PASS.
+  `cargo run --locked --example input` — PASS; live smoke прошёл и на fixture,
+  и на production engine-host (AE01, local `/about`, title, resize, clean exit).
+  После подключения host `cargo run --locked --all-features` снова показал кадры
+  Servo в GPUI. ОС/архитектура: Linux x86_64.
+- CI на SHA `0d9aec3` выявил устаревшие маркеры событий в `evidence.py` после
+  перехода на структурированные `AETHER_TITLE` / `AETHER_LOAD`. Regression test
+  сначала упал на новом wire формате; затем `python3 -B
+  scripts/dev/test_evidence.py` прошёл (3 теста), а захват двух разных кадров и
+  clean shutdown прошли через `LIBGL_ALWAYS_SOFTWARE=1 python3 -u
+  scripts/dev/evidence.py` на Linux x86_64. `xvfb-run` в локальном окружении
+  отсутствует, поэтому повторена та же проверка на доступном `DISPLAY=:1`.
+- После merge PR #46 в `main` разрешены пересечения с вкладками закрытия и
+  восстановления. Root fmt/clippy/build/test, engine-host fmt/clippy/build/test,
+  `cargo run --locked --example input` (включая hide/show и сохранение DOM),
+  `AETHER_SMOKE_BINARY=apps/engine-host/target/debug/aether-engine-host
+  python3 -B scripts/dev/webview-smoke.py`, regression-тест evidence и захват
+  двух Servo кадров прошли на Linux x86_64. `sh scripts/dev/check-deps.sh` —
+  PASS, Servo 0.9.0 совпадает с crates.io. CI для обновлённого merge-коммита
+  ожидает повторного запуска после push.
+  Физический ввод с клавиатуры в адресную строку в окне ещё не проверен.
+  Search и remote browsing остаются закрыты до G3. Stop, favicon, error page,
+  zoom и TLS UI остаются открытыми.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
