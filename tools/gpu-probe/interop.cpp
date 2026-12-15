@@ -182,6 +182,10 @@ int wmain(int argc,wchar_t** argv) try {
             DWORD code{};
             CHECK(GetExitCodeProcess(child.hProcess,&code) && code==0);
         }catch(...){
+            // The child can be blocked waiting for the producer's keyed mutex.
+            // Do not leave an orphaned probe behind on producer errors or timeout.
+            TerminateProcess(child.hProcess,1);
+            WaitForSingleObject(child.hProcess,INFINITE);
             CloseHandle(child.hProcess);
             throw;
         }
