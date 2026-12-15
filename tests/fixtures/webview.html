@@ -15,6 +15,25 @@ form.addEventListener("submit", event => {
   document.title = "Aether: " + form.elements.query.value + " DOM ready";
 });
 form.requestSubmit();
+const latencyMarker = document.createElement('button');
+latencyMarker.setAttribute('aria-hidden', 'true');
+latencyMarker.tabIndex = -1;
+latencyMarker.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;padding:0;border:0;opacity:0;z-index:2147483647';
+let latencyColor = 0;
+latencyMarker.addEventListener('click', () => {
+  latencyColor = (latencyColor + 1) % 3;
+  if (latencyColor === 1) {
+    document.body.style.backgroundColor = '#10cc55';
+    document.title = 'Latency: green';
+  } else if (latencyColor === 2) {
+    document.body.style.backgroundColor = '#00aaff';
+    document.title = 'Latency: blue';
+  } else {
+    document.body.style.removeProperty('background-color');
+    document.title = 'Aether: Servo DOM ready';
+  }
+});
+document.body.appendChild(latencyMarker);
 let ticks = 0;
 setInterval(() => { form.querySelector('label').style.color = ++ticks % 2 ? 'cyan' : 'white'; }, 500);
 </script>
