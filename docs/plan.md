@@ -626,6 +626,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 - [ ] **P04.1** Theme tokens, system/light/dark, типографика и иконки Phosphor, accessibility defaults, reduced motion. UI component tests.
 - [ ] **P04.2** Main window layout: native controls, navigation, URL bar, web content, sidebar resizing, no overlap with web input.
+  - build.rs создаёт ICO из исходного PNG. В EXE проверены RT_ICON, RT_GROUP_ICON и семь размеров 16–256, Windows извлекла значок 32×32. Добавлена проверка в CI.
 - [ ] **P04.3** Vertical normal tabs, close/activate/new, favicon/loading/audio/unloaded/crash state, context menu, keyboard focus. Virtualize long tab list при необходимости.
 - [ ] **P04.4** Pinned и Essentials (профильный scope), reorder, keyboard/tooltip. Invariants tests, без смешивания profile isolation и workspace.
 - [ ] **P04.5** Omnibox UI, command palette, keyboard shortcuts, recently closed, settings shell, new tab и error screens. Только реальные функции; неподдерживаемые — ясно disabled/hidden с пояснением.

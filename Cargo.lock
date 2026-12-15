@@ -115,6 +115,7 @@ version = "0.1.0-dev"
 dependencies = [
  "async-channel",
  "browser-domain",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
