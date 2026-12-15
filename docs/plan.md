@@ -606,6 +606,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 - [ ] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
   - ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован.
 - [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline.
+  - Windows: AETHER_GPU=1 включает внеэкранный GL-контекст Servo. Проверено на RTX 5070. Прямой импорт текстур в GPUI и восстановление устройства остаются открыты.
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
   - В CPU-пути исключена промежуточная копия RGBA (14 745 600 байт на QHD-кадр). cargo test --locked --example fixture проверяет формат и границы, evidence.py получил два разных кадра. Это не GPU zero-copy.
 - [ ] **P02.5** Multi-WebView: две/четыре поверхности, правильные boundaries/focus, inactive views не рендерятся без нужды. Handle context loss/resize, HiDPI, fullscreen, monitor switch, clip, overlays.

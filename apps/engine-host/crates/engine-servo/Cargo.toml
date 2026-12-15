@@ -11,3 +11,7 @@ servo = "=0.9.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 browser-engine = { version = "=0.1.0-dev", path = "../browser-engine" }
 url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+gleam = "0.15"
