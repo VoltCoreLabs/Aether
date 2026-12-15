@@ -41,7 +41,7 @@ def check():
             for value in packets:
                 if isinstance(value, bytes) and expected in value:
                     print(value.decode())
-                    return
+                    return value
 
         def wait_for_frame_size(width, height):
             for value in packets:
@@ -57,6 +57,7 @@ def check():
                     break
             else:
                 raise RuntimeError("Missing handshake")
+            address = wait_for(b"AETHER_URL=").decode().split("=", 1)[1]
             wait_for(b"Load(Complete)")
             host.stdin.write(b"R" + struct.pack("<IIf", 640, 360, 2.0))
             host.stdin.flush()
@@ -75,6 +76,11 @@ def check():
             host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -60))
             host.stdin.flush()
             wait_for(b"Scroll: 60")
+            target = address.rstrip("/") + "/about"
+            navigation = target.encode()
+            host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)
+            host.stdin.flush()
+            wait_for(b"/about")
             host.communicate(timeout=5)
             if host.returncode != 0:
                 raise RuntimeError(f"Shutdown failed: {host.returncode}")

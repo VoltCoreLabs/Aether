@@ -95,6 +95,7 @@ impl Engine {
 }
 pub struct Engine {
     size: (u32, u32),
+    local_port: Option<std::num::NonZeroU16>,
     rx: Receiver<()>,
     tx: SyncSender<()>,
     view: Option<WebView>,
@@ -103,6 +104,16 @@ pub struct Engine {
     engine: servo::Servo,
     #[cfg(windows)]
     _host: Option<gpu::Host>,
+}
+
+fn is_allowed_local_url(port: Option<std::num::NonZeroU16>, url: &url::Url) -> bool {
+    port.is_some_and(|port| {
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port() == Some(port.get())
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 fn start(wake: Wake) -> servo::Servo {
@@ -141,6 +152,7 @@ pub fn create() -> Engine {
     let (tx, rx) = sync_channel(1);
     Engine {
         size: (320, 180),
+        local_port: None,
         rx,
         tx: tx.clone(),
         view: None,
@@ -166,6 +178,18 @@ impl BrowserEngine for Engine {
             .build();
         view.show();
         self.view = Some(view);
+        self.local_port = Some(port);
+    }
+
+    fn navigate(&self, url: url::Url) -> bool {
+        if !is_allowed_local_url(self.local_port, &url) {
+            return false;
+        }
+        let Some(view) = &self.view else {
+            return false;
+        };
+        view.load(url);
+        true
     }
 
     fn tick(&mut self) {
@@ -244,6 +268,32 @@ mod tests {
         assert!(rx.try_recv().is_err());
         drop(rx);
         wake.wake();
+    }
+
+    #[test]
+    fn local_navigation_requires_the_exact_loopback_origin() {
+        let port = std::num::NonZeroU16::new(8080);
+        for allowed in [
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:8080/about?q=local",
+        ] {
+            assert!(is_allowed_local_url(
+                port,
+                &url::Url::parse(allowed).unwrap()
+            ));
+        }
+        for denied in [
+            "https://127.0.0.1:8080/",
+            "http://127.0.0.1:8081/",
+            "http://localhost:8080/",
+            "http://127.0.0.1:8080@attacker.example/",
+            "http://attacker.example/",
+        ] {
+            assert!(!is_allowed_local_url(
+                port,
+                &url::Url::parse(denied).unwrap()
+            ));
+        }
     }
 }
 #[cfg(windows)]

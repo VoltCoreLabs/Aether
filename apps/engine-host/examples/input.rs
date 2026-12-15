@@ -103,6 +103,11 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     engine.reload();
     until(&mut engine, "ready");
     println!("reload completed");
+    assert!(!engine.navigate(url::Url::parse("https://example.com/").unwrap()));
+    let target = format!("{base_url}navigation");
+    assert!(engine.navigate(url::Url::parse(&target).unwrap()));
+    until_url(&mut engine, &target);
+    println!("local navigation completed; remote navigation rejected");
     engine.focus(false);
     engine.shutdown();
 }

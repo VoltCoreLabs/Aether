@@ -66,26 +66,30 @@ XDG-каталоги пользователя и копирует бинарни
 
 ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.4 · IN_PROGRESS · Servo history controls
+## P03.4 · IN_PROGRESS · адресная строка и локальная навигация Servo
 
-Добавлены кнопки назад/вперёд/обновить в GPUI и клавиши Alt+←/→, Ctrl/⌘+R,
-F5. Новые команды кодируются в прежнем 13-байтовом control протоколе и вызывают
-`WebView::go_back`, `go_forward`, `reload`; переходы проверяют доступность
-истории. `examples/input` прошёл живой сценарий на Servo: ссылка добавила
-history entry, back/forward изменили состояние, reload повторно загрузил страницу.
-Сначала этот smoke выявил, что локальный HTTP сервер обслуживал только первый
-запрос; fixture переведён на цикл accept, после чего сценарий прошёл.
+В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
+существующий parser omnibox. В протоколе появилась bounded UTF-8 команда
+Navigate (до 2 КиБ) и событие с адресом локальной страницы. BrowserEngine и
+Servo принимают только HTTP URL на точном origin `127.0.0.1` с портом стартовой
+страницы; UI и host повторно проверяют этот origin. Поиск и внешние сайты
+показывают статус и не загружаются до security gate G3. Кнопки назад/вперёд/
+обновить и Alt+←/→, Ctrl/⌘+R, F5 сохранены.
 
-- `cargo test --locked -p render-bridge` — PASS (8 тестов, включая round-trip
-  трёх новых control команд); Servo `cargo run --locked --example input` — PASS.
-- README проверки root workspace (fmt, clippy, build, test), engine-host
-  workspace (fmt, clippy, build, test) и `cargo run --locked -p aether --example
-  window_smoke` — PASS. GPUI smoke завершил окно корректно; xkbcommon сообщил,
-  что локальный include `/usr/share/omarchy/default/xcompose` отсутствует.
-- Изменения: control codec, BrowserEngine/Servo adapter, fixture и пример
-  проверки, GPUI toolbar/key bindings. P03.4 остаётся открытой: URL bar,
-  переход по адресу, stop, loading/title отображение и другие критерии ещё не
-  реализованы. ОС/архитектура локальной проверки: Linux x86_64.
+- Сначала добавлен тест round-trip переменного Navigate frame и отказа от
+  oversized payload. `cargo test --locked -p render-bridge` — PASS (7 unit и
+  2 integration tests). GPUI policy test проверяет same-origin allowlist;
+  root workspace tests — PASS (3 desktop unit, 3 omnibox tests и остальные).
+- `cargo run --locked --example input` в `apps/engine-host` — PASS: Servo
+  открыл локальный `/navigation`, удалённый URL отвергнут.
+  `python3 -B scripts/dev/webview-smoke.py` — PASS: AE01, адрес fixture,
+  live navigation на `/about`, resize, ввод, прокрутка, clean shutdown.
+- Root fmt/clippy/build/test и engine-host fmt/clippy/build/test — PASS.
+  ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого PR ещё не запускались.
+- GUI получает адресное событие от host и собранная GPUI проверена на compile;
+  физический ввод в адресную строку в окне ещё не проверен. Интеграцию обычного
+  `cargo run` обеспечивает отдельный PR #47. Stop, loading/title display,
+  redirects, error page, zoom, favicon и TLS UI остаются открытыми.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 

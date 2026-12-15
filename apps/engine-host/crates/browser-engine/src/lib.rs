@@ -1,5 +1,6 @@
 pub trait BrowserEngine {
     fn open_local(&mut self, port: std::num::NonZeroU16);
+    fn navigate(&self, url: url::Url) -> bool;
     fn tick(&mut self);
     fn title(&self) -> Option<String>;
     fn take_frame(&self) -> Option<Vec<u8>>;
