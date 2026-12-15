@@ -588,6 +588,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
   - Проверены сигнальное пробуждение Servo, события URL/title/load, обработка кадра и остановка host. `window_smoke` закрывает окно из next-frame callback, получает `on_window_closed` и выходит через event loop.
 - [x] **P01.3** Создать `render-bridge` с диагностическим CPU path и GPUI custom WebContent element. Показывать реальные изменяющиеся кадры, не статический screenshot.
   - Проверено: два разных кадра Servo, в видимом окне Windows получены повторные WebContent presented. Поток пока 320×180.
+  - Root `cargo run` по умолчанию выбирает desktop, собирает engine-host отдельным workspace и показывает локальную стартовую страницу Servo. Для удалённых сайтов остаются отдельные security blockers G3.
 - [x] **P01.4** Input router: mouse move/down/up, scroll, keyboard, text, focus, cursor. Тест local link click, text input, scroll/JS mutation. Координаты и scale factor.
   - Проверено в настоящем Servo WebView синтетическим integration example и физическим wheel вводом в GPUI окне. Исправлена инверсия знака scroll delta; fixture больше не вызывает конкурирующий ручной scrollBy.
   - Servo cursor events передаются в GPUI CursorStyle; GPUI focus/blur преобразуются в команды Servo. Link click, text input, scroll/JS mutation и scale проверены в настоящем WebView через тестовый канал. Осталось проверить физический ввод в окне GPUI.
