@@ -118,6 +118,13 @@ Alt+←/→, Ctrl/⌘+R, F5 сохранены.
   и на production engine-host (AE01, local `/about`, title, resize, clean exit).
   После подключения host `cargo run --locked --all-features` снова показал кадры
   Servo в GPUI. ОС/архитектура: Linux x86_64.
+- CI на SHA `0d9aec3` выявил устаревшие маркеры событий в `evidence.py` после
+  перехода на структурированные `AETHER_TITLE` / `AETHER_LOAD`. Regression test
+  сначала упал на новом wire формате; затем `python3 -B
+  scripts/dev/test_evidence.py` прошёл (3 теста), а захват двух разных кадров и
+  clean shutdown прошли через `LIBGL_ALWAYS_SOFTWARE=1 python3 -u
+  scripts/dev/evidence.py` на Linux x86_64. `xvfb-run` в локальном окружении
+  отсутствует, поэтому повторена та же проверка на доступном `DISPLAY=:1`.
 - `sh scripts/dev/check-deps.sh` и CI этого обновлённого PR ещё не запускались.
   Физический ввод с клавиатуры в адресную строку в окне ещё не проверен.
   Search и remote browsing остаются закрыты до G3. Stop, favicon, error page,
