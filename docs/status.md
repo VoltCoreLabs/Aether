@@ -1,3 +1,27 @@
+## P01.3 · DONE · запуск GPUI + Servo через `cargo run`
+
+Root workspace получил `default-members = ["apps/desktop"]`, где `native-ui`
+остаётся default feature. Обычный `cargo run --locked` теперь выбирает Aether;
+desktop сам собирает engine-host отдельным Cargo workspace (с `--all-features`,
+locked, в отдельном `apps/engine-host/target`) и подключает его как дочерний
+процесс. При `AETHER_WEBVIEW` сохраняется явный override для fixtures. Новый
+`aether-engine-host --stream` отдаёт локальную стартовую страницу, события и
+живые кадры Servo, завершает цикл при EOF и корректно вызывает shutdown.
+
+- `cargo check --locked` root — PASS; `cargo run --locked` и
+  `cargo run --locked --all-features` — PASS: traced Servo frame received and
+  presented in the GPUI window. GPUI smoke closed cleanly. The environment logs
+  an existing xkbcommon warning about `/usr/share/omarchy/default/xcompose`.
+- Engine host fmt/clippy/build/test — PASS; прямой AE01 smoke получил кадр
+  320×180 и после закрытия stdin завершился кодом 0.
+- Проверка профиля `cargo run` собирает engine-host в dev или release согласно
+  профилю desktop. Стартовая страница работает локально; удалённые сайты
+  остаются за security gate G3.
+- Root README fmt/clippy/build/test — PASS. Engine host fmt/clippy/build/test —
+  PASS. `sh scripts/dev/check-deps.sh` — PASS (Servo 0.9.0 from crates.io).
+- ОС/архитектура: Linux x86_64. На локальной стартовой странице удалённая
+  загрузка отключена до прохождения G3.
+
 ## P03.1 · DONE — browser domain invariants
 
 В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели

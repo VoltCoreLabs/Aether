@@ -12,8 +12,6 @@ unsafe_code = "forbid"
 
 [dependencies]
 engine-servo = { version = "=0.1.0-dev", path = "crates/engine-servo" }
-
-[dev-dependencies]
 render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
 browser-engine = { version = "=0.1.0-dev", path = "crates/browser-engine" }
 

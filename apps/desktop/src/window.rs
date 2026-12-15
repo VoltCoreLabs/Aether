@@ -175,7 +175,7 @@ impl Render for StartPage {
     }
 }
 
-pub fn run(tab: TabId) {
+pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         cx.on_window_closed(|cx, _| {
@@ -197,7 +197,7 @@ pub fn run(tab: TabId) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, window, cx))
+            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -228,7 +228,12 @@ impl StartPage {
             ));
         }
     }
-    fn new(tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        tab: TabId,
+        engine_host: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut page = Self {
             tab,
             frame: None,
@@ -248,15 +253,12 @@ impl StartPage {
             this.send(Control::Focus(false));
         })
         .detach();
-        let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
-            return page;
-        };
         let (tx, rx) = async_channel::bounded(2);
         let (stop, closed) = std::sync::mpsc::sync_channel::<Control>(128);
         page.input = Some(stop);
         std::thread::spawn(move || {
             use std::process::{Command, Stdio};
-            let Ok(mut child) = Command::new(path)
+            let Ok(mut child) = Command::new(engine_host)
                 .arg("--stream")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
