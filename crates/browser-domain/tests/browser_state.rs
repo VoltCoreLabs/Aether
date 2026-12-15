@@ -169,3 +169,50 @@ fn duplicate_ids_and_empty_names_are_rejected_without_state_changes() {
     );
     assert!(state.profiles().count() == 1);
 }
+
+#[test]
+fn view_registry_rejects_stale_navigation_and_reused_view_ids() {
+    use browser_domain::registry::{Registry, RegistryError, ViewId};
+    let mut state = BrowserState::default();
+    let profile_id = profile(&mut state);
+    let workspace_id = workspace(&mut state, profile_id);
+    let window_id = WindowId::new(1).unwrap();
+    state
+        .dispatch(BrowserCommand::OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id,
+        })
+        .unwrap();
+    let id = TabId::new(1).unwrap();
+    let other = TabId::new(2).unwrap();
+    for tab in [id, other] {
+        state
+            .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
+            .unwrap();
+    }
+    let mut registry = Registry::default();
+    let view = ViewId::new(1).unwrap();
+    assert_eq!(
+        registry.bind(&state, WindowId::new(2).unwrap(), id, view),
+        Err(RegistryError::WrongOwner)
+    );
+    let first = registry.bind(&state, window_id, id, view).unwrap();
+    assert_eq!(
+        registry.bind(&state, window_id, other, view),
+        Err(RegistryError::Occupied)
+    );
+    let old = registry.navigate(first).unwrap();
+    let latest = registry.navigate(first).unwrap();
+    assert!(!registry.complete(old));
+    assert!(registry.complete(latest));
+    assert!(!registry.complete(latest));
+    let pending = registry.navigate(first).unwrap();
+    assert!(registry.detach(first));
+    let second = registry.bind(&state, window_id, other, view).unwrap();
+    assert!(!registry.detach(first));
+    assert!(!registry.complete(pending));
+    assert_eq!(registry.navigate(first), Err(RegistryError::Stale));
+    assert_eq!(registry.lookup(view), Some(second));
+    assert_eq!(second.tab(), other);
+}

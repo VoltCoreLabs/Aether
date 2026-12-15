@@ -328,3 +328,4 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
         Ok(name.to_owned())
     }
 }
+pub mod registry;
