@@ -125,7 +125,14 @@ Alt+←/→, Ctrl/⌘+R, F5 сохранены.
   clean shutdown прошли через `LIBGL_ALWAYS_SOFTWARE=1 python3 -u
   scripts/dev/evidence.py` на Linux x86_64. `xvfb-run` в локальном окружении
   отсутствует, поэтому повторена та же проверка на доступном `DISPLAY=:1`.
-- `sh scripts/dev/check-deps.sh` и CI этого обновлённого PR ещё не запускались.
+- После merge PR #46 в `main` разрешены пересечения с вкладками закрытия и
+  восстановления. Root fmt/clippy/build/test, engine-host fmt/clippy/build/test,
+  `cargo run --locked --example input` (включая hide/show и сохранение DOM),
+  `AETHER_SMOKE_BINARY=apps/engine-host/target/debug/aether-engine-host
+  python3 -B scripts/dev/webview-smoke.py`, regression-тест evidence и захват
+  двух Servo кадров прошли на Linux x86_64. `sh scripts/dev/check-deps.sh` —
+  PASS, Servo 0.9.0 совпадает с crates.io. CI для обновлённого merge-коммита
+  ожидает повторного запуска после push.
   Физический ввод с клавиатуры в адресную строку в окне ещё не проверен.
   Search и remote browsing остаются закрыты до G3. Stop, favicon, error page,
   zoom и TLS UI остаются открытыми.
@@ -466,9 +473,22 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.3 · IN_PROGRESS · Windows x64
+## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
 
-В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты. fmt, clippy, build, test обоих workspace прошли.
+GPUI-кнопки закрытия и восстановления подключены к BrowserState и production
+engine-host. Закрытие скрывает текущий Servo WebView, восстановление показывает
+его же с прежним DOM; история и состояние формы не теряются. History controls
+и root launcher остаются подключены.
+
+- Регрессионный `cargo run --locked --example input` проверяет hide/show и
+  продолжает ввод с `typed a` до `typed ab`; Servo history back/forward/reload
+  также проходит. `scripts/dev/webview-smoke.py` выполняет hide/show через IPC.
+- Root и engine-host fmt/clippy/build/test — PASS; P03.3 тесты browser-domain
+  проходят. ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого обновления
+  ещё не запускались.
+- P03.3 остаётся открытой: несколько активных вкладок и views, дублирование
+  страницы, fallback при закрытии активной вкладки и race/crash tests.
+
 
 ## P01.2 · Локальная проверка
 

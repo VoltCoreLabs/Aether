@@ -104,6 +104,8 @@ fn main() {
                         eprintln!("fixture rejected navigation outside its local origin");
                     }
                 }
+                Some(Control::Hide) => engine.hide(),
+                Some(Control::Show) => engine.show(),
             }
         }
         engine.tick();

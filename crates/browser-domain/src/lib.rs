@@ -137,6 +137,10 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
     },
+    RestoreClosedTab {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
     ActivateTab {
         window_id: WindowId,
         tab_id: TabId,
@@ -167,6 +171,10 @@ pub enum BrowserEvent {
         window_id: WindowId,
         tab_id: TabId,
     },
+    TabRestored {
+        window_id: WindowId,
+        tab_id: TabId,
+    },
     TabActivated {
         window_id: WindowId,
         tab_id: TabId,
@@ -186,6 +194,7 @@ pub enum BrowserError {
     WindowNotFound,
     TabNotFound,
     TabNotInWindow,
+    TabNotRecentlyClosed,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -241,6 +250,9 @@ impl BrowserState {
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
             BrowserCommand::CloseTab { window_id, tab_id } => {
                 BrowserEvent::TabClosed { window_id, tab_id }
+            }
+            BrowserCommand::RestoreClosedTab { window_id, tab_id } => {
+                BrowserEvent::TabRestored { window_id, tab_id }
             }
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
@@ -337,6 +349,28 @@ impl BrowserState {
                 window.mru.retain(|t| *t != tab_id);
                 window.closed.insert(0, tab_id);
                 window.closed.truncate(20);
+            }
+            BrowserEvent::TabRestored { window_id, tab_id } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                if !window.closed.contains(&tab_id) {
+                    return Err(BrowserError::TabNotRecentlyClosed);
+                }
+                if self.tabs.contains_key(&tab_id) {
+                    return Err(BrowserError::DuplicateTabId);
+                }
+                window.closed.retain(|closed| *closed != tab_id);
+                window.tabs.push(tab_id);
+                window.mru.push(tab_id);
+                self.tabs.insert(
+                    tab_id,
+                    Tab {
+                        id: tab_id,
+                        window_id,
+                    },
+                );
             }
             BrowserEvent::TabActivated { window_id, tab_id } => {
                 let window = self

@@ -101,6 +101,8 @@ fn stream() {
                         break 'session;
                     }
                 }
+                Control::Hide => engine.hide(),
+                Control::Show => engine.show(),
                 Control::Resize(width, height, scale) => {
                     if engine.resize(width, height, scale) {
                         size = (width, height);
