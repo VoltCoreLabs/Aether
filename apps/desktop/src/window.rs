@@ -46,22 +46,37 @@ impl Render for StartPage {
             .gap_3()
             .bg(rgb(0x121827))
             .text_color(rgb(0xc8f4eb))
-            .when(!self.closed, |root| {
-                root.child(div().child("Закрыть вкладку").on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_tab(cx);
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .child(div().child("←").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Back)),
+                    ))
+                    .child(div().child("→").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Forward)),
+                    ))
+                    .child(div().child("↻").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Reload)),
+                    ))
+                    .when(!self.closed, |row| {
+                        row.child(div().child("Закрыть вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_tab(cx)),
+                        ))
+                    })
+                    .when(self.closed, |row| {
+                        row.child(div().child("Восстановить закрытую вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.restore_tab(cx)),
+                        ))
                     }),
-                ))
-            })
-            .when(self.closed, |root| {
-                root.child(div().child("Восстановить закрытую вкладку").on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.restore_tab(cx);
-                    }),
-                ))
-            })
+            )
             .when_some(
                 (!self.closed).then(|| self.frame.clone()).flatten(),
                 |root, image| {
@@ -102,6 +117,30 @@ impl Render for StartPage {
                             }))
                             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
                                 let k = &e.keystroke;
+                                if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
+                                {
+                                    match k.key.as_str() {
+                                        "left" => {
+                                            this.send(Control::Back);
+                                            return;
+                                        }
+                                        "right" => {
+                                            this.send(Control::Forward);
+                                            return;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if (k.modifiers.control || k.modifiers.platform)
+                                    && k.key.eq_ignore_ascii_case("r")
+                                {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
+                                if k.key == "f5" {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
                                 if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
                                     return;
                                 }
@@ -158,7 +197,7 @@ impl Render for StartPage {
     }
 }
 
-pub fn run(tab: TabId) {
+pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         cx.on_window_closed(|cx, _| {
@@ -180,7 +219,7 @@ pub fn run(tab: TabId) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, window, cx))
+            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -241,7 +280,12 @@ impl StartPage {
         }
     }
 
-    fn new(tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        tab: TabId,
+        engine_host: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let profile_id = ProfileId::new(1).expect("nonzero profile ID");
         let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
         let window_id = WindowId::new(1).expect("nonzero window ID");
@@ -291,15 +335,12 @@ impl StartPage {
             this.send(Control::Focus(false));
         })
         .detach();
-        let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
-            return page;
-        };
         let (tx, rx) = async_channel::bounded(2);
         let (stop, closed) = std::sync::mpsc::sync_channel::<Control>(128);
         page.input = Some(stop);
         std::thread::spawn(move || {
             use std::process::{Command, Stdio};
-            let Ok(mut child) = Command::new(path)
+            let Ok(mut child) = Command::new(engine_host)
                 .arg("--stream")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

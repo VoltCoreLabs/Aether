@@ -1,27 +1,28 @@
-## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
+## P01.3 · DONE · запуск GPUI + Servo через `cargo run`
 
-В `browser-domain` добавлены `RestoreClosedTab` и `TabRestored`. Операция
-восстанавливает закрытый ID только в исходное окно, делает вкладку активной,
-убирает ID из списка recently closed и воспроизводится через event reducer.
-GPUI показывает «Закрыть вкладку»/«Восстановить закрытую вкладку»; close скрывает
-текущий Servo WebView и убирает его кадр из окна, restore показывает тот же view.
-Проверка `examples/input` скрыла и показала страницу, затем продолжила ввод в
-существующее поле: значение стало `typed ab`, без перезагрузки документа.
-IPC-команды Hide/Show round-trip проверены и прошли в `webview-smoke.py` вместе
-с реальным Servo host.
+Root workspace получил `default-members = ["apps/desktop"]`, где `native-ui`
+остаётся default feature. Обычный `cargo run --locked` теперь выбирает Aether;
+desktop сам собирает engine-host отдельным Cargo workspace (с `--all-features`,
+locked, в отдельном `apps/engine-host/target`) и подключает его как дочерний
+процесс. При `AETHER_WEBVIEW` сохраняется явный override для fixtures. Новый
+`aether-engine-host --stream` отдаёт локальную стартовую страницу, события и
+живые кадры Servo, завершает цикл при EOF и корректно вызывает shutdown.
 
-- Regression-тест сначала не собрался из-за отсутствующих command/event/error.
-  Затем первый прогон поймал неоднозначный error при повторном restore; порядок
-  валидации исправлен. `cargo test --locked -p browser-domain --test
-  recently_closed` — PASS (2 теста).
-- Root README проверки fmt/clippy/build/test и `cargo run --locked -p aether
-  --example window_smoke` — PASS; engine-host fmt/clippy/build/test — PASS.
-  `sh scripts/dev/check-deps.sh` — PASS; Servo 0.9.0 совпадает с crates.io.
-  Linux x86_64.
-- Остаются полноценное создание/переключение нескольких вкладок, duplicate page,
-  race tests close/load и восстановление view после аварии engine.
+- `cargo check --locked` root — PASS; `cargo run --locked` и
+  `cargo run --locked --all-features` — PASS: traced Servo frame received and
+  presented in the GPUI window. GPUI smoke closed cleanly. The environment logs
+  an existing xkbcommon warning about `/usr/share/omarchy/default/xcompose`.
+- Engine host fmt/clippy/build/test — PASS; прямой AE01 smoke получил кадр
+  320×180 и после закрытия stdin завершился кодом 0.
+- Проверка профиля `cargo run` собирает engine-host в dev или release согласно
+  профилю desktop. Стартовая страница работает локально; удалённые сайты
+  остаются за security gate G3.
+- Root README fmt/clippy/build/test — PASS. Engine host fmt/clippy/build/test —
+  PASS. `sh scripts/dev/check-deps.sh` — PASS (Servo 0.9.0 from crates.io).
+- ОС/архитектура: Linux x86_64. На локальной стартовой странице удалённая
+  загрузка отключена до прохождения G3.
 
-## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
+## P03.1 · DONE — browser domain invariants
 
 В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели
 Profile/Workspace/BrowserWindow/Tab и reducer с контрактом BrowserCommand →
@@ -29,12 +30,21 @@ BrowserEvent. Первый таб становится активным; пер�
 между вкладками того же окна. Reducer отклоняет дубли ID, пустые имена,
 несуществующие связи и workspace другого профиля без частичного изменения state.
 
-- Regression-тест сначала не собрался из-за отсутствующих моделей и команд.
-  После реализации `cargo test --locked -p browser-domain` — PASS (9 тестов).
-- Проверены создание и replay события профиля, создание окна с вкладкой,
-  переключение вкладки, границы ID, duplicate ID/name validation и связи профиля.
-- Полные root workspace проверки и CI будут записаны после их запуска. Следом —
-  P03.2, engine registry и mapping вкладок к Servo view.
+- Добавлены проверки, что отклонённые команды создания workspace/window/tab,
+  close и activation не изменяют ни одну часть состояния. Тест связей профиля
+  также проверяет atomicity; счётчик профилей оформлен точным assertion.
+- `cargo test --locked -p browser-domain` — PASS (12 тестов). Существующие
+  проверки охватывают replay command/event, ID границы, duplicate ID/name,
+  принадлежность вкладки окну, MRU и разделение recently closed по окнам.
+- Проверки README: `cargo fmt --all -- --check`, root `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, `cargo build --workspace --locked`,
+  `cargo test --workspace --locked`, `cargo run --locked -p aether --example
+  window_smoke`, а также `cargo build --locked` и `cargo test --locked` в
+  `apps/engine-host` — PASS. Smoke сообщил `GPUI rendered a frame and closed
+  the window cleanly`; xkbcommon вывел предупреждение об отсутствующем
+  `/usr/share/omarchy/default/xcompose`, на результат smoke не повлияло.
+- `sh scripts/dev/check-deps.sh` — PASS, Servo 0.9.0 совпадает с crates.io.
+  ОС/архитектура: Linux x86_64. CI ещё не запускался для текущего коммита.
 
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
@@ -79,6 +89,27 @@ XDG-каталоги пользователя и копирует бинарни
 ## P02.2 · IN_PROGRESS · Windows x64
 
 ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
+
+## P03.4 · IN_PROGRESS · Servo history controls
+
+Добавлены кнопки назад/вперёд/обновить в GPUI и клавиши Alt+←/→, Ctrl/⌘+R,
+F5. Новые команды кодируются в прежнем 13-байтовом control протоколе и вызывают
+`WebView::go_back`, `go_forward`, `reload`; переходы проверяют доступность
+истории. `examples/input` прошёл живой сценарий на Servo: ссылка добавила
+history entry, back/forward изменили состояние, reload повторно загрузил страницу.
+Сначала этот smoke выявил, что локальный HTTP сервер обслуживал только первый
+запрос; fixture переведён на цикл accept, после чего сценарий прошёл.
+
+- `cargo test --locked -p render-bridge` — PASS (8 тестов, включая round-trip
+  трёх новых control команд); Servo `cargo run --locked --example input` — PASS.
+- README проверки root workspace (fmt, clippy, build, test), engine-host
+  workspace (fmt, clippy, build, test) и `cargo run --locked -p aether --example
+  window_smoke` — PASS. GPUI smoke завершил окно корректно; xkbcommon сообщил,
+  что локальный include `/usr/share/omarchy/default/xcompose` отсутствует.
+- Изменения: control codec, BrowserEngine/Servo adapter, fixture и пример
+  проверки, GPUI toolbar/key bindings. P03.4 остаётся открытой: URL bar,
+  переход по адресу, stop, loading/title отображение и другие критерии ещё не
+  реализованы. ОС/архитектура локальной проверки: Linux x86_64.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
@@ -416,9 +447,22 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.3 · IN_PROGRESS · Windows x64
+## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
 
-В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты. fmt, clippy, build, test обоих workspace прошли.
+GPUI-кнопки закрытия и восстановления подключены к BrowserState и production
+engine-host. Закрытие скрывает текущий Servo WebView, восстановление показывает
+его же с прежним DOM; история и состояние формы не теряются. History controls
+и root launcher остаются подключены.
+
+- Регрессионный `cargo run --locked --example input` проверяет hide/show и
+  продолжает ввод с `typed a` до `typed ab`; Servo history back/forward/reload
+  также проходит. `scripts/dev/webview-smoke.py` выполняет hide/show через IPC.
+- Root и engine-host fmt/clippy/build/test — PASS; P03.3 тесты browser-domain
+  проходят. ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого обновления
+  ещё не запускались.
+- P03.3 остаётся открытой: несколько активных вкладок и views, дублирование
+  страницы, fallback при закрытии активной вкладки и race/crash tests.
+
 
 ## P01.2 · Локальная проверка
 

@@ -1,5 +1,5 @@
 use browser_engine::BrowserEngine;
-use engine_servo::{Action, Engine};
+use engine_servo::{Action, Engine, Event};
 use std::time::{Duration, Instant};
 fn until(engine: &mut Engine, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -14,14 +14,42 @@ fn until(engine: &mut Engine, expected: &str) {
     }
     panic!("expected {expected}, got {:?}", engine.title());
 }
+fn until_history(engine: &mut Engine, predicate: impl Fn(&Engine) -> bool, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        engine.tick();
+        let _ = engine.take_frame();
+        if predicate(engine) {
+            println!("history {expected}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("expected history state {expected}");
+}
+fn until_url(engine: &mut Engine, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        engine.tick();
+        let _ = engine.take_frame();
+        if engine
+            .events()
+            .into_iter()
+            .any(|event| matches!(event, Event::Url(url) if url.as_str() == expected))
+        {
+            println!("url {expected}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("expected URL {expected}");
+}
 fn main() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
+    let base_url = format!("http://127.0.0.1:{port}/");
     std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut buf = [0; 4096];
-        let _ = s.read(&mut buf).unwrap();
         let body = r##"<!doctype html><style>body{margin:0;height:1000px}a{cursor:pointer}a,input{background:cyan;display:block;width:200px;height:40px}</style>
 <a href="#here">link</a><input><script>
 document.onmousemove=e=>{if(document.title==="ready")document.title="hover "+e.target.tagName;};
@@ -33,7 +61,11 @@ onwheel=e=>document.title="Wheel: "+e.deltaY;
 onscroll=()=>{if(scrollY>0)document.title="scrolled";};
 requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
 </script>"##;
-        write!(s,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
     });
     let mut engine = engine_servo::create();
     engine.open_local(port);
@@ -54,6 +86,9 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
             engine.pointer(10., y, 2., action);
         }
         until(&mut engine, state);
+        if state == "link clicked" {
+            until_url(&mut engine, &format!("{base_url}#here"));
+        }
     }
     engine.text("a");
     until(&mut engine, "typed a");
@@ -64,6 +99,15 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     engine.text("b");
     until(&mut engine, "typed ab");
     println!("hidden view restored with DOM state");
+    until_history(&mut engine, Engine::can_go_back, "back available");
+    engine.go_back();
+    until_url(&mut engine, &base_url);
+    until_history(&mut engine, Engine::can_go_forward, "forward available");
+    engine.go_forward();
+    until_url(&mut engine, &format!("{base_url}#here"));
+    engine.reload();
+    until(&mut engine, "ready");
+    println!("reload completed");
     engine.focus(false);
     engine.shutdown();
 }
