@@ -43,6 +43,25 @@ impl Render for StartPage {
             .gap_3()
             .bg(rgb(0x121827))
             .text_color(rgb(0xc8f4eb))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .child(div().child("←").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Back)),
+                    ))
+                    .child(div().child("→").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Forward)),
+                    ))
+                    .child(div().child("↻").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Reload)),
+                    )),
+            )
             .when_some(self.frame.clone(), |root, image| {
                 let bounds = self.bounds.clone();
                 let last_size = self.last_size.clone();
@@ -81,6 +100,29 @@ impl Render for StartPage {
                         }))
                         .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
                             let k = &e.keystroke;
+                            if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform {
+                                match k.key.as_str() {
+                                    "left" => {
+                                        this.send(Control::Back);
+                                        return;
+                                    }
+                                    "right" => {
+                                        this.send(Control::Forward);
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if (k.modifiers.control || k.modifiers.platform)
+                                && k.key.eq_ignore_ascii_case("r")
+                            {
+                                this.send(Control::Reload);
+                                return;
+                            }
+                            if k.key == "f5" {
+                                this.send(Control::Reload);
+                                return;
+                            }
                             if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
                                 return;
                             }

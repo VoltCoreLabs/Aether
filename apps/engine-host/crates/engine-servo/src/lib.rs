@@ -189,6 +189,36 @@ impl BrowserEngine for Engine {
         Some(image.into_raw())
     }
 
+    fn go_back(&self) {
+        if let Some(view) = &self.view
+            && view.can_go_back()
+        {
+            view.go_back(1);
+        }
+    }
+
+    fn go_forward(&self) {
+        if let Some(view) = &self.view
+            && view.can_go_forward()
+        {
+            view.go_forward(1);
+        }
+    }
+
+    fn reload(&self) {
+        if let Some(view) = &self.view {
+            view.reload();
+        }
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.view.as_ref().is_some_and(WebView::can_go_back)
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.view.as_ref().is_some_and(WebView::can_go_forward)
+    }
+
     fn close(&mut self) {
         if self.view.take().is_some() {
             self.tick();
