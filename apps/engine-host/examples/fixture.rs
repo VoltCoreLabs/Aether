@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 #[path = "support/http.rs"]
 mod http;
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 fn packet(tag: u8, data: &[u8]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(&[tag])?;
@@ -45,17 +45,19 @@ fn main() {
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     if stream {
         println!("AE01");
+        packet(
+            b'E',
+            format!("AETHER_URL=http://127.0.0.1:{port}/").as_bytes(),
+        )
+        .unwrap();
         let wake = engine.notifier();
         std::thread::spawn(move || {
-            let mut bytes = [0; 13];
             let mut input = io::stdin().lock();
-            while input.read_exact(&mut bytes).is_ok() {
-                if let Some(cmd) = Control::decode(bytes) {
-                    if tx.send(Some(cmd)).is_err() {
-                        return;
-                    }
-                    wake();
+            while let Ok(Some(cmd)) = Control::read(&mut input) {
+                if tx.send(Some(cmd)).is_err() {
+                    return;
                 }
+                wake();
             }
             let _ = tx.send(None);
             wake();
@@ -92,12 +94,24 @@ fn main() {
                     }
                 }
                 Some(Control::Focus(focused)) => engine.focus(focused),
+                Some(Control::Back) => engine.go_back(),
+                Some(Control::Forward) => engine.go_forward(),
+                Some(Control::Reload) => engine.reload(),
+                Some(Control::Navigate(url)) => {
+                    if let Ok(url) = url::Url::parse(&url)
+                        && !engine.navigate(url)
+                    {
+                        eprintln!("fixture rejected navigation outside its local origin");
+                    }
+                }
+                Some(Control::Hide) => engine.hide(),
+                Some(Control::Show) => engine.show(),
             }
         }
         engine.tick();
         for event in engine.events() {
             if stream {
-                if packet(b'E', format!("{event:?}").as_bytes()).is_err() {
+                if packet(b'E', event.wire_message().as_bytes()).is_err() {
                     engine.shutdown();
                     return;
                 }

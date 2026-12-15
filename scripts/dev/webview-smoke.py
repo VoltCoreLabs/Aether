@@ -4,21 +4,28 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+import os
 import sys
 
-binary = Path("apps/engine-host/target/debug/examples/fixture")
+binary = Path(os.environ.get(
+    "AETHER_SMOKE_BINARY", "apps/engine-host/target/debug/examples/fixture"
+))
 if sys.platform == "win32":
-    binary = binary.with_suffix(".exe")
+    if not binary.suffix:
+        binary = binary.with_suffix(".exe")
 
 
 def check():
     with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as host:
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
         def packet():
             while True:
                 tag = host.stdout.read(1)
                 if tag not in (b"E", b"F"):
-                    raise RuntimeError("Unexpected end of Servo stream")
+                    error = host.stderr.read().decode("utf-8", "replace")
+                    raise RuntimeError(
+                        f"Unexpected end of Servo stream (exit={host.poll()}): {error}"
+                    )
                 size = int.from_bytes(host.stdout.read(4), "little")
                 if size > 67_108_872:
                     raise ValueError("Oversized packet")
@@ -41,7 +48,7 @@ def check():
             for value in packets:
                 if isinstance(value, bytes) and expected in value:
                     print(value.decode())
-                    return
+                    return value
 
         def wait_for_frame_size(width, height):
             for value in packets:
@@ -57,13 +64,25 @@ def check():
                     break
             else:
                 raise RuntimeError("Missing handshake")
-            wait_for(b"Load(Complete)")
+            address = wait_for(b"AETHER_URL=").decode().split("=", 1)[1]
+            wait_for(b"AETHER_LOAD=Complete")
             host.stdin.write(b"R" + struct.pack("<IIf", 640, 360, 2.0))
             host.stdin.flush()
             wait_for_frame_size(640, 360)
             host.stdin.write(b"R" + struct.pack("<IIf", 320, 180, 1.0))
             host.stdin.flush()
             wait_for_frame_size(320, 180)
+            if binary.name.startswith("aether-engine-host"):
+                target = address.rstrip("/") + "/about"
+                navigation = target.encode()
+                host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)
+                host.stdin.flush()
+                wait_for(b"AETHER_URL=" + target.encode())
+                wait_for("AETHER_TITLE=О проекте".encode())
+                host.communicate(timeout=5)
+                if host.returncode != 0:
+                    raise RuntimeError(f"Shutdown failed: {host.returncode}")
+                return
             time.sleep(0.25)
             for tag in (b"M", b"D", b"U"):
                 host.stdin.write(tag + struct.pack("<fff", 110, 17, 0))
@@ -72,9 +91,23 @@ def check():
             host.stdin.write(b"T" + struct.pack("<III", ord("a"), 0, 0))
             host.stdin.flush()
             wait_for(b"Input: ")
+            host.stdin.write(b"h" * 13)
+            host.stdin.flush()
+            time.sleep(0.15)
+            host.stdin.write(b"s" * 13)
+            host.stdin.flush()
+            time.sleep(0.15)
+            host.stdin.write(b"T" + struct.pack("<III", ord("b"), 0, 0))
+            host.stdin.flush()
+            wait_for(b"Input: Servoab")
             host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -60))
             host.stdin.flush()
             wait_for(b"Scroll: 60")
+            target = address.rstrip("/") + "/about"
+            navigation = target.encode()
+            host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)
+            host.stdin.flush()
+            wait_for(b"/about")
             host.communicate(timeout=5)
             if host.returncode != 0:
                 raise RuntimeError(f"Shutdown failed: {host.returncode}")

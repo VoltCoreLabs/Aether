@@ -1,4 +1,5 @@
-use browser_domain::TabId;
+use aether::omnibox::{self, Intent};
+use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
@@ -26,7 +27,16 @@ struct StartPage {
     last_size: Rc<Cell<(u32, u32, u32)>>,
     scale: Rc<Cell<f32>>,
     focus: FocusHandle,
+    address_focus: FocusHandle,
+    address: String,
+    address_input: String,
+    local_origin: Option<url::Url>,
+    page_title: String,
+    loading: bool,
     tab: TabId,
+    browser: BrowserState,
+    window_id: WindowId,
+    closed: bool,
 }
 
 impl Render for StartPage {
@@ -38,93 +48,221 @@ impl Render for StartPage {
             .size_full()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
             .gap_3()
             .bg(rgb(0x121827))
             .text_color(rgb(0xc8f4eb))
-            .when_some(self.frame.clone(), |root, image| {
-                let bounds = self.bounds.clone();
-                let last_size = self.last_size.clone();
-                let resize = self.input.clone();
-                let scale = self.scale.clone();
-                root.child(
-                    div()
-                        .cursor(self.cursor)
-                        .relative()
-                        .flex_1()
-                        .w_full()
-                        .h_full()
-                        .track_focus(&self.focus)
-                        .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
-                            this.pointer(e.position, b'M', 0.)
-                        }))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                w.focus(&this.focus, cx);
-                                this.pointer(e.position, b'D', 0.);
-                            }),
-                        )
-                        .on_mouse_up(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
-                                this.pointer(e.position, b'U', 0.)
-                            }),
-                        )
-                        .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
-                            this.pointer(
-                                e.position,
-                                b'W',
-                                servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .child(div().child("←").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Back)),
+                    ))
+                    .child(div().child("→").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Forward)),
+                    ))
+                    .child(div().child("↻").on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.send(Control::Reload)),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .bg(rgb(0x20243a))
+                            .text_color(rgb(0xe8eaf4))
+                            .track_focus(&self.address_focus)
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.address_focus, cx);
+                                }),
                             )
-                        }))
-                        .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
-                            let k = &e.keystroke;
-                            if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
-                                return;
-                            }
-                            match k.key.as_str() {
-                                "enter" => this.send(Control::Enter),
-                                "backspace" => this.send(Control::Backspace),
-                                "space" => this.send(Control::Text(' ')),
-                                _ => {
-                                    if let Some(chars) = &k.key_char {
-                                        for c in chars.chars() {
-                                            this.send(Control::Text(c));
+                            .on_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    let key = &event.keystroke;
+                                    if (key.modifiers.control || key.modifiers.platform)
+                                        && key.key.eq_ignore_ascii_case("l")
+                                    {
+                                        this.address_input.clear();
+                                        window.focus(&this.address_focus, cx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if key.modifiers.control
+                                        || key.modifiers.platform
+                                        || key.modifiers.alt
+                                    {
+                                        return;
+                                    }
+                                    match key.key.as_str() {
+                                        "enter" => this.submit_address(cx),
+                                        "backspace" => {
+                                            this.address_input.pop();
+                                            cx.notify();
+                                        }
+                                        "space" => {
+                                            this.address_input.push(' ');
+                                            cx.notify();
+                                        }
+                                        _ => {
+                                            if let Some(chars) = &key.key_char {
+                                                this.address_input.push_str(chars);
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                            .child(if self.address_input.is_empty() {
+                                if self.address.is_empty() {
+                                    "Введите адрес или поисковый запрос".into()
+                                } else {
+                                    format!(
+                                        "{}{}",
+                                        if self.loading {
+                                            "Загрузка · "
+                                        } else {
+                                            ""
+                                        },
+                                        self.address
+                                    )
+                                }
+                            } else {
+                                self.address_input.clone()
+                            }),
+                    )
+                    .when(!self.closed, |row| {
+                        row.child(div().child("Закрыть вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_tab(cx)),
+                        ))
+                    })
+                    .when(self.closed, |row| {
+                        row.child(div().child("Восстановить закрытую вкладку").on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.restore_tab(cx)),
+                        ))
+                    }),
+            )
+            .when_some(
+                (!self.closed).then(|| self.frame.clone()).flatten(),
+                |root, image| {
+                    let bounds = self.bounds.clone();
+                    let last_size = self.last_size.clone();
+                    let resize = self.input.clone();
+                    let scale = self.scale.clone();
+                    root.child(
+                        div()
+                            .cursor(self.cursor)
+                            .relative()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .track_focus(&self.focus)
+                            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
+                                this.pointer(e.position, b'M', 0.)
+                            }))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                                    w.focus(&this.focus, cx);
+                                    this.pointer(e.position, b'D', 0.);
+                                }),
+                            )
+                            .on_mouse_up(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
+                                    this.pointer(e.position, b'U', 0.)
+                                }),
+                            )
+                            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
+                                this.pointer(
+                                    e.position,
+                                    b'W',
+                                    servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
+                                )
+                            }))
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
+                                let k = &e.keystroke;
+                                if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
+                                {
+                                    match k.key.as_str() {
+                                        "left" => {
+                                            this.send(Control::Back);
+                                            return;
+                                        }
+                                        "right" => {
+                                            this.send(Control::Forward);
+                                            return;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if (k.modifiers.control || k.modifiers.platform)
+                                    && k.key.eq_ignore_ascii_case("r")
+                                {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
+                                if k.key == "f5" {
+                                    this.send(Control::Reload);
+                                    return;
+                                }
+                                if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
+                                    return;
+                                }
+                                match k.key.as_str() {
+                                    "enter" => this.send(Control::Enter),
+                                    "backspace" => this.send(Control::Backspace),
+                                    "space" => this.send(Control::Text(' ')),
+                                    _ => {
+                                        if let Some(chars) = &k.key_char {
+                                            for c in chars.chars() {
+                                                this.send(Control::Text(c));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }))
-                        .child(WebContent(image))
-                        .child(
-                            gpui::canvas(
-                                move |b, window, _| {
-                                    bounds.set(b);
-                                    let factor = window.scale_factor();
-                                    scale.set(factor);
-                                    let width = (f32::from(b.size.width) * factor).round() as u32;
-                                    let height = (f32::from(b.size.height) * factor).round() as u32;
-                                    if width > 0
-                                        && height > 0
-                                        && width <= 4096
-                                        && height <= 4096
-                                        && last_size.replace((width, height, factor.to_bits()))
-                                            != (width, height, factor.to_bits())
-                                        && let Some(tx) = &resize
-                                    {
-                                        let _ = tx.try_send(Control::Resize(width, height, factor));
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        ),
-                )
-            })
+                            }))
+                            .child(WebContent(image))
+                            .child(
+                                gpui::canvas(
+                                    move |b, window, _| {
+                                        bounds.set(b);
+                                        let factor = window.scale_factor();
+                                        scale.set(factor);
+                                        let width =
+                                            (f32::from(b.size.width) * factor).round() as u32;
+                                        let height =
+                                            (f32::from(b.size.height) * factor).round() as u32;
+                                        if width > 0
+                                            && height > 0
+                                            && width <= 4096
+                                            && height <= 4096
+                                            && last_size.replace((width, height, factor.to_bits()))
+                                                != (width, height, factor.to_bits())
+                                            && let Some(tx) = &resize
+                                        {
+                                            let _ =
+                                                tx.try_send(Control::Resize(width, height, factor));
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                },
+            )
             .child(self.status.clone())
+            .child(self.page_title.clone())
             .child(div().text_size(px(48.)).child("Aether"))
             .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
                 "Вкладка {}   ·   Предпросмотр интерфейса",
@@ -133,7 +271,7 @@ impl Render for StartPage {
     }
 }
 
-pub fn run(tab: TabId) {
+pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         cx.on_window_closed(|cx, _| {
@@ -155,7 +293,7 @@ pub fn run(tab: TabId) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, window, cx))
+            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -174,6 +312,29 @@ impl StartPage {
             let _ = tx.try_send(c);
         }
     }
+    fn submit_address(&mut self, cx: &mut Context<Self>) {
+        match omnibox::parse(&self.address_input) {
+            Ok(Intent::Navigate(url)) => {
+                let same_origin = self
+                    .local_origin
+                    .as_ref()
+                    .is_some_and(|current| allows_local_navigation(current, &url));
+                if same_origin {
+                    self.address = url.to_string();
+                    self.address_input.clear();
+                    self.status = "Загрузка локальной страницы…".into();
+                    self.send(Control::Navigate(url.to_string()));
+                } else {
+                    self.status = "Внешняя навигация отключена до проверки изоляции".into();
+                }
+            }
+            Ok(Intent::Search(_)) => {
+                self.status = "Поиск отключён до проверки изоляции".into();
+            }
+            Err(error) => self.status = format!("Некорректный адрес: {error:?}"),
+        }
+        cx.notify();
+    }
     fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
         let bounds = self.bounds.get();
         if bounds.contains(&pos) {
@@ -186,7 +347,69 @@ impl StartPage {
             ));
         }
     }
-    fn new(tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn close_tab(&mut self, cx: &mut Context<Self>) {
+        match self.browser.dispatch(BrowserCommand::CloseTab {
+            window_id: self.window_id,
+            tab_id: self.tab,
+        }) {
+            Ok(_) => {
+                self.closed = true;
+                self.status = "Вкладка закрыта".into();
+                self.send(Control::Hide);
+                cx.notify();
+            }
+            Err(error) => self.status = format!("Не удалось закрыть вкладку: {error:?}"),
+        }
+    }
+
+    fn restore_tab(&mut self, cx: &mut Context<Self>) {
+        match self.browser.dispatch(BrowserCommand::RestoreClosedTab {
+            window_id: self.window_id,
+            tab_id: self.tab,
+        }) {
+            Ok(_) => {
+                self.closed = false;
+                self.status = "Вкладка восстановлена".into();
+                self.send(Control::Show);
+                cx.notify();
+            }
+            Err(error) => self.status = format!("Не удалось восстановить вкладку: {error:?}"),
+        }
+    }
+
+    fn new(
+        tab: TabId,
+        engine_host: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let profile_id = ProfileId::new(1).expect("nonzero profile ID");
+        let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
+        let window_id = WindowId::new(1).expect("nonzero window ID");
+        let mut browser = BrowserState::default();
+        browser
+            .dispatch(BrowserCommand::CreateProfile {
+                id: profile_id,
+                name: "Default".into(),
+            })
+            .expect("create default profile");
+        browser
+            .dispatch(BrowserCommand::CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: "Personal".into(),
+            })
+            .expect("create default workspace");
+        browser
+            .dispatch(BrowserCommand::OpenWindow {
+                id: window_id,
+                profile_id,
+                workspace_id,
+            })
+            .expect("open default window");
+        browser
+            .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
+            .expect("open initial tab");
         let mut page = Self {
             tab,
             frame: None,
@@ -197,6 +420,15 @@ impl StartPage {
             last_size: Rc::new(Cell::new((0, 0, 0))),
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle(),
+            address_focus: cx.focus_handle(),
+            address: String::new(),
+            address_input: String::new(),
+            local_origin: None,
+            page_title: String::new(),
+            loading: false,
+            browser,
+            window_id,
+            closed: false,
         };
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
@@ -206,15 +438,12 @@ impl StartPage {
             this.send(Control::Focus(false));
         })
         .detach();
-        let Some(path) = std::env::var_os("AETHER_WEBVIEW") else {
-            return page;
-        };
         let (tx, rx) = async_channel::bounded(2);
         let (stop, closed) = std::sync::mpsc::sync_channel::<Control>(128);
         page.input = Some(stop);
         std::thread::spawn(move || {
             use std::process::{Command, Stdio};
-            let Ok(mut child) = Command::new(path)
+            let Ok(mut child) = Command::new(engine_host)
                 .arg("--stream")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -233,13 +462,8 @@ impl StartPage {
                 }
             });
             while let Ok(cmd) = closed.recv() {
-                if child
-                    .stdin
-                    .as_mut()
-                    .unwrap()
-                    .write_all(&cmd.encode())
-                    .is_err()
-                {
+                let Ok(bytes) = cmd.encode() else { break };
+                if child.stdin.as_mut().unwrap().write_all(&bytes).is_err() {
                     break;
                 }
             }
@@ -262,10 +486,31 @@ impl StartPage {
                     .update(cx, |this, cx| {
                         match packet {
                             Packet::Event(s) => {
-                                if let Some(cursor) = cursor_style(&s) {
+                                if let Some(value) = s.strip_prefix("AETHER_URL=") {
+                                    if let Ok(url) = url::Url::parse(value) {
+                                        this.address = url.to_string();
+                                        this.address_input.clear();
+                                        if this.local_origin.is_none() {
+                                            this.local_origin = Some(url);
+                                        }
+                                    }
+                                } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
+                                    this.page_title = title.to_owned();
+                                } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
+                                    this.loading = load != "Complete";
+                                    if this.loading {
+                                        this.status = "Загрузка страницы…".into();
+                                    } else if this.status.starts_with("Загрузка") {
+                                        this.status.clear();
+                                    }
+                                } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
+                                    this.loading = false;
+                                    this.status = format!("Ошибка Servo: {error}");
+                                } else if let Some(cursor) = cursor_style(&s) {
                                     this.cursor = cursor;
+                                } else {
+                                    this.status = s;
                                 }
-                                this.status = s;
                             }
                             Packet::Frame {
                                 width,
@@ -301,6 +546,14 @@ impl StartPage {
         .detach();
         page
     }
+}
+
+fn allows_local_navigation(current: &url::Url, target: &url::Url) -> bool {
+    target.origin() == current.origin()
+        && target.scheme() == "http"
+        && target.host_str() == Some("127.0.0.1")
+        && target.username().is_empty()
+        && target.password().is_none()
 }
 
 fn servo_wheel_delta(delta: Pixels) -> f32 {
@@ -339,6 +592,31 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
         "RowResize" => G::ResizeRow,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn address_bar_allows_only_the_current_local_origin() {
+        let current = url::Url::parse("http://127.0.0.1:8080/").unwrap();
+        assert!(allows_local_navigation(
+            &current,
+            &url::Url::parse("http://127.0.0.1:8080/about?q=local").unwrap()
+        ));
+        for denied in [
+            "https://127.0.0.1:8080/",
+            "http://127.0.0.1:8081/",
+            "http://localhost:8080/",
+            "http://127.0.0.1:8080@attacker.example/",
+        ] {
+            assert!(
+                !allows_local_navigation(&current, &url::Url::parse(denied).unwrap()),
+                "accepted {denied}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,30 @@
-## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
+## P01.3 · DONE · запуск GPUI + Servo через `cargo run`
+
+Root workspace получил `default-members = ["apps/desktop"]`, где `native-ui`
+остаётся default feature. Обычный `cargo run --locked` теперь выбирает Aether;
+desktop сам собирает engine-host отдельным Cargo workspace (с `--all-features`,
+locked, в отдельном `apps/engine-host/target`) и подключает его как дочерний
+процесс. При `AETHER_WEBVIEW` сохраняется явный override для fixtures. Новый
+`aether-engine-host --stream` отдаёт локальную стартовую страницу, события и
+живые кадры Servo, принимает bounded Navigate-команды, завершает цикл при EOF
+и корректно вызывает shutdown.
+
+- После merge commit `1878139` проверено на main: `cargo run --locked
+  --all-features` собрал engine-host и GPUI получил живые Servo кадры.
+  Обычный `cargo run` и `--all-features` используют один профиль UI/host.
+  Окно завершилось по timeout smoke; xkbcommon вывел существующее предупреждение
+  об отсутствующем `/usr/share/omarchy/default/xcompose`.
+- Engine host fmt/clippy/build/test — PASS; прямой AE01 smoke получил кадр
+  320×180 и после закрытия stdin завершился кодом 0.
+- Проверка профиля `cargo run` собирает engine-host в dev или release согласно
+  профилю desktop. Стартовая страница работает локально; удалённые сайты
+  остаются за security gate G3.
+- Root README fmt/clippy/build/test — PASS. Engine host fmt/clippy/build/test —
+  PASS. `sh scripts/dev/check-deps.sh` — PASS (Servo 0.9.0 from crates.io).
+- ОС/архитектура: Linux x86_64. На локальной стартовой странице удалённая
+  загрузка отключена до прохождения G3.
+
+## P03.1 · DONE — browser domain invariants
 
 В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели
 Profile/Workspace/BrowserWindow/Tab и reducer с контрактом BrowserCommand →
@@ -6,12 +32,21 @@ BrowserEvent. Первый таб становится активным; пер�
 между вкладками того же окна. Reducer отклоняет дубли ID, пустые имена,
 несуществующие связи и workspace другого профиля без частичного изменения state.
 
-- Regression-тест сначала не собрался из-за отсутствующих моделей и команд.
-  После реализации `cargo test --locked -p browser-domain` — PASS (9 тестов).
-- Проверены создание и replay события профиля, создание окна с вкладкой,
-  переключение вкладки, границы ID, duplicate ID/name validation и связи профиля.
-- Полные root workspace проверки и CI будут записаны после их запуска. Следом —
-  P03.2, engine registry и mapping вкладок к Servo view.
+- Добавлены проверки, что отклонённые команды создания workspace/window/tab,
+  close и activation не изменяют ни одну часть состояния. Тест связей профиля
+  также проверяет atomicity; счётчик профилей оформлен точным assertion.
+- `cargo test --locked -p browser-domain` — PASS (12 тестов). Существующие
+  проверки охватывают replay command/event, ID границы, duplicate ID/name,
+  принадлежность вкладки окну, MRU и разделение recently closed по окнам.
+- Проверки README: `cargo fmt --all -- --check`, root `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, `cargo build --workspace --locked`,
+  `cargo test --workspace --locked`, `cargo run --locked -p aether --example
+  window_smoke`, а также `cargo build --locked` и `cargo test --locked` в
+  `apps/engine-host` — PASS. Smoke сообщил `GPUI rendered a frame and closed
+  the window cleanly`; xkbcommon вывел предупреждение об отсутствующем
+  `/usr/share/omarchy/default/xcompose`, на результат smoke не повлияло.
+- `sh scripts/dev/check-deps.sh` — PASS, Servo 0.9.0 совпадает с crates.io.
+  ОС/архитектура: Linux x86_64. CI ещё не запускался для текущего коммита.
 
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
@@ -68,6 +103,51 @@ XDG-каталоги пользователя и копирует бинарни
   подключены; Linux/macOS GPU-путь не запускался. Это не zero-copy и не
   результат производительности. Импорт реального Servo surface остаётся P02.3.
 - Изменены `docs/architecture/ADR-003.md`, `docs/plan.md`, `docs/status.md`.
+
+## P03.4 · IN_PROGRESS · адресная строка и локальная навигация Servo
+
+В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
+существующий parser omnibox. В протоколе появилась bounded UTF-8 команда
+Navigate (до 2 КиБ) и структурированные события адреса, заголовка, загрузки и
+ошибки подключены к production `aether-engine-host --stream`. BrowserEngine,
+адресная строка и Servo delegate разрешают навигацию только по HTTP к точному
+origin `127.0.0.1` с портом стартовой страницы; Servo отклоняет чужой main-frame
+origin. UI отображает текущий адрес, title и статус загрузки. Поиск и внешняя
+навигация отключены до security gate G3. Кнопки назад/вперёд/обновить и
+Alt+←/→, Ctrl/⌘+R, F5 сохранены.
+
+- Сначала добавлен тест round-trip переменного Navigate frame и отказа от
+  oversized payload. `cargo test --locked -p render-bridge` — PASS (7 unit и
+  2 integration tests). GPUI policy test проверяет same-origin allowlist;
+  root workspace tests — PASS (3 desktop unit, 3 omnibox tests и остальные).
+- `cargo run --locked --example input` в `apps/engine-host` — PASS: Servo
+  открыл локальный `/navigation`, удалённый URL отвергнут.
+  `python3 -B scripts/dev/webview-smoke.py` — PASS: AE01, адрес fixture,
+  live navigation на `/about`, title/load events, resize, ввод, прокрутка,
+  clean shutdown.
+- Root fmt/clippy/build/test и engine-host fmt/clippy/build/test — PASS.
+  `cargo run --locked --example input` — PASS; live smoke прошёл и на fixture,
+  и на production engine-host (AE01, local `/about`, title, resize, clean exit).
+  После подключения host `cargo run --locked --all-features` снова показал кадры
+  Servo в GPUI. ОС/архитектура: Linux x86_64.
+- CI на SHA `0d9aec3` выявил устаревшие маркеры событий в `evidence.py` после
+  перехода на структурированные `AETHER_TITLE` / `AETHER_LOAD`. Regression test
+  сначала упал на новом wire формате; затем `python3 -B
+  scripts/dev/test_evidence.py` прошёл (3 теста), а захват двух разных кадров и
+  clean shutdown прошли через `LIBGL_ALWAYS_SOFTWARE=1 python3 -u
+  scripts/dev/evidence.py` на Linux x86_64. `xvfb-run` в локальном окружении
+  отсутствует, поэтому повторена та же проверка на доступном `DISPLAY=:1`.
+- После merge PR #46 в `main` разрешены пересечения с вкладками закрытия и
+  восстановления. Root fmt/clippy/build/test, engine-host fmt/clippy/build/test,
+  `cargo run --locked --example input` (включая hide/show и сохранение DOM),
+  `AETHER_SMOKE_BINARY=apps/engine-host/target/debug/aether-engine-host
+  python3 -B scripts/dev/webview-smoke.py`, regression-тест evidence и захват
+  двух Servo кадров прошли на Linux x86_64. `sh scripts/dev/check-deps.sh` —
+  PASS, Servo 0.9.0 совпадает с crates.io. CI для обновлённого merge-коммита
+  ожидает повторного запуска после push.
+  Физический ввод с клавиатуры в адресную строку в окне ещё не проверен.
+  Search и remote browsing остаются закрыты до G3. Stop, favicon, error page,
+  zoom и TLS UI остаются открытыми.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 
@@ -405,9 +485,22 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
-## P03.3 · IN_PROGRESS · Windows x64
+## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
 
-В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты. fmt, clippy, build, test обоих workspace прошли.
+GPUI-кнопки закрытия и восстановления подключены к BrowserState и production
+engine-host. Закрытие скрывает текущий Servo WebView, восстановление показывает
+его же с прежним DOM; история и состояние формы не теряются. History controls
+и root launcher остаются подключены.
+
+- Регрессионный `cargo run --locked --example input` проверяет hide/show и
+  продолжает ввод с `typed a` до `typed ab`; Servo history back/forward/reload
+  также проходит. `scripts/dev/webview-smoke.py` выполняет hide/show через IPC.
+- Root и engine-host fmt/clippy/build/test — PASS; P03.3 тесты browser-domain
+  проходят. ОС/архитектура: Linux x86_64. `check-deps.sh` и CI этого обновления
+  ещё не запускались.
+- P03.3 остаётся открытой: несколько активных вкладок и views, дублирование
+  страницы, fallback при закрытии активной вкладки и race/crash tests.
+
 
 ## P01.2 · Локальная проверка
 
@@ -425,6 +518,20 @@ callback вызывает `Window::remove_window`, `on_window_closed` фикси
 - Бенчмарк readback из #30, dev, 20 измерений на размер, медиана/p95 take_frame в мс. GPU: 720p 2,616/2,954; 1080p 4,063/4,678; QHD 6,319/7,537. Стандартный путь: 2,550/2,854; 4,112/4,426; 6,316/6,854. Один прогон, не FPS. Выигрыш не подтверждён: передача всё ещё через CPU, стандартный режим не меняем.
 - Оба workspace: fmt, clippy, build, test прошли; cargo deny движка прошёл. Далее: импорт общей текстуры в GPUI и проверка потери устройства.
 
-## P02.1 · IN_PROGRESS
+## P02.1 · DONE · базовый замер CPU readback
 
-Windows x64: readback, 60 кадров Servo в трёх разрешениях. Тест перцентилей и пропускной способности, fmt, clippy, build, test обоих workspace прошли после cargo clean -p render-bridge. Результаты в docs/readback.md. Остались GPU и задержка ввода.
+Windows x64: 20 кадров в каждом размере 720p/1080p/QHD, p50/p95 и
+пропускная способность, а также суммарное время CPU процесса — см.
+`docs/readback.md`. Добавлен `--quick` для одного 720p измерения и синтетическая
+задержка до CPU-кадра, подтверждённая изменением пикселя на экране Servo.
+Linux x86_64, Intel Core i5-1135G7, Arch Linux: 1280×720, p50/p95 времени
+кадра 3993/4851 мкс, 895,0 МБ/с; p50/p95 задержки от клика до CPU-кадра
+20179/22936 мкс.
+
+`cargo test --locked --example readback` — PASS (4 теста); `cargo run --locked
+--example readback -- --quick` — PASS. Полный прогон в этой Linux-среде с
+программным рендерером остановился по 45-секундному лимиту на 1080p; ранее записанный
+Windows-замер покрывает все три разрешения. Загрузка GPU для
+`SoftwareRenderingContext` неприменима; загрузка аппаратного GPU и задержка до показа
+относятся к P02.3 и ещё не измерены. Это не измерение физического ввода или
+задержки показа.

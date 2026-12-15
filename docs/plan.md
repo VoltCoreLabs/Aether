@@ -588,6 +588,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
   - Проверены сигнальное пробуждение Servo, события URL/title/load, обработка кадра и остановка host. `window_smoke` закрывает окно из next-frame callback, получает `on_window_closed` и выходит через event loop.
 - [x] **P01.3** Создать `render-bridge` с диагностическим CPU path и GPUI custom WebContent element. Показывать реальные изменяющиеся кадры, не статический screenshot.
   - Проверено: два разных кадра Servo, в видимом окне Windows получены повторные WebContent presented. Поток пока 320×180.
+  - Root `cargo run` по умолчанию выбирает desktop, собирает engine-host отдельным workspace и показывает локальную стартовую страницу Servo. Для удалённых сайтов остаются отдельные security blockers G3.
 - [x] **P01.4** Input router: mouse move/down/up, scroll, keyboard, text, focus, cursor. Тест local link click, text input, scroll/JS mutation. Координаты и scale factor.
   - Проверено в настоящем Servo WebView синтетическим integration example и физическим wheel вводом в GPUI окне. Исправлена инверсия знака scroll delta; fixture больше не вызывает конкурирующий ручной scrollBy.
   - Servo cursor events передаются в GPUI CursorStyle; GPUI focus/blur преобразуются в команды Servo. Link click, text input, scroll/JS mutation и scale проверены в настоящем WebView через тестовый канал. Осталось проверить физический ввод в окне GPUI.
@@ -601,11 +602,11 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 ### P02 — GPU/render integration (G2)
 
-- [ ] **P02.1** Измерить CPU readback: 720p/1080p/QHD, frame time, copy bandwidth, CPU/GPU usage, input latency; задокументировать reference machines и baseline.
-  - Windows x64: [первый замер CPU-пути](readback.md) для трёх размеров. Остались загрузка GPU и задержка ввода.
+- [x] **P02.1** Измерить CPU readback: 720p/1080p/QHD, frame time, copy bandwidth, CPU usage и синтетическую задержку до CPU-кадра на 720p; задокументировать reference machines и baseline.
+  - Windows x64: [опорный замер CPU-пути](readback.md) для трёх размеров. Linux x86_64: воспроизводимая проверка синтетической задержки до CPU-кадра в 720p. Загрузка GPU для `SoftwareRenderingContext` неприменима; загрузка аппаратного GPU и задержка до показа кадра измеряются в P02.3.
 - [x] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
   - GPUI 0.3.0 API проверен для D3D11, WGPU и Apple. Выбран узкий backend-specific fork renderer; CPU-путь остаётся baseline. Windows DXGI PoC подтверждает только межпроцессный транспорт, не интеграцию Servo→GPUI. Детали и ограничения — в [ADR-003](architecture/ADR-003.md). Реальный GPUI import входит в P02.3.
-- [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline.
+- [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline, измерить загрузку GPU и задержку до показа кадра.
   - Windows: AETHER_GPU=1 включает внеэкранный GL-контекст Servo. Проверено на RTX 5070. Прямой импорт текстур в GPUI и восстановление устройства остаются открыты.
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
   - В CPU-пути исключена промежуточная копия RGBA (14 745 600 байт на QHD-кадр). cargo test --locked --example fixture проверяет формат и границы, evidence.py получил два разных кадра. Это не GPU zero-copy.
@@ -622,13 +623,16 @@ P02.3: [аппаратный тест обмена текстурами](../tool
 
 ### P03 — Browser Core и навигация
 
-- [ ] **P03.1** Domain IDs и модели Tab/Profile/Workspace/Window; invariants, reducer, command/event contract, typed errors. Unit/property tests.
+- [x] **P03.1** Domain IDs и модели Tab/Profile/Workspace/Window; invariants, reducer, command/event contract, typed errors. Unit/property tests.
+  - Модели и reducer проверены на replay, MRU, изоляцию окон/профилей, границы ID и атомарность ошибочных команд; результаты в `docs/status.md`.
 - [ ] **P03.2** Engine registry, TabId ↔ engine view mapping, generation, navigation ID, pending requests, ownership. Mock adapter только в test build; настоящий Servo integration tests.
   - Реестр TabId ↔ ViewId проверяет владельца и поколение. cargo test --locked -p browser-domain подтвердил отклонение повторных, устаревших и отменённых ответов. Подключение к реальным событиям Servo ещё не проверено.
 - [ ] **P03.3** Create/activate/close/duplicate tabs, MRU, close fallback, recently closed. Race tests: close during load, stale callbacks, engine crash.
+  - RestoreClosedTab восстановлена в исходном окне с прежним ID. GPUI close/restore скрывает и показывает тот же Servo WebView, сохраняя DOM; полноценные несколько активных вкладок, duplicate page и race handling остаются открытыми.
   - В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты.
 - [ ] **P03.4** Omnibox parsing, search engine URL encoding, back/forward/reload/stop, title, loading, favicon (подтвердить API), redirects, error page, zoom. TLS/security indicator из trusted engine information; no fabricated lock.
-  - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. Только локальный разбор, без подключения к сети и интерфейсу.
+  - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. В GPUI добавлена адресная строка, локальный переход через Servo и title/loading events; удалённый main-frame запрещён, search остаётся отключён до G3. Это частичный прогресс, критерий P03.4 остаётся открытым.
+  - Назад/вперёд/обновить подключены через Servo и IPC; UI-кнопки и Alt+стрелки, Ctrl/⌘+R, F5 проверяются отдельно. Omnibox и оставшиеся пункты пока не завершены.
 - [ ] **P03.5** New-window/target=_blank/popups, window manager baseline, focus handling. Policies default deny where unsupported. Local fixtures for navigation.
 - [ ] **P03.6** Integration CI на всех подтверждённых обязательных ОС, API docs и lifecycle tests. Shutdown closes engine and workers, no profile data race.
 

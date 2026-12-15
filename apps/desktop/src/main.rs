@@ -1,5 +1,5 @@
 use browser_domain::TabId;
-use std::process::Command;
+use std::{path::PathBuf, process::Command};
 
 #[cfg(feature = "native-ui")]
 mod window;
@@ -14,13 +14,85 @@ fn main() {
     }
     let tab = TabId::new(1).expect("initial tab ID must be nonzero");
     #[cfg(feature = "native-ui")]
-    window::run(tab);
+    match resolve_engine_host() {
+        Ok(engine_host) => window::run(tab, engine_host),
+        Err(error) => {
+            eprintln!("Не удалось подготовить Servo: {error}");
+            std::process::exit(1);
+        }
+    }
     #[cfg(not(feature = "native-ui"))]
     println!(
         "Aether {} | domain smoke: TabId({})",
         env!("CARGO_PKG_VERSION"),
         tab.get()
     );
+}
+
+#[cfg(feature = "native-ui")]
+fn resolve_engine_host() -> Result<PathBuf, String> {
+    for variable in ["AETHER_ENGINE_HOST", "AETHER_WEBVIEW"] {
+        if let Some(path) = std::env::var_os(variable) {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(format!(
+                "исполняемый файл из {variable} не найден: {}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .map(|dir| {
+            dir.join(format!(
+                "aether-engine-host{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+        })
+        && sibling.is_file()
+    {
+        return Ok(sibling);
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let project_root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("не удалось определить корень проекта")?;
+    let target_dir = project_root.join("apps/engine-host/target");
+    let manifest = project_root.join("apps/engine-host/Cargo.toml");
+    let cargo = "cargo";
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let mut command = Command::new(cargo);
+    command
+        .arg("build")
+        .arg("--locked")
+        .arg("--all-features")
+        .arg("--manifest-path")
+        .arg(&manifest);
+    if profile == "release" {
+        command.arg("--release");
+    }
+    let status = command
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .current_dir(project_root.join("apps/engine-host"))
+        .status()
+        .map_err(|error| format!("не удалось запустить Cargo для Servo: {error}"))?;
+    if !status.success() {
+        return Err(format!("сборка Servo завершилась с кодом {status}"));
+    }
+    let executable = format!("aether-engine-host{}", std::env::consts::EXE_SUFFIX);
+    let path = target_dir.join(profile).join(executable);
+    path.is_file()
+        .then_some(path.clone())
+        .ok_or_else(|| format!("Cargo не создал {}", path.display()))
 }
 
 fn engine_smoke() -> Result<(), String> {
