@@ -626,6 +626,7 @@ P02.3: [аппаратный тест обмена текстурами](../tool
 - [ ] **P03.2** Engine registry, TabId ↔ engine view mapping, generation, navigation ID, pending requests, ownership. Mock adapter только в test build; настоящий Servo integration tests.
   - Реестр TabId ↔ ViewId проверяет владельца и поколение. cargo test --locked -p browser-domain подтвердил отклонение повторных, устаревших и отменённых ответов. Подключение к реальным событиям Servo ещё не проверено.
 - [ ] **P03.3** Create/activate/close/duplicate tabs, MRU, close fallback, recently closed. Race tests: close during load, stale callbacks, engine crash.
+  - Модель поддерживает восстановление закрытой вкладки в исходное окно с прежним ID; дублирование страницы и race handling остаются открытыми.
   - В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты.
 - [ ] **P03.4** Omnibox parsing, search engine URL encoding, back/forward/reload/stop, title, loading, favicon (подтвердить API), redirects, error page, zoom. TLS/security indicator из trusted engine information; no fabricated lock.
   - Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. Только локальный разбор, без подключения к сети и интерфейсу.
