@@ -1,3 +1,18 @@
+## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
+
+В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели
+Profile/Workspace/BrowserWindow/Tab и reducer с контрактом BrowserCommand →
+BrowserEvent. Первый таб становится активным; переключение разрешено только
+между вкладками того же окна. Reducer отклоняет дубли ID, пустые имена,
+несуществующие связи и workspace другого профиля без частичного изменения state.
+
+- Regression-тест сначала не собрался из-за отсутствующих моделей и команд.
+  После реализации `cargo test --locked -p browser-domain` — PASS (9 тестов).
+- Проверены создание и replay события профиля, создание окна с вкладкой,
+  переключение вкладки, границы ID, duplicate ID/name validation и связи профиля.
+- Полные root workspace проверки и CI будут записаны после их запуска. Следом —
+  P03.2, engine registry и mapping вкладок к Servo view.
+
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
 Убрана инверсия scroll delta GPUI перед Servo, а из обоих тестовых HTML fixture
@@ -119,6 +134,10 @@ IPC и передача кадров отсутствуют.
 - DONE: P00.4, P01.1, P01.3. В видимом окне Windows x64 подтверждены повторные WebContent presented. Это дополняет прежнюю проверку скрытого окна.
 - IN_PROGRESS: P00.5–P00.7, P01.2, P01.4–P01.6. Оставшиеся проверки указаны в [плане](plan.md). Ближайшая задача — связать размер окна GPUI с поверхностью Servo.
 - Изменены docs/plan.md и docs/status.md. Сверены git log и GitHub PR, проверено сохранение всех идентификаторов и формулировок задач. Ниже — журнал на момент каждой проверки, а не текущий статус CI.
+
+## P04.2 · IN_PROGRESS · Windows x64
+
+build.rs создаёт ICO из исходного PNG. В EXE проверены RT_ICON, RT_GROUP_ICON и семь размеров 16–256, Windows извлекла значок 32×32. Добавлена проверка в CI. fmt, clippy, build, test обоих workspace прошли.
 
 ## P01.1 · Локальная проверка пройдена, CI ожидается
 
@@ -357,3 +376,7 @@ callback вызывает `Window::remove_window`, `on_window_closed` фикси
 - AETHER_GPU=1: GL_RENDERER NVIDIA GeForce RTX 5070/PCIe/SSE2, два разных PNG через evidence.py, три цикла resize и девять кадров. webview-smoke.py прошёл с 1 и 0 после исправления знака Wheel в тесте согласно #29. В обоих режимах Input: Servoa и Scroll: 60.
 - Бенчмарк readback из #30, dev, 20 измерений на размер, медиана/p95 take_frame в мс. GPU: 720p 2,616/2,954; 1080p 4,063/4,678; QHD 6,319/7,537. Стандартный путь: 2,550/2,854; 4,112/4,426; 6,316/6,854. Один прогон, не FPS. Выигрыш не подтверждён: передача всё ещё через CPU, стандартный режим не меняем.
 - Оба workspace: fmt, clippy, build, test прошли; cargo deny движка прошёл. Далее: импорт общей текстуры в GPUI и проверка потери устройства.
+
+## P02.1 · IN_PROGRESS
+
+Windows x64: readback, 60 кадров Servo в трёх разрешениях. Тест перцентилей и пропускной способности, fmt, clippy, build, test обоих workspace прошли после cargo clean -p render-bridge. Результаты в docs/readback.md. Остались GPU и задержка ввода.

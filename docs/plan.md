@@ -602,6 +602,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 ### P02 — GPU/render integration (G2)
 
 - [ ] **P02.1** Измерить CPU readback: 720p/1080p/QHD, frame time, copy bandwidth, CPU/GPU usage, input latency; задокументировать reference machines и baseline.
+  - Windows x64: [первый замер CPU-пути](readback.md) для трёх размеров. Остались загрузка GPU и задержка ввода.
 - [ ] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
 - [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline.
   - Windows: AETHER_GPU=1 включает внеэкранный GL-контекст Servo. Проверено на RTX 5070. Прямой импорт текстур в GPUI и восстановление устройства остаются открыты.
@@ -626,6 +627,7 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 - [ ] **P04.1** Theme tokens, system/light/dark, типографика и иконки Phosphor, accessibility defaults, reduced motion. UI component tests.
 - [ ] **P04.2** Main window layout: native controls, navigation, URL bar, web content, sidebar resizing, no overlap with web input.
+  - build.rs создаёт ICO из исходного PNG. В EXE проверены RT_ICON, RT_GROUP_ICON и семь размеров 16–256, Windows извлекла значок 32×32. Добавлена проверка в CI.
 - [ ] **P04.3** Vertical normal tabs, close/activate/new, favicon/loading/audio/unloaded/crash state, context menu, keyboard focus. Virtualize long tab list при необходимости.
 - [ ] **P04.4** Pinned и Essentials (профильный scope), reorder, keyboard/tooltip. Invariants tests, без смешивания profile isolation и workspace.
 - [ ] **P04.5** Omnibox UI, command palette, keyboard shortcuts, recently closed, settings shell, new tab и error screens. Только реальные функции; неподдерживаемые — ясно disabled/hidden с пояснением.

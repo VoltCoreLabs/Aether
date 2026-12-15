@@ -22,3 +22,7 @@ native-ui = ["dep:async-channel", "dep:image", "dep:render-bridge", "dep:gpui", 
 [[example]]
 name = "window_smoke"
 required-features = ["native-ui"]
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
