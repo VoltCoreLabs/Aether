@@ -385,6 +385,10 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
+## P03.3 · IN_PROGRESS · Windows x64
+
+В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты. fmt, clippy, build, test обоих workspace прошли.
+
 ## P01.2 · Локальная проверка
 
 Servo просыпается по сигналу без опроса каждые 5 мс. В режиме fixture --stream проверены URL, title, Load(Complete), два разных кадра и остановка с кодом 0. Приём в GPUI вынесен в P01.3. fmt, clippy, build, test обоих workspace прошли. CI ожидается.
