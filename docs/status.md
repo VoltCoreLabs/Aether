@@ -231,6 +231,10 @@ shutdown. Windows job в native-smoke.yml расширен на проверку
 IPC, sandbox и GPU bridge NOT RUN; они относятся к дальнейшим задачам.
 Следующее действие: CI на PR этой ветки, затем P00.5.
 
+## P03.4 · IN_PROGRESS · Windows x64
+
+Три теста omnibox проверяют URL, IDN, IPv6, кодирование поиска и отклонение специальных схем. Только локальный разбор, без подключения к сети и интерфейсу. fmt, clippy, build, test обоих workspace прошли.
+
 ## P00.7 · Локальный список проверок платформ
 
 Отчёт `scripts/dev/platform-report.sh` и его тест проходят на Windows
