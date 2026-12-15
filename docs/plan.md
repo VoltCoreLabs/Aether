@@ -604,8 +604,8 @@ Flaky tests: collect first failure, logs, screenshot; at most documented retry f
 
 - [x] **P02.1** Измерить CPU readback: 720p/1080p/QHD, frame time, copy bandwidth, CPU usage и синтетическую задержку до CPU-кадра на 720p; задокументировать reference machines и baseline.
   - Windows x64: [опорный замер CPU-пути](readback.md) для трёх размеров. Linux x86_64: воспроизводимая проверка синтетической задержки до CPU-кадра в 720p. Загрузка GPU для `SoftwareRenderingContext` неприменима; загрузка аппаратного GPU и задержка до показа кадра измеряются в P02.3.
-- [ ] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
-  - ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован.
+- [x] **P02.2** Исследовать внешние textures/surfaces GPUI для каждого backend (upstream API/небольшой fork), выбрать реалистичную стратегию, ADR-003 с alternatives, limitations и PoC.
+  - GPUI 0.3.0 API проверен для D3D11, WGPU и Apple. Выбран узкий backend-specific fork renderer; CPU-путь остаётся baseline. Windows DXGI PoC подтверждает только межпроцессный транспорт, не интеграцию Servo→GPUI. Детали и ограничения — в [ADR-003](architecture/ADR-003.md). Реальный GPUI import входит в P02.3.
 - [ ] **P02.3** Реализовать/проверить GPU bridge на reference Linux или Windows (выбрать по фактическому окружению; default Linux x64 при равных условиях), synchronization, frame ownership, resize и resource cleanup. Сравнить с CPU baseline, измерить загрузку GPU и задержку до показа кадра.
   - Windows: AETHER_GPU=1 включает внеэкранный GL-контекст Servo. Проверено на RTX 5070. Прямой импорт текстур в GPUI и восстановление устройства остаются открыты.
 - [ ] **P02.4** Реализовать соответствующие адаптеры остальных обязательных ОС, включая macOS; проверять native GPU. Если нет low-copy пути — измерить fallback, ограничить его и задокументировать; не утверждать zero-copy.
