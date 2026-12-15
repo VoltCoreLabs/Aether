@@ -86,6 +86,9 @@ fn stream() {
                 Control::Text(character) => engine.text(&character.to_string()),
                 Control::Enter => engine.edit_key(true),
                 Control::Backspace => engine.edit_key(false),
+                Control::Back => engine.go_back(),
+                Control::Forward => engine.go_forward(),
+                Control::Reload => engine.reload(),
                 Control::Resize(width, height, scale) => {
                     if engine.resize(width, height, scale) {
                         size = (width, height);

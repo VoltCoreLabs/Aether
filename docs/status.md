@@ -22,7 +22,7 @@ locked, в отдельном `apps/engine-host/target`) и подключает
 - ОС/архитектура: Linux x86_64. На локальной стартовой странице удалённая
   загрузка отключена до прохождения G3.
 
-## 2026-12-14 · P03.1 · IN_PROGRESS — browser domain reducer
+## P03.1 · DONE — browser domain invariants
 
 В `browser-domain` добавлены typed IDs для профиля, workspace и окна, модели
 Profile/Workspace/BrowserWindow/Tab и reducer с контрактом BrowserCommand →
@@ -30,12 +30,21 @@ BrowserEvent. Первый таб становится активным; пер�
 между вкладками того же окна. Reducer отклоняет дубли ID, пустые имена,
 несуществующие связи и workspace другого профиля без частичного изменения state.
 
-- Regression-тест сначала не собрался из-за отсутствующих моделей и команд.
-  После реализации `cargo test --locked -p browser-domain` — PASS (9 тестов).
-- Проверены создание и replay события профиля, создание окна с вкладкой,
-  переключение вкладки, границы ID, duplicate ID/name validation и связи профиля.
-- Полные root workspace проверки и CI будут записаны после их запуска. Следом —
-  P03.2, engine registry и mapping вкладок к Servo view.
+- Добавлены проверки, что отклонённые команды создания workspace/window/tab,
+  close и activation не изменяют ни одну часть состояния. Тест связей профиля
+  также проверяет atomicity; счётчик профилей оформлен точным assertion.
+- `cargo test --locked -p browser-domain` — PASS (12 тестов). Существующие
+  проверки охватывают replay command/event, ID границы, duplicate ID/name,
+  принадлежность вкладки окну, MRU и разделение recently closed по окнам.
+- Проверки README: `cargo fmt --all -- --check`, root `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, `cargo build --workspace --locked`,
+  `cargo test --workspace --locked`, `cargo run --locked -p aether --example
+  window_smoke`, а также `cargo build --locked` и `cargo test --locked` в
+  `apps/engine-host` — PASS. Smoke сообщил `GPUI rendered a frame and closed
+  the window cleanly`; xkbcommon вывел предупреждение об отсутствующем
+  `/usr/share/omarchy/default/xcompose`, на результат smoke не повлияло.
+- `sh scripts/dev/check-deps.sh` — PASS, Servo 0.9.0 совпадает с crates.io.
+  ОС/архитектура: Linux x86_64. CI ещё не запускался для текущего коммита.
 
 ## 2026-12-14 · P01.4 · DONE — ввод и прокрутка GPUI → Servo
 
@@ -80,6 +89,27 @@ XDG-каталоги пользователя и копирует бинарни
 ## P02.2 · IN_PROGRESS · Windows x64
 
 ADR-003 описывает ограничения GPUI 0.3.0. Два теста pool подтвердили защиту от повторного освобождения и устаревших кадров при resize. Импорт GPU-текстур ещё не реализован. fmt, clippy, build, test обоих workspace прошли.
+
+## P03.4 · IN_PROGRESS · Servo history controls
+
+Добавлены кнопки назад/вперёд/обновить в GPUI и клавиши Alt+←/→, Ctrl/⌘+R,
+F5. Новые команды кодируются в прежнем 13-байтовом control протоколе и вызывают
+`WebView::go_back`, `go_forward`, `reload`; переходы проверяют доступность
+истории. `examples/input` прошёл живой сценарий на Servo: ссылка добавила
+history entry, back/forward изменили состояние, reload повторно загрузил страницу.
+Сначала этот smoke выявил, что локальный HTTP сервер обслуживал только первый
+запрос; fixture переведён на цикл accept, после чего сценарий прошёл.
+
+- `cargo test --locked -p render-bridge` — PASS (8 тестов, включая round-trip
+  трёх новых control команд); Servo `cargo run --locked --example input` — PASS.
+- README проверки root workspace (fmt, clippy, build, test), engine-host
+  workspace (fmt, clippy, build, test) и `cargo run --locked -p aether --example
+  window_smoke` — PASS. GPUI smoke завершил окно корректно; xkbcommon сообщил,
+  что локальный include `/usr/share/omarchy/default/xcompose` отсутствует.
+- Изменения: control codec, BrowserEngine/Servo adapter, fixture и пример
+  проверки, GPUI toolbar/key bindings. P03.4 остаётся открытой: URL bar,
+  переход по адресу, stop, loading/title отображение и другие критерии ещё не
+  реализованы. ОС/архитектура локальной проверки: Linux x86_64.
 
 ## 2026-12-14 · P00.6 · IN_PROGRESS — gate проверен локально
 

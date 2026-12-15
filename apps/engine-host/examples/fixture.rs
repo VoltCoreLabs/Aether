@@ -92,6 +92,9 @@ fn main() {
                     }
                 }
                 Some(Control::Focus(focused)) => engine.focus(focused),
+                Some(Control::Back) => engine.go_back(),
+                Some(Control::Forward) => engine.go_forward(),
+                Some(Control::Reload) => engine.reload(),
             }
         }
         engine.tick();

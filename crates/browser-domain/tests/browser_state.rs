@@ -164,6 +164,7 @@ fn rejects_workspace_from_a_different_profile() {
         .unwrap();
     let workspace_id = workspace(&mut state, profile_id);
 
+    let before = state.clone();
     let error = state
         .dispatch(BrowserCommand::OpenWindow {
             id: WindowId::new(1).unwrap(),
@@ -172,6 +173,7 @@ fn rejects_workspace_from_a_different_profile() {
         })
         .unwrap_err();
     assert_eq!(error, BrowserError::WorkspaceProfileMismatch);
+    assert_eq!(state, before, "a rejected command must be atomic");
 }
 
 #[test]
@@ -226,7 +228,60 @@ fn duplicate_ids_and_empty_names_are_rejected_without_state_changes() {
         }),
         Err(BrowserError::EmptyName)
     );
-    assert!(state.profiles().count() == 1);
+    assert_eq!(state.profiles().count(), 1);
+}
+
+#[test]
+fn failed_commands_preserve_all_domain_state() {
+    let mut state = BrowserState::default();
+    let profile_id = profile(&mut state);
+    let workspace_id = workspace(&mut state, profile_id);
+    let window_id = WindowId::new(1).unwrap();
+    let tab_id = TabId::new(1).unwrap();
+    state
+        .dispatch(BrowserCommand::OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id,
+        })
+        .unwrap();
+    state
+        .dispatch(BrowserCommand::OpenTab {
+            id: tab_id,
+            window_id,
+        })
+        .unwrap();
+
+    let invalid_commands = [
+        BrowserCommand::CreateWorkspace {
+            id: WorkspaceId::new(2).unwrap(),
+            profile_id: ProfileId::new(99).unwrap(),
+            name: "Missing profile".into(),
+        },
+        BrowserCommand::OpenWindow {
+            id: WindowId::new(2).unwrap(),
+            profile_id,
+            workspace_id: WorkspaceId::new(99).unwrap(),
+        },
+        BrowserCommand::OpenTab {
+            id: TabId::new(2).unwrap(),
+            window_id: WindowId::new(99).unwrap(),
+        },
+        BrowserCommand::CloseTab {
+            window_id,
+            tab_id: TabId::new(99).unwrap(),
+        },
+        BrowserCommand::ActivateTab {
+            window_id: WindowId::new(99).unwrap(),
+            tab_id,
+        },
+    ];
+
+    for command in invalid_commands {
+        let before = state.clone();
+        assert!(state.dispatch(command).is_err());
+        assert_eq!(state, before, "failed command changed domain state");
+    }
 }
 
 #[test]
