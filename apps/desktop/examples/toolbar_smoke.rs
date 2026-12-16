@@ -66,6 +66,16 @@ impl KeyboardProbe {
             6 => ("tab", closed && address),
             7 => ("space", closed && !address),
             8 => ("ctrl-l", !closed && web),
+            9 => ("ctrl-=", address && !closed && page.page_zoom == 100),
+            10 if page.page_zoom != 110 => {
+                self.schedule(window);
+                return;
+            }
+            10 => ("ctrl-0", address && !closed),
+            _ if page.page_zoom != 100 => {
+                self.schedule(window);
+                return;
+            }
             _ => {
                 self.passed.set(address && !closed);
                 window.remove_window();
@@ -140,6 +150,6 @@ fn main() {
     if close_after_frame {
         println!("Aether: live Servo frame displayed; app close requested");
     } else {
-        println!("Aether: keyboard focus, close and restore passed");
+        println!("Aether: keyboard focus, close/restore and zoom passed");
     }
 }

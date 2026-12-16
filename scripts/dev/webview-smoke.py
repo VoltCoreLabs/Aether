@@ -73,6 +73,10 @@ def check():
             host.stdin.flush()
             wait_for_frame_size(320, 180)
             if binary.name.startswith("aether-engine-host"):
+                for percent in (150, 100):
+                    host.stdin.write(b"Z" + struct.pack("<H", percent) + bytes(10))
+                    host.stdin.flush()
+                    wait_for(f"AETHER_ZOOM={percent}".encode())
                 target = address.rstrip("/") + "/about"
                 navigation = target.encode()
                 host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)

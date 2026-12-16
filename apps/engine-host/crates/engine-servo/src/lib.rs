@@ -36,6 +36,7 @@ pub enum Event {
     Title(Option<String>),
     Url(url::Url),
     Load(servo::LoadStatus),
+    PageZoom(u16),
     Error(String),
     Cursor(servo::Cursor),
 }
@@ -46,6 +47,7 @@ impl Event {
             Self::Title(None) => "AETHER_TITLE=".into(),
             Self::Url(url) => format!("AETHER_URL={url}"),
             Self::Load(status) => format!("AETHER_LOAD={status:?}"),
+            Self::PageZoom(percent) => format!("AETHER_ZOOM={percent}"),
             Self::Error(error) => format!("AETHER_ERROR={error}"),
             Self::Cursor(cursor) => format!("Cursor({cursor:?})"),
         }
@@ -100,6 +102,25 @@ impl Engine {
         view.set_hidpi_scale_factor(factor);
         view.resize((width, height).into());
         self.size = (width, height);
+        true
+    }
+
+    pub fn set_page_zoom(&self, percent: u16) -> bool {
+        let Some(view) = &self.view else {
+            return false;
+        };
+        if !(50..=300).contains(&percent) {
+            return false;
+        }
+        let factor = f32::from(percent) / 100.;
+        view.set_page_zoom(factor);
+        if (view.page_zoom() - factor).abs() >= 0.001 {
+            return false;
+        }
+        self.probe
+            .events
+            .borrow_mut()
+            .push(Event::PageZoom(percent));
         true
     }
 
