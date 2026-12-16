@@ -1,4 +1,7 @@
+#[path = "toolbar.rs"]
+mod toolbar;
 use aether::omnibox::{self, Intent};
+use aether::theme::Theme;
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -10,6 +13,9 @@ use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
+use toolbar::Action;
+
+gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
 #[derive(IntoElement)]
 struct WebContent(Arc<gpui::RenderImage>);
@@ -37,45 +43,90 @@ struct StartPage {
     browser: BrowserState,
     window_id: WindowId,
     closed: bool,
+    use_inter: bool,
+    theme: Theme,
+}
+
+fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    (modifiers.control ^ modifiers.platform)
+        && !modifiers.alt
+        && !modifiers.shift
+        && key.key.eq_ignore_ascii_case("l")
 }
 
 impl Render for StartPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.theme.palette(matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ));
         if self.frame.is_some() && std::env::var_os("AETHER_FRAME_TRACE").is_some() {
             window.on_next_frame(|_, _| eprintln!("WebContent presented"));
         }
         div()
+            .id("browser")
+            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if is_address_shortcut(&event.keystroke) {
+                    this.address_input.clear();
+                    window.focus(&this.address_focus, cx);
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .bg(rgb(0x121827))
-            .text_color(rgb(0xc8f4eb))
+            .when(self.use_inter, |root| {
+                root.font_family(aether::theme::UI_FONT)
+            })
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .gap(px(8.))
+            .bg(rgb(colors.window))
+            .text_color(rgb(colors.text))
             .child(
                 div()
+                    .id("navigation")
+                    .role(gpui::Role::Toolbar)
+                    .aria_label("Навигация")
                     .w_full()
+                    .h(px(52.))
+                    .flex_none()
                     .flex()
-                    .gap(px(8.))
-                    .p(px(8.))
-                    .child(div().child("←").on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.send(Control::Back)),
-                    ))
-                    .child(div().child("→").on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.send(Control::Forward)),
-                    ))
-                    .child(div().child("↻").on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.send(Control::Reload)),
-                    ))
+                    .items_center()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .child(Action::Back.button(colors, cx))
+                    .child(Action::Forward.button(colors, cx))
+                    .child(Action::Reload.button(colors, cx))
                     .child(
                         div()
+                            .id("address")
+                            .role(gpui::Role::TextInput)
+                            .aria_label("Адресная строка")
+                            .aria_value(if self.address_input.is_empty() {
+                                self.address.clone()
+                            } else {
+                                self.address_input.clone()
+                            })
                             .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px(px(12.))
                             .py(px(8.))
-                            .bg(rgb(0x20243a))
-                            .text_color(rgb(0xe8eaf4))
+                            .h(px(40.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .focus(|style| style.border_2().border_color(rgb(colors.accent)))
+                            .bg(rgb(colors.surface))
+                            .text_color(rgb(colors.text))
                             .track_focus(&self.address_focus)
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
@@ -86,14 +137,6 @@ impl Render for StartPage {
                             .on_key_down(cx.listener(
                                 |this, event: &gpui::KeyDownEvent, window, cx| {
                                     let key = &event.keystroke;
-                                    if (key.modifiers.control || key.modifiers.platform)
-                                        && key.key.eq_ignore_ascii_case("l")
-                                    {
-                                        this.address_input.clear();
-                                        window.focus(&this.address_focus, cx);
-                                        cx.notify();
-                                        return;
-                                    }
                                     if key.modifiers.control
                                         || key.modifiers.platform
                                         || key.modifiers.alt
@@ -101,6 +144,11 @@ impl Render for StartPage {
                                         return;
                                     }
                                     match key.key.as_str() {
+                                        "escape" if !this.closed && this.frame.is_some() => {
+                                            this.address_input.clear();
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        }
                                         "enter" => this.submit_address(cx),
                                         "backspace" => {
                                             this.address_input.pop();
@@ -119,36 +167,27 @@ impl Render for StartPage {
                                     }
                                 },
                             ))
-                            .child(if self.address_input.is_empty() {
-                                if self.address.is_empty() {
+                            .when(self.loading, |field| {
+                                field.child(toolbar::loading_indicator(colors))
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                if !self.address_input.is_empty() {
+                                    self.address_input.clone()
+                                } else if self.address.is_empty() {
                                     "Введите адрес или поисковый запрос".into()
                                 } else {
-                                    format!(
-                                        "{}{}",
-                                        if self.loading {
-                                            "Загрузка · "
-                                        } else {
-                                            ""
-                                        },
-                                        self.address
-                                    )
-                                }
-                            } else {
-                                self.address_input.clone()
-                            }),
+                                    self.address.clone()
+                                },
+                            )),
                     )
-                    .when(!self.closed, |row| {
-                        row.child(div().child("Закрыть вкладку").on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.close_tab(cx)),
-                        ))
-                    })
-                    .when(self.closed, |row| {
-                        row.child(div().child("Восстановить закрытую вкладку").on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.restore_tab(cx)),
-                        ))
-                    }),
+                    .child(
+                        if self.closed {
+                            Action::Restore
+                        } else {
+                            Action::Close
+                        }
+                        .button(colors, cx),
+                    ),
             )
             .when_some(
                 (!self.closed).then(|| self.frame.clone()).flatten(),
@@ -159,11 +198,14 @@ impl Render for StartPage {
                     let scale = self.scale.clone();
                     root.child(
                         div()
+                            .id("web-content")
+                            .role(gpui::Role::WebView)
+                            .aria_label("Веб-страница")
                             .cursor(self.cursor)
                             .relative()
                             .flex_1()
+                            .min_h_0()
                             .w_full()
-                            .h_full()
                             .track_focus(&self.focus)
                             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
                                 this.pointer(e.position, b'M', 0.)
@@ -263,17 +305,38 @@ impl Render for StartPage {
             )
             .child(self.status.clone())
             .child(self.page_title.clone())
-            .child(div().text_size(px(48.)).child("Aether"))
-            .child(div().text_sm().text_color(rgb(0xa6b5cc)).child(format!(
-                "Вкладка {}   ·   Предпросмотр интерфейса",
-                self.tab.get()
-            )))
+            .child(
+                div()
+                    .text_size(px(32.))
+                    .line_height(px(40.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Aether"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(colors.secondary))
+                    .child(format!(
+                        "Вкладка {}   ·   Предпросмотр интерфейса",
+                        self.tab.get()
+                    )),
+            )
     }
+}
+
+fn bind_chrome_keys(cx: &mut App) {
+    cx.bind_keys([
+        gpui::KeyBinding::new("tab", NextControl, None),
+        gpui::KeyBinding::new("shift-tab", PreviousControl, None),
+    ]);
 }
 
 pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
+        bind_chrome_keys(cx);
+        toolbar::initialize_motion(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -383,6 +446,8 @@ impl StartPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
         let profile_id = ProfileId::new(1).expect("nonzero profile ID");
         let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
         let window_id = WindowId::new(1).expect("nonzero window ID");
@@ -419,8 +484,8 @@ impl StartPage {
             bounds: Rc::default(),
             last_size: Rc::new(Cell::new((0, 0, 0))),
             scale: Rc::new(Cell::new(1.0)),
-            focus: cx.focus_handle(),
-            address_focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
+            address_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
             address_input: String::new(),
             local_origin: None,
@@ -429,7 +494,10 @@ impl StartPage {
             browser,
             window_id,
             closed: false,
+            theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
+            use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
         };
+        window.focus(&page.address_focus, cx);
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
         })
@@ -647,5 +715,20 @@ mod scroll_tests {
     fn preserves_gpui_scroll_direction_for_servo() {
         assert_eq!(servo_wheel_delta(px(12.)), 12.);
         assert_eq!(servo_wheel_delta(px(-12.)), -12.);
+    }
+}
+
+#[cfg(test)]
+mod address_focus_tests {
+    use super::*;
+
+    #[test]
+    fn address_shortcut_does_not_capture_text_or_altgr() {
+        for key in ["ctrl-l", "cmd-l"] {
+            assert!(is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
+        }
+        for key in ["l", "alt-l", "ctrl-alt-l", "ctrl-shift-l", "ctrl-r"] {
+            assert!(!is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
+        }
     }
 }

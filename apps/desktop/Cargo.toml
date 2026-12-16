@@ -18,11 +18,18 @@ gpui_platform = { version = "=0.3.0", optional = true, default-features = false,
 
 [features]
 default = ["native-ui"]
-native-ui = ["dep:async-channel", "dep:image", "dep:render-bridge", "dep:gpui", "dep:gpui_platform"]
+native-ui = ["dep:ashpd", "dep:async-channel", "dep:image", "dep:render-bridge", "dep:gpui", "dep:gpui_platform"]
 
 [[example]]
 name = "window_smoke"
 required-features = ["native-ui"]
+
+[[example]]
+name = "toolbar_smoke"
+required-features = ["native-ui"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"], optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
