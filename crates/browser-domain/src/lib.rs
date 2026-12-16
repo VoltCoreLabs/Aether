@@ -145,6 +145,11 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
     },
+    /// Remove window-local metadata. The host owns view teardown and must
+    /// detach any retained bindings separately; this does not close OS windows.
+    CloseWindow {
+        window_id: WindowId,
+    },
     /// Move a tab before another in its window, or to the end with `None`.
     /// Moving a tab before itself leaves the order unchanged.
     MoveTab {
@@ -190,6 +195,9 @@ pub enum BrowserEvent {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    WindowClosed {
+        window_id: WindowId,
     },
     /// A strip-order change, independent of activation history.
     TabMoved {
@@ -304,6 +312,7 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             },
+            BrowserCommand::CloseWindow { window_id } => BrowserEvent::WindowClosed { window_id },
             BrowserCommand::MoveTab {
                 window_id,
                 tab_id,
@@ -423,6 +432,19 @@ impl BrowserState {
                         closed: vec![],
                     },
                 );
+            }
+            BrowserEvent::WindowClosed { window_id } => {
+                let window = self
+                    .windows
+                    .remove(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                for id in window.tabs {
+                    self.tabs.remove(&id);
+                }
+                // Do not guess which remaining window, if any, now has focus.
+                if self.focused_window == Some(window_id) {
+                    self.focused_window = None;
+                }
             }
             BrowserEvent::TabOpened { id, window_id } => {
                 // A closed tab keeps its ID in its window until restored or

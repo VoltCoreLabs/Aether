@@ -127,3 +127,90 @@ fn unknown_window_focus_reports_fail_atomically_on_dispatch_and_replay() {
         assert_eq!(state, before);
     }
 }
+
+#[test]
+fn closing_a_window_replays_without_losing_another_profiles_tabs_or_focus() {
+    use BrowserCommand::{CloseTab, CloseWindow, CreateTab, OpenTab, ReportWindowFocus};
+
+    let mut state = BrowserState::default();
+    let first = open_profile_window(&mut state, 1);
+    let second = open_profile_window(&mut state, 2);
+    let [a, b, retained, other] = [8, 12, 9, 2].map(|n| TabId::new(n).unwrap());
+    for (window_id, id) in [(first, a), (first, b), (first, retained), (second, other)] {
+        state.dispatch(OpenTab { id, window_id }).unwrap();
+    }
+    state
+        .dispatch(CloseTab {
+            window_id: first,
+            tab_id: retained,
+        })
+        .unwrap();
+    state
+        .dispatch(ReportWindowFocus {
+            window_id: second,
+            focused: true,
+        })
+        .unwrap();
+    let mut replay = state.clone();
+    let profile = state.window(first).unwrap().profile_id();
+    let workspace = state.window(first).unwrap().workspace_id();
+    let untouched = state.window(second).unwrap().clone();
+
+    let events = state.dispatch(CloseWindow { window_id: first }).unwrap();
+    assert_eq!(
+        events,
+        vec![BrowserEvent::WindowClosed { window_id: first }]
+    );
+    for event in events {
+        replay.reduce(event).unwrap();
+    }
+    assert_eq!(state, replay);
+    assert_eq!(state.focused_window(), Some(second));
+    assert!(state.window(first).is_none());
+    assert!(state.profile_layout(profile).unwrap().windows().is_empty());
+    assert!(state.workspace(workspace).is_some());
+    for id in [a, b, retained] {
+        assert!(state.tab(id).is_none());
+    }
+    assert_eq!(state.window(second), Some(&untouched));
+    assert_eq!(state.tab(other).unwrap().window_id(), second);
+    state.dispatch(CreateTab { window_id: second }).unwrap();
+    assert_eq!(state.window(second).unwrap().active_tab(), TabId::new(13));
+}
+
+#[test]
+fn closing_the_focused_window_clears_focus_and_rejects_late_reports() {
+    use BrowserCommand::{CloseWindow, ReportWindowFocus};
+
+    let mut state = BrowserState::default();
+    let window_id = open_profile_window(&mut state, 1);
+    let other = open_profile_window(&mut state, 2);
+    state
+        .dispatch(ReportWindowFocus {
+            window_id,
+            focused: true,
+        })
+        .unwrap();
+    state.dispatch(CloseWindow { window_id }).unwrap();
+    assert_eq!(state.focused_window(), None);
+    assert!(state.window(other).is_some());
+
+    let before = state.clone();
+    for command in [
+        CloseWindow { window_id },
+        ReportWindowFocus {
+            window_id,
+            focused: true,
+        },
+    ] {
+        assert_eq!(state.dispatch(command), Err(BrowserError::WindowNotFound));
+        assert_eq!(state, before);
+    }
+    assert_eq!(
+        state.reduce(BrowserEvent::WindowClosed { window_id }),
+        Err(BrowserError::WindowNotFound)
+    );
+    assert_eq!(state, before);
+    state.dispatch(CloseWindow { window_id: other }).unwrap();
+    assert!(state.window(other).is_none());
+}
