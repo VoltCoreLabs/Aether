@@ -72,10 +72,11 @@ impl KeyboardProbe {
                     // native title left behind by a normal disconnect.
                     let before = page.address.clone();
                     self.page.update(cx, |page, cx| {
-                        page.address_input = about.to_string();
+                        page.address_input.select_all();
+                        page.address_input.insert(&page.address, about.as_str());
                         page.submit_address(cx);
                         assert_eq!(page.address, before, "queued URL is not yet committed");
-                        assert!(page.address_input.is_empty(), "navigation was not queued");
+                        assert_eq!(page.address_value(), before, "navigation was not queued");
                     });
                     self.stage = 1;
                 } else if page.address == about.as_str()
@@ -324,7 +325,7 @@ impl KeyboardProbe {
                 && !page.loading
                 && at_start
                 && page.page_title == "Aether"
-                && page.address_input.is_empty()
+                && page.address_value() == page.address
                 && page.page_zoom == 100;
             if restarted {
                 self.passed.set(true);
@@ -337,15 +338,124 @@ impl KeyboardProbe {
     }
 }
 
+// Drive the production address field inside this example's own hidden window.
+async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+    if handle
+        .update(cx, |_, window, _| window.resize(size(px(840.), px(480.))))
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stage = 0;
+    while Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        let result = handle.update(cx, |view, window, cx| {
+            let actual_size = window.viewport_size();
+            if actual_size.width < px(800.) || actual_size.height < px(440.) {
+                return None;
+            }
+            window.draw(cx).clear(cx);
+            let entity = view.downcast::<StartPage>().unwrap();
+            let page = entity.read(cx);
+            page.frame.as_ref()?;
+            let origin = page.local_origin.as_ref()?;
+            let about = origin.join("about").unwrap();
+            let address = page.address_focus.is_focused(window);
+            let web = page.focus.is_focused(window);
+            let key = match stage {
+                0 if page.address != origin.as_str() || page.loading => return None,
+                0 => "escape",
+                1 => {
+                    assert!(web && !address);
+                    "ctrl-l"
+                }
+                2 => {
+                    assert!(address && !web);
+                    "text"
+                }
+                3 => {
+                    assert_eq!(page.address_value(), origin.join("aoutx").unwrap().as_str());
+                    "end"
+                }
+                4 | 6..=8 => "left",
+                5 => "delete",
+                9 => {
+                    assert_eq!(page.address_value(), origin.join("aout").unwrap().as_str());
+                    "b"
+                }
+                10 => {
+                    assert_eq!(page.address_value(), about.as_str());
+                    assert_eq!(page.address, origin.as_str());
+                    "enter"
+                }
+                11 if page.address != about.as_str()
+                    || !page.page_title.starts_with("О проекте")
+                    || page.loading =>
+                {
+                    return None;
+                }
+                11 => "ctrl-l",
+                12 => "delete",
+                13 => {
+                    assert_eq!(page.address_value(), "");
+                    assert_eq!(page.address, about.as_str());
+                    "enter"
+                }
+                14 => "escape",
+                15 => {
+                    assert!(web && !address);
+                    assert_eq!(page.address_value(), about.as_str());
+                    "alt-left"
+                }
+                _ if page.address != origin.as_str() || page.loading => return None,
+                _ => return Some(true),
+            };
+            let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+            if key == "text" {
+                keystroke.key_char = Some(origin.join("aoutx").unwrap().to_string());
+            }
+            window.dispatch_keystroke(keystroke.clone(), cx);
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+            if stage == 13 {
+                let page = entity.read(cx);
+                assert_eq!(page.status, "Введите адрес страницы");
+                assert_eq!(page.address, about.as_str());
+            }
+            stage += 1;
+            None
+        });
+        match result {
+            Ok(Some(passed)) => return passed,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Address editor smoke could not update its window: {error}");
+                return false;
+            }
+        }
+    }
+    eprintln!("Address editor smoke timed out at stage {stage}");
+    false
+}
+
 fn main() {
+    let edit_address = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--edit-address");
     let close_after_frame = std::env::args()
         .skip(1)
         .any(|arg| arg == "--close-after-frame");
     let restart_after_disconnect = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--restart-after-disconnect");
-    let hidden_restart =
-        restart_after_disconnect && std::env::args_os().skip(1).any(|arg| arg == "--hidden");
+    let hidden_restart = !edit_address
+        && restart_after_disconnect
+        && std::env::args_os().skip(1).any(|arg| arg == "--hidden");
     let disconnect_after_frame = restart_after_disconnect
         || std::env::args()
             .skip(1)
@@ -363,6 +473,7 @@ fn main() {
     assert!(host.is_file(), "Build apps/engine-host in debug mode first");
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
+    let address_passed = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
@@ -372,7 +483,7 @@ fn main() {
             }
         })
         .detach();
-        let options = if hidden_restart {
+        let options = if edit_address || hidden_restart {
             WindowOptions {
                 show: false,
                 focus: false,
@@ -403,23 +514,29 @@ fn main() {
                 })
                 .detach();
             }
-            KeyboardProbe {
-                page: page.clone(),
-                stage: 0,
-                close_after_frame,
-                disconnect_after_frame,
-                restart_after_disconnect,
-                hidden_restart,
-                previous_route: None,
-                restart_tabs: 0,
-                title_reset_requested,
-                deadline: Instant::now() + Duration::from_secs(10),
-                passed: finished,
+            if !edit_address {
+                KeyboardProbe {
+                    page: page.clone(),
+                    stage: 0,
+                    close_after_frame,
+                    disconnect_after_frame,
+                    restart_after_disconnect,
+                    hidden_restart,
+                    previous_route: None,
+                    restart_tabs: 0,
+                    title_reset_requested,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    passed: finished,
+                }
+                .schedule(window, cx);
             }
-            .schedule(window, cx);
             page
         });
         cx.spawn(async move |cx| match open.await {
+            Ok(handle) if edit_address => {
+                address_passed.set(check_address_editor(handle.into(), cx).await);
+                cx.update(|cx| cx.quit());
+            }
             Ok(_) if hidden_restart => {}
             Ok(_) => cx.update(|cx| cx.activate(true)),
             Err(error) => {
@@ -430,7 +547,9 @@ fn main() {
         .detach();
     });
     assert!(passed.get(), "GPUI smoke failed");
-    if restart_after_disconnect {
+    if edit_address {
+        println!("Aether: address editing, empty draft, local navigation and focus passed");
+    } else if restart_after_disconnect {
         println!(
             "Aether: retired page, restart reached by Tab, local start re-opened with a new binding"
         );
