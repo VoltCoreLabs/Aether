@@ -31,6 +31,7 @@ pub struct EngineEpoch(RegistryId, u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     owner: RegistryId,
+    window: WindowId,
     tab: TabId,
     view: ViewId,
     generation: u64,
@@ -117,6 +118,7 @@ impl Registry {
         }
         let binding = Binding {
             owner: self.owner,
+            window: owner,
             tab,
             view,
             generation: self.next()?,
@@ -175,6 +177,38 @@ impl Registry {
         self.pending.remove(&request.binding.tab);
         true
     }
+
+    /// After closing a window in the same model passed to [`Self::bind`],
+    /// retire its bindings and pending navigations in this registry only.
+    /// The host must call this for each affected registry and dispose of the
+    /// returned views itself. Results are ordered by tab ID.
+    ///
+    /// An open or unknown window returns [`RegistryError::Stale`] without
+    /// changes. A repeated close notification returns an empty list.
+    pub fn detach_closed_window(
+        &mut self,
+        state: &BrowserState,
+        window: WindowId,
+    ) -> Result<Vec<Binding>, RegistryError> {
+        if !state.retired_windows.contains(&window) {
+            return Err(RegistryError::Stale);
+        }
+
+        // Retained views may outlive the window's bounded closed-tab history.
+        // Use the owner captured at bind time, never a later tab-ID lookup.
+        let mut retired: Vec<_> = self
+            .by_tab
+            .values()
+            .filter(|binding| binding.window == window)
+            .copied()
+            .collect();
+        retired.sort_unstable_by_key(|binding| binding.tab);
+        for &binding in &retired {
+            self.detach(binding);
+        }
+        Ok(retired)
+    }
+
     pub fn detach(&mut self, binding: Binding) -> bool {
         if self.lookup(binding.view) != Some(binding) {
             return false;
