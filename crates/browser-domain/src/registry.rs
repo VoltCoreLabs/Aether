@@ -141,6 +141,16 @@ impl Registry {
         self.pending.insert(binding.tab, request);
         Ok(request)
     }
+
+    /// Capture the current request when a stop action is issued. A tab ID
+    /// alone is not enough: a detached view may have been replaced.
+    pub fn pending_for(&self, binding: Binding) -> Option<Navigation> {
+        self.pending
+            .get(&binding.tab)
+            .copied()
+            .filter(|request| request.binding == binding)
+    }
+
     /// Check a navigation issued by this registry without consuming it.
     /// Only the current request for the live binding can still be pending.
     /// This checks an in-process token, not data received from the engine.
@@ -148,7 +158,17 @@ impl Registry {
         self.pending.get(&request.binding.tab) == Some(&request)
     }
 
+    /// Retire a load only if the action still targets its original view and
+    /// request. This rejects late completions locally; it does not stop Servo.
+    pub fn cancel(&mut self, target: Binding, request: Navigation) -> bool {
+        target == request.binding && self.retire(request)
+    }
+
     pub fn complete(&mut self, request: Navigation) -> bool {
+        self.retire(request)
+    }
+
+    fn retire(&mut self, request: Navigation) -> bool {
         if !self.is_pending(request) {
             return false;
         }
