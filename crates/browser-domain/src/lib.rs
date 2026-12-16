@@ -146,6 +146,12 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         name: String,
     },
+    /// Rename an existing workspace of the supplied profile, preserving its ID.
+    RenameWorkspace {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
     /// Open with an ID greater than any previously opened in this state.
     /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
     CreateTab {
@@ -206,6 +212,11 @@ pub enum BrowserEvent {
         name: String,
     },
     WorkspaceCreated {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
+    WorkspaceRenamed {
         id: WorkspaceId,
         profile_id: ProfileId,
         name: String,
@@ -321,6 +332,15 @@ impl BrowserState {
                 profile_id,
                 name,
             },
+            BrowserCommand::RenameWorkspace {
+                id,
+                profile_id,
+                name,
+            } => BrowserEvent::WorkspaceRenamed {
+                id,
+                profile_id,
+                name,
+            },
             BrowserCommand::CreateTab { window_id } => {
                 let id = self
                     .highest_tab_id
@@ -414,6 +434,23 @@ impl BrowserState {
                         name,
                     },
                 );
+            }
+            BrowserEvent::WorkspaceRenamed {
+                id,
+                profile_id,
+                name,
+            } => {
+                if !self.profiles.contains_key(&profile_id) {
+                    return Err(BrowserError::ProfileNotFound);
+                }
+                let workspace = self
+                    .workspaces
+                    .get_mut(&id)
+                    .ok_or(BrowserError::WorkspaceNotFound)?;
+                if workspace.profile_id != profile_id {
+                    return Err(BrowserError::WorkspaceProfileMismatch);
+                }
+                workspace.name = normalized_name(name)?;
             }
             BrowserEvent::TabMoved {
                 window_id,
