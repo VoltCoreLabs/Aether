@@ -1,5 +1,7 @@
 #[path = "toolbar.rs"]
 mod toolbar;
+#[path = "viewport.rs"]
+mod viewport;
 use aether::omnibox::{self, Intent};
 use aether::theme::Theme;
 use browser_domain::registry::{Binding, EngineEpoch, Registry, ViewId};
@@ -7,6 +9,7 @@ use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, W
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
+use viewport::Viewport;
 
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
@@ -21,14 +24,14 @@ use toolbar::Action;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
-const VIEWPORT_SIDE_INSET: f32 = 8.;
-const VIEWPORT_RADIUS: f32 = 14.;
-
 #[derive(IntoElement)]
-struct WebContent(Arc<gpui::RenderImage>);
+struct WebContent {
+    image: Arc<gpui::RenderImage>,
+    radius: f32,
+}
 impl RenderOnce for WebContent {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        gpui::img(self.0).size_full().rounded(px(VIEWPORT_RADIUS))
+        gpui::img(self.image).size_full().rounded(px(self.radius))
     }
 }
 struct StartPage {
@@ -45,6 +48,8 @@ struct StartPage {
     address_input: String,
     local_origin: Option<url::Url>,
     page_title: String,
+    title_changed: bool,
+    viewport: Viewport,
     loading: bool,
     requested_zoom: u16,
     page_zoom: u16,
@@ -57,22 +62,19 @@ struct StartPage {
     theme: Theme,
 }
 
-fn viewport_pointer(bounds: Bounds<Pixels>, pos: Point<Pixels>, scale: f32) -> Option<(f32, f32)> {
-    if !bounds.contains(&pos) {
-        return None;
+fn window_title(page: &str, closed: bool) -> String {
+    if closed {
+        return "Aether".into();
     }
-    let offset = pos - bounds.origin;
-    let x = f32::from(offset.x);
-    let y = f32::from(offset.y);
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let radius = VIEWPORT_RADIUS.min(width.min(height) / 2.);
-    let dx = x - x.clamp(radius, width - radius);
-    let dy = y - y.clamp(radius, height - radius);
-    if dx * dx + dy * dy > radius * radius {
-        return None;
+    let label: String = page
+        .chars()
+        .take(160)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    match label.trim() {
+        "" | "Aether" => "Aether".into(),
+        title => format!("Aether · {title}"),
     }
-    Some((x * scale, y * scale))
 }
 
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
@@ -157,6 +159,13 @@ fn next_zoom_percent(current: u16, step: i16) -> u16 {
 
 impl Render for StartPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.title_changed {
+            window.set_window_title(&window_title(&self.page_title, self.closed));
+            self.title_changed = false;
+        }
+        let viewport = self
+            .viewport
+            .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
         let colors = self.theme.palette(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -221,7 +230,6 @@ impl Render for StartPage {
             })
             .text_size(px(14.))
             .line_height(px(20.))
-            .gap(px(8.))
             .bg(rgb(colors.window))
             .text_color(rgb(colors.text))
             .child(
@@ -331,6 +339,20 @@ impl Render for StartPage {
                         .button(colors, cx),
                     ),
             )
+            .when(!self.status.is_empty(), |root| {
+                root.child(
+                    div()
+                        .id("browser-notice")
+                        .role(gpui::Role::Status)
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(colors.secondary))
+                        .child(self.status.clone()),
+                )
+            })
             .when_some(
                 (!self.closed).then(|| self.frame.clone()).flatten(),
                 |root, image| {
@@ -347,36 +369,36 @@ impl Render for StartPage {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .mx(px(VIEWPORT_SIDE_INSET))
+                            .m(px(viewport.inset))
                             .bg(rgb(colors.surface))
-                            .rounded(px(VIEWPORT_RADIUS))
+                            .rounded(px(viewport.radius))
                             .track_focus(&self.focus)
-                            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
-                                this.pointer(e.position, b'M', 0.)
-                            }))
+                            .on_mouse_move(cx.listener(
+                                move |this, e: &gpui::MouseMoveEvent, _, _| {
+                                    this.pointer(viewport, e.position, b'M', 0.)
+                                },
+                            ))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                    if viewport_pointer(
-                                        this.bounds.get(),
-                                        e.position,
-                                        this.scale.get(),
-                                    )
-                                    .is_some()
+                                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                                    if viewport
+                                        .pointer(this.bounds.get(), e.position, this.scale.get())
+                                        .is_some()
                                     {
                                         w.focus(&this.focus, cx);
-                                        this.pointer(e.position, b'D', 0.);
+                                        this.pointer(viewport, e.position, b'D', 0.);
                                     }
                                 }),
                             )
                             .on_mouse_up(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
-                                    this.pointer(e.position, b'U', 0.)
+                                cx.listener(move |this, e: &gpui::MouseUpEvent, _, _| {
+                                    this.pointer(viewport, e.position, b'U', 0.)
                                 }),
                             )
-                            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
+                            .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, _| {
                                 this.pointer(
+                                    viewport,
                                     e.position,
                                     b'W',
                                     servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
@@ -414,7 +436,10 @@ impl Render for StartPage {
                                     }
                                 }
                             }))
-                            .child(WebContent(image))
+                            .child(WebContent {
+                                image,
+                                radius: viewport.radius,
+                            })
                             .child(
                                 gpui::canvas(
                                     move |b, window, _| {
@@ -444,25 +469,6 @@ impl Render for StartPage {
                             ),
                     )
                 },
-            )
-            .child(self.status.clone())
-            .child(self.page_title.clone())
-            .child(
-                div()
-                    .text_size(px(32.))
-                    .line_height(px(40.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Aether"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgb(colors.secondary))
-                    .child(format!(
-                        "Вкладка {}   ·   Предпросмотр интерфейса",
-                        self.tab.get()
-                    )),
             )
     }
 }
@@ -536,7 +542,7 @@ impl StartPage {
                 if same_origin {
                     self.address = url.to_string();
                     self.address_input.clear();
-                    self.status = "Загрузка локальной страницы…".into();
+                    self.status.clear();
                     self.send(Control::Navigate(url.to_string()));
                 } else {
                     self.status = "Внешняя навигация отключена до проверки изоляции".into();
@@ -556,9 +562,9 @@ impl StartPage {
         }
         cx.notify();
     }
-    fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
+    fn pointer(&self, viewport: Viewport, pos: Point<Pixels>, tag: u8, delta: f32) {
         let scale = self.scale.get();
-        if let Some((x, y)) = viewport_pointer(self.bounds.get(), pos, scale) {
+        if let Some((x, y)) = viewport.pointer(self.bounds.get(), pos, scale) {
             self.send(Control::Pointer(tag, x, y, delta * scale));
         }
     }
@@ -569,6 +575,7 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = true;
+                self.title_changed = true;
                 self.status = "Вкладка закрыта".into();
                 self.send(Control::Hide);
                 cx.notify();
@@ -584,7 +591,8 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = false;
-                self.status = "Вкладка восстановлена".into();
+                self.title_changed = true;
+                self.status.clear();
                 self.send(Control::Show);
                 cx.notify();
             }
@@ -649,6 +657,8 @@ impl StartPage {
             address_input: String::new(),
             local_origin: None,
             page_title: String::new(),
+            title_changed: true,
+            viewport: Viewport::from_preference(std::env::var("AETHER_VIEWPORT").ok().as_deref()),
             loading: false,
             requested_zoom: 100,
             page_zoom: 100,
@@ -732,11 +742,10 @@ impl StartPage {
                                     }
                                 } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
                                     this.page_title = title.to_owned();
+                                    this.title_changed = true;
                                 } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
                                     this.loading = load != "Complete";
-                                    if this.loading {
-                                        this.status = "Загрузка страницы…".into();
-                                    } else if this.status.starts_with("Загрузка") {
+                                    if this.loading && !this.closed {
                                         this.status.clear();
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
@@ -789,6 +798,7 @@ impl StartPage {
                 this.local_origin = None;
                 this.address.clear();
                 this.page_title.clear();
+                this.title_changed = true;
                 this.loading = false;
                 this.cursor = gpui::CursorStyle::Arrow;
                 this.bounds.set(Bounds::default());
@@ -1164,11 +1174,52 @@ mod viewport_input_tests {
     }
 
     #[test]
+    fn profiles_match_the_design_and_fullscreen_drops_the_frame() {
+        for (value, inset, radius) in [
+            (None, 8., 14.),
+            (Some("soft"), 8., 14.),
+            (Some("compact"), 4., 10.),
+            (Some("spacious"), 16., 20.),
+            (Some("flush"), 0., 0.),
+            (Some("invalid"), 8., 14.),
+        ] {
+            let selected = Viewport::from_preference(value);
+            assert_eq!(selected.for_window(false), Viewport { inset, radius });
+            assert_eq!(selected.for_window(true), Viewport::FLUSH);
+            assert_eq!(selected.for_window(false), selected);
+        }
+    }
+
+    #[test]
+    fn paint_radius_also_controls_hit_testing() {
+        let bounds = viewport();
+        let corner = bounds.origin;
+        let near = point(px(12.), px(64.));
+        assert_eq!(Viewport::FLUSH.pointer(bounds, corner, 2.), Some((0., 0.)));
+        assert_eq!(Viewport::COMPACT.pointer(bounds, near, 2.), Some((8., 8.)));
+        assert_eq!(Viewport::SPACIOUS.pointer(bounds, near, 2.), None);
+        assert_eq!(
+            Viewport::SPACIOUS
+                .for_window(true)
+                .pointer(bounds, near, 2.),
+            Some((8., 8.))
+        );
+    }
+
+    #[test]
+    fn window_title_never_shows_a_hidden_tab_or_control_characters() {
+        assert_eq!(window_title("   ", false), "Aether");
+        assert_eq!(window_title("Aether", false), "Aether");
+        assert_eq!(window_title("One\nTwo\0", false), "Aether · One Two");
+        assert_eq!(window_title("One", true), "Aether");
+    }
+
+    #[test]
     fn pointer_offsets_from_the_inset_viewport_and_scales_once() {
         let bounds = viewport();
         let pos = point(px(48.), px(90.));
-        assert_eq!(viewport_pointer(bounds, pos, 1.), Some((40., 30.)));
-        assert_eq!(viewport_pointer(bounds, pos, 2.), Some((80., 60.)));
+        assert_eq!(Viewport::SOFT.pointer(bounds, pos, 1.), Some((40., 30.)));
+        assert_eq!(Viewport::SOFT.pointer(bounds, pos, 2.), Some((80., 60.)));
     }
 
     #[test]
@@ -1182,12 +1233,12 @@ mod viewport_input_tests {
             (128., 110.),
         ] {
             assert_eq!(
-                viewport_pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
+                Viewport::SOFT.pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
                 None
             );
         }
         assert_eq!(
-            viewport_pointer(bounds, point(px(8.), px(82.)), 1.),
+            Viewport::SOFT.pointer(bounds, point(px(8.), px(82.)), 1.),
             Some((0., 22.))
         );
         let tiny = Bounds {
@@ -1195,7 +1246,7 @@ mod viewport_input_tests {
             ..bounds
         };
         assert_eq!(
-            viewport_pointer(tiny, point(px(11.), px(63.)), 1.),
+            Viewport::SOFT.pointer(tiny, point(px(11.), px(63.)), 1.),
             Some((3., 3.))
         );
     }
