@@ -4,7 +4,8 @@ use std::io::{self, BufRead, Read};
 const PACKET_HEADER_LEN: usize = 5;
 const FRAME_DIMENSIONS_LEN: usize = 8;
 const FRAME_HEADER_LEN: usize = PACKET_HEADER_LEN + FRAME_DIMENSIONS_LEN;
-const MAX_EVENT_BYTES: usize = 4096;
+/// Maximum payload bytes of one AE01 event, excluding the packet header.
+pub const MAX_EVENT_BYTES: usize = 4096;
 const MAX_FRAME_SIDE: u32 = 4096;
 const BYTES_PER_PIXEL: usize = 4;
 const MAX_FRAME_PAYLOAD: usize =
