@@ -1231,6 +1231,11 @@ scripts/dev/servoshell-smoke.ps1, .github/workflows/native-smoke.yml,
 
 ## 2026-12-16 · P05.1 · IN_PROGRESS — путь данных конкретного профиля
 
+- Windows x64, проверка PR #118: для локальной зависимости browser-domain
+  указана точная версия =0.1.0-dev, без изменений Cargo.lock и правил
+  cargo-deny. Прошли fmt, строгий Clippy, сборка и тесты browser-platform
+  и browser-domain, а также check-deps.sh (Servo 0.9.0). Повторный аудит в CI.
+
 `AppRoots::profile_data_dir(ProfileStorageId)` строит `data/profiles/<uuid>`
 из доверенного абсолютного корня данных и канонического постоянного UUID.
 При вручную заданном пустом или относительном корне возвращается `None`
