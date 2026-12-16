@@ -65,12 +65,91 @@ def check_error_history(address, stream, packets):
     wait_page(missing, "Страница не найдена")
 
 
-def check(edit_keys=False, error_history=False):
-    with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
+def check_history_stream(host, address, packets, require_history):
+    from urllib.parse import urlsplit
+
+    origin = urlsplit(address)
+    port = origin.port
+    if (origin.scheme != "http" or port is None
+            or origin.netloc != f"127.0.0.1:{port}"
+            or origin.path != "/" or origin.query or origin.fragment):
+        raise RuntimeError("--history-availability requires the owned loopback origin")
+
+    prefix = b"AETHER_HISTORY="
+    seen = []
+
+    def record(value):
+        if isinstance(value, bytes) and value.startswith(prefix):
+            if not require_history:
+                raise RuntimeError("Received a history marker in the legacy stream")
+            seen.append(value[len(prefix):])
+
+    def wait_events(*values):
+        pending = set(values)
+        for value in packets:
+            record(value)
+            if isinstance(value, bytes):
+                pending.discard(value)
+                if not pending:
+                    return
+        raise RuntimeError(f"History stream ended before {pending!r}")
+
+    def wait_page(url, flags):
+        event = f"AETHER_URL={url}".encode()
+        if require_history:
+            wait_events(event, prefix + flags)
+        else:
+            wait_events(event)
+
+    def send(frame):
+        host.stdin.write(frame)
+        host.stdin.flush()
+
+    if require_history:
+        wait_events(b"AETHER_LOAD=Complete", prefix + b"00")
+    else:
+        wait_events(b"AETHER_LOAD=Complete")
+    about = address + "about"
+    target = about.encode()
+    send(b"N" + struct.pack("<I", len(target)) + target)
+    wait_page(about, b"10")
+    send(b"b" + bytes(12))
+    wait_page(address, b"01")
+    send(b"f" + bytes(12))
+    wait_page(about, b"10")
+    if require_history:
+        send(b"h" + bytes(12))
+        wait_events(prefix + b"?")
+        send(b"s" + bytes(12))
+        wait_events(prefix + b"10")
+
+    host.stdin.close()
+    host.stdin = None
+    for value in packets:
+        record(value)
+    host.communicate(timeout=5)
+    if host.returncode != 0:
+        raise RuntimeError(f"Shutdown failed: {host.returncode}")
+    if require_history:
+        expected = [b"00", b"10", b"01", b"10", b"?", b"10"]
+        if seen != expected:
+            raise RuntimeError(f"Unexpected history snapshots: {seen!r}")
+        print("Opt-in history: 00 → 10 → 01 → 10 → ? → 10; clean EOF")
+    else:
+        print("Legacy stream: no history markers; clean EOF")
+
+
+def check(edit_keys=False, error_history=False, *, request_history=False, require_history=None):
+    command = [binary, "--stream"]
+    if request_history:
+        command.append("--history-availability")
+    with subprocess.Popen(command, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
         def packet():
             while True:
                 tag = host.stdout.read(1)
+                if not tag and require_history is not None:
+                    return
                 if tag not in (b"E", b"F"):
                     error = host.stderr.read().decode("utf-8", "replace")
                     raise RuntimeError(
@@ -115,6 +194,9 @@ def check(edit_keys=False, error_history=False):
             else:
                 raise RuntimeError("Missing handshake")
             address = wait_for(b"AETHER_URL=").decode().split("=", 1)[1]
+            if require_history is not None:
+                check_history_stream(host, address, packets, require_history)
+                return
             wait_for(b"AETHER_LOAD=Complete")
             host.stdin.write(b"R" + struct.pack("<IIf", 640, 360, 2.0))
             host.stdin.flush()
@@ -195,9 +277,19 @@ if __name__ == "__main__":
     parser.add_argument("--edit-keys", action="store_true", help="check caret movement and Delete in the fixture")
     parser.add_argument("--error-history", action="store_true",
                         help="check the built-in 404 page and back/forward in engine-host")
+    parser.add_argument("--history-availability", action="store_true",
+                        help="compare legacy and opted-in engine-host history events locally")
     args = parser.parse_args()
     if args.edit_keys and binary.name not in ("fixture", "fixture.exe"):
         parser.error("--edit-keys requires the fixture example")
     if args.error_history and not binary.name.startswith("aether-engine-host"):
         parser.error("--error-history requires the engine-host binary")
-    check(edit_keys=args.edit_keys, error_history=args.error_history)
+    if args.history_availability:
+        if not binary.name.startswith("aether-engine-host"):
+            parser.error("--history-availability requires the engine-host binary")
+        if args.edit_keys or args.error_history:
+            parser.error("--history-availability is a separate smoke mode")
+        check(require_history=False)
+        check(request_history=True, require_history=True)
+    else:
+        check(edit_keys=args.edit_keys, error_history=args.error_history)

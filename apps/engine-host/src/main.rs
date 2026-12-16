@@ -55,6 +55,11 @@ fn stream() {
         wake();
     });
 
+    // Existing --stream callers must never receive this optional field.
+    let report_history = std::env::args_os()
+        .nth(2)
+        .is_some_and(|arg| arg == "--history-availability");
+    let mut last_history = None;
     let mut size = (320, 180);
     'session: loop {
         for _ in 0..64 {
@@ -115,6 +120,22 @@ fn stream() {
         for event in engine.events() {
             if write_event(event.wire_message().as_bytes()).is_err() {
                 break 'session;
+            }
+        }
+        if report_history {
+            let history = engine.history_availability();
+            if history != last_history {
+                last_history = history;
+                let message: &[u8] = match history.map(|value| (value.back, value.forward)) {
+                    Some((false, false)) => b"AETHER_HISTORY=00",
+                    Some((true, false)) => b"AETHER_HISTORY=10",
+                    Some((false, true)) => b"AETHER_HISTORY=01",
+                    Some((true, true)) => b"AETHER_HISTORY=11",
+                    None => b"AETHER_HISTORY=?",
+                };
+                if write_event(message).is_err() {
+                    break 'session;
+                }
             }
         }
         if let Some(frame) = engine.take_frame()
