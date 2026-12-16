@@ -524,6 +524,21 @@ IPC и передача кадров отсутствуют.
 
 В apps/engine-host команда cargo run --locked -p engine-servo --example multi_view проверила шесть активаций в группах из двух и четырёх WebView: фокус только у активного, цвет центрального пикселя соответствует странице. Добавлен запуск на Linux CI, actionlint прошёл. Потеря контекста и смена монитора не проверены. fmt, clippy, build, test обоих workspace прошли.
 
+## 2026-12-16 · P02.5 · IN_PROGRESS — независимая история двух WebView
+
+В `apps/engine-host` opt-in тест: `cargo test --locked -p engine-servo --features local-views --test local_view_history`.
+Два локальных документа в одном Servo используют обычную историю.
+Тест наблюдает URL и Back/Forward только у выбранного WebView.
+
+- Linux x86_64: после фрагмента в First у Second изначально нет истории.
+  Back в Second оставляет First на её фрагменте (Back доступен, Forward
+  нет). После Back/Forward в First переключение обратно в Second
+  сохраняет её отдельное состояние (Back недоступен, Forward доступен).
+- Запущен один opt-in тест, он прошёл и штатно завершился; прошли fmt
+  и scoped Clippy. Без `local-views` в файле нет активных тестов.
+  Это история двух локальных DOM, не изоляция профилей или сайтов;
+  Windows/macOS локально не проверены.
+
 ## 2026-12-14 · P01.5 · DONE — локальные проверки Linux x86_64
 
 В `feat/p01.5-gpui-resize` GPUI теперь измеряет область WebContent, переводит
