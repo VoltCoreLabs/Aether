@@ -35,6 +35,7 @@ fn layout(id: u64, workspace: u64, tabs: &[u64], active_tab: Option<u64>) -> Win
         tabs: tabs.iter().copied().map(tab_id).collect(),
         active_tab,
         tab_recency,
+        recently_closed: Vec::new(),
     }
 }
 
@@ -272,4 +273,108 @@ fn rejects_malformed_recency_without_applying_any_windows() {
         Err(RestoreLayoutError::InvalidTabRecency(window_id(2)))
     );
     assert_eq!(state, initial);
+}
+
+#[test]
+fn restores_closed_tab_ids_in_each_window_without_opening_them() {
+    use browser_domain::BrowserCommand::RestoreClosedTab;
+
+    let mut source = profiles();
+    let mut restored = source.clone();
+    let selected = profile_id(1);
+    let first = window_id(1);
+    let second = window_id(2);
+    for window in [first, second] {
+        source
+            .dispatch(OpenWindow {
+                id: window,
+                profile_id: selected,
+                workspace_id: workspace_id(1),
+            })
+            .unwrap();
+    }
+    for (window_id, n) in [(first, 1), (first, 2), (second, 90), (first, 3)] {
+        let id = tab_id(n);
+        source.dispatch(OpenTab { id, window_id }).unwrap();
+        if n != 2 {
+            source
+                .dispatch(CloseTab {
+                    window_id,
+                    tab_id: id,
+                })
+                .unwrap();
+        }
+    }
+
+    let snapshot = source.profile_layout(selected).unwrap();
+    restored
+        .restore_profile_layout(selected, snapshot.windows())
+        .unwrap();
+    assert_eq!(
+        restored.window(first).unwrap().recently_closed(),
+        &[tab_id(3), tab_id(1)]
+    );
+    assert_eq!(
+        restored.window(second).unwrap().recently_closed(),
+        &[tab_id(90)]
+    );
+    assert!(snapshot.active_tabs().eq([(first, tab_id(2))]));
+    assert_eq!(restored, source);
+
+    restored.dispatch(CreateTab { window_id: first }).unwrap();
+    assert_eq!(
+        restored.window(first).unwrap().active_tab(),
+        Some(tab_id(91))
+    );
+    restored
+        .dispatch(RestoreClosedTab {
+            window_id: second,
+            tab_id: tab_id(90),
+        })
+        .unwrap();
+    assert_eq!(
+        restored.window(second).unwrap().active_tab(),
+        Some(tab_id(90))
+    );
+}
+
+#[test]
+fn rejects_conflicting_closed_ids_atomically_across_windows_and_profiles() {
+    let mut state = profiles();
+    other_window(&mut state, 5, 6);
+    let initial = state.clone();
+    let mut first = layout(1, 1, &[100], Some(100));
+    first.recently_closed = vec![tab_id(101)];
+
+    // Duplicate, same-window open, earlier window open/closed, other profile open/closed.
+    for conflict in [88, 7, 100, 101, 5, 6] {
+        let mut second = layout(2, 1, &[7], Some(7));
+        second.recently_closed = vec![tab_id(88), tab_id(conflict)];
+        assert_eq!(
+            state.restore_profile_layout(profile_id(1), &[first.clone(), second]),
+            Err(RestoreLayoutError::Domain(BrowserError::DuplicateTabId))
+        );
+        assert_eq!(state, initial);
+    }
+}
+
+#[test]
+fn accepts_a_full_history_but_never_silently_truncates_a_snapshot() {
+    let mut state = profiles();
+    let initial = state.clone();
+    let mut window = layout(1, 1, &[], None);
+    window.recently_closed = (1..=21).map(tab_id).collect();
+    assert_eq!(
+        state.restore_profile_layout(profile_id(1), &[window.clone()]),
+        Err(RestoreLayoutError::TooManyClosedTabs(window.id))
+    );
+    assert_eq!(state, initial);
+
+    window.recently_closed.pop();
+    state
+        .restore_profile_layout(profile_id(1), std::slice::from_ref(&window))
+        .unwrap();
+    let restored = state.window(window.id).unwrap();
+    assert!(restored.tabs().is_empty());
+    assert_eq!(restored.recently_closed(), window.recently_closed);
 }
