@@ -2,7 +2,10 @@
 //! Capturing a layout does not authorize saving it or open any engine views.
 
 use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
-use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
+use super::{
+    BrowserError, BrowserEvent, BrowserState, Profile, ProfileId, ProfileMode, TabId, WindowId,
+    WorkspaceId,
+};
 use std::{collections::HashSet, sync::Arc};
 
 /// One in-process preparation for a particular tab opening and engine.
@@ -74,7 +77,15 @@ impl WindowLayout {
 }
 
 impl BrowserState {
-    /// Restore open window metadata into an app-selected, registered profile.
+    fn snapshot_profile(&self, id: ProfileId) -> Result<&Profile, BrowserError> {
+        let profile = self.profile(id).ok_or(BrowserError::ProfileNotFound)?;
+        if profile.mode() != ProfileMode::Regular {
+            return Err(BrowserError::PrivateProfile);
+        }
+        Ok(profile)
+    }
+
+    /// Restore open window metadata into an app-selected, registered regular profile.
     /// The profile must have no windows; workspaces must already be registered.
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
@@ -90,7 +101,7 @@ impl BrowserState {
     }
 
     /// Atomically restore windows and workspace display order for the selected
-    /// profile. The target must have no windows and exactly the same registered
+    /// regular profile. It must have no windows and exactly the same registered
     /// workspace IDs. This never creates, removes or renames a workspace.
     pub fn restore_profile_snapshot(
         &mut self,
@@ -114,8 +125,8 @@ impl BrowserState {
         order: Option<&[WorkspaceId]>,
     ) -> Result<(), RestoreLayoutError> {
         let profile = self
-            .profile(profile_id)
-            .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?;
+            .snapshot_profile(profile_id)
+            .map_err(RestoreLayoutError::Domain)?;
         if self.windows.values().any(|w| w.profile_id() == profile_id) {
             return Err(RestoreLayoutError::ProfileHasWindows(profile_id));
         }
@@ -178,11 +189,10 @@ impl BrowserState {
         Ok(())
     }
 
-    /// Capture one profile without borrowing the live model after this call.
+    /// Capture one regular profile without borrowing the live model after this call.
+    /// Private profiles are rejected, including when they have no windows.
     pub fn profile_layout(&self, profile_id: ProfileId) -> Result<ProfileLayout, BrowserError> {
-        let profile = self
-            .profile(profile_id)
-            .ok_or(BrowserError::ProfileNotFound)?;
+        let profile = self.snapshot_profile(profile_id)?;
         let mut windows: Vec<_> = self
             .windows
             .values()
@@ -244,6 +254,7 @@ impl ProfileLayout {
     }
 
     fn current_selection(&self, state: &BrowserState, saved: &WindowLayout) -> Option<TabId> {
+        state.snapshot_profile(self.profile_id).ok()?;
         let tab = saved.active_tab?;
         let window = state.window(saved.id)?;
         (window.profile_id() == self.profile_id

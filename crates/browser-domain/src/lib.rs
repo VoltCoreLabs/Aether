@@ -32,14 +32,27 @@ id_type!(WindowId);
 
 const RECENTLY_CLOSED_LIMIT: usize = 20;
 
+/// Immutable profile-level policy for storage bindings and session snapshots.
+/// This is not a guarantee of engine isolation or filesystem cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileMode {
+    Regular,
+    Private,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     id: ProfileId,
+    mode: ProfileMode,
     workspace_ids: Vec<WorkspaceId>,
     name: String,
 }
 
 impl Profile {
+    pub fn mode(&self) -> ProfileMode {
+        self.mode
+    }
+
     /// Workspace display order within this profile. New workspaces append.
     pub fn workspace_ids(&self) -> &[WorkspaceId] {
         &self.workspace_ids
@@ -164,6 +177,11 @@ pub enum BrowserCommand {
         id: ProfileId,
         name: String,
     },
+    /// Create an in-memory profile ineligible for persistent bindings or snapshots.
+    CreatePrivateProfile {
+        id: ProfileId,
+        name: String,
+    },
     CreateWorkspace {
         id: WorkspaceId,
         profile_id: ProfileId,
@@ -261,6 +279,11 @@ pub enum BrowserEvent {
         id: ProfileId,
         name: String,
     },
+    /// For in-memory replay only. Never persist private profile events.
+    PrivateProfileCreated {
+        id: ProfileId,
+        name: String,
+    },
     WorkspaceCreated {
         id: WorkspaceId,
         profile_id: ProfileId,
@@ -342,6 +365,8 @@ pub enum BrowserError {
     TabIdExhausted,
     EmptyName,
     ProfileNotFound,
+    /// A private profile cannot participate in session capture or restoration.
+    PrivateProfile,
     WorkspaceNotFound,
     WorkspaceProfileMismatch,
     WindowNotFound,
@@ -391,13 +416,39 @@ impl BrowserState {
         self.tabs.get(&id)
     }
 
+    /// All live profiles, including private ones. Not a list for persistence.
     pub fn profiles(&self) -> impl Iterator<Item = &Profile> {
         self.profiles.values()
+    }
+
+    fn create_profile(
+        &mut self,
+        id: ProfileId,
+        name: String,
+        mode: ProfileMode,
+    ) -> Result<(), BrowserError> {
+        if self.profiles.contains_key(&id) {
+            return Err(BrowserError::DuplicateProfileId);
+        }
+        let name = normalized_name(name)?;
+        self.profiles.insert(
+            id,
+            Profile {
+                id,
+                mode,
+                name,
+                workspace_ids: Vec::new(),
+            },
+        );
+        Ok(())
     }
 
     pub fn dispatch(&mut self, command: BrowserCommand) -> Result<Vec<BrowserEvent>, BrowserError> {
         let event = match command {
             BrowserCommand::CreateProfile { id, name } => BrowserEvent::ProfileCreated { id, name },
+            BrowserCommand::CreatePrivateProfile { id, name } => {
+                BrowserEvent::PrivateProfileCreated { id, name }
+            }
             BrowserCommand::CreateWorkspace {
                 id,
                 profile_id,
@@ -517,18 +568,10 @@ impl BrowserState {
     pub fn reduce(&mut self, event: BrowserEvent) -> Result<(), BrowserError> {
         match event {
             BrowserEvent::ProfileCreated { id, name } => {
-                if self.profiles.contains_key(&id) {
-                    return Err(BrowserError::DuplicateProfileId);
-                }
-                let name = normalized_name(name)?;
-                self.profiles.insert(
-                    id,
-                    Profile {
-                        id,
-                        name,
-                        workspace_ids: Vec::new(),
-                    },
-                );
+                self.create_profile(id, name, ProfileMode::Regular)?
+            }
+            BrowserEvent::PrivateProfileCreated { id, name } => {
+                self.create_profile(id, name, ProfileMode::Private)?
             }
             BrowserEvent::WorkspaceCreated {
                 id,

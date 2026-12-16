@@ -1,4 +1,6 @@
-use super::{BrowserState, ProfileId, normalized_name, profile_storage_id::ProfileStorageId};
+use super::{
+    BrowserState, ProfileId, ProfileMode, normalized_name, profile_storage_id::ProfileStorageId,
+};
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 /// Profile metadata keyed by durable storage ID, not display name.
@@ -58,6 +60,7 @@ pub struct ProfileBindings {
 pub enum ProfileBindingError {
     UnknownStorage(ProfileStorageId),
     UnknownLive(ProfileId),
+    PrivateProfile(ProfileId),
     DuplicateStorage(ProfileStorageId),
     DuplicateLive(ProfileId),
 }
@@ -66,6 +69,7 @@ impl ProfileCatalog {
     /// Validate explicit pairs supplied by the owner of the model. Never
     /// infer an association from display names, numeric values or iteration
     /// order. Unselected catalog entries and live profiles remain unbound.
+    /// A private profile in any pair rejects the entire batch.
     pub fn bind_profiles(
         &self,
         state: &BrowserState,
@@ -77,8 +81,11 @@ impl ProfileCatalog {
             if !self.by_id.contains_key(&storage) {
                 return Err(ProfileBindingError::UnknownStorage(storage));
             }
-            if state.profile(live).is_none() {
-                return Err(ProfileBindingError::UnknownLive(live));
+            let profile = state
+                .profile(live)
+                .ok_or(ProfileBindingError::UnknownLive(live))?;
+            if profile.mode() != ProfileMode::Regular {
+                return Err(ProfileBindingError::PrivateProfile(live));
             }
             if by_storage.insert(storage, live).is_some() {
                 return Err(ProfileBindingError::DuplicateStorage(storage));
