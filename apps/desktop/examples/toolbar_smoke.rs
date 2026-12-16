@@ -443,7 +443,166 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
     false
 }
 
+// Send production input events to a hidden real GPUI window with a live local Servo page.
+async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+    if handle
+        .update(cx, |_, window, _| window.resize(size(px(420.), px(480.))))
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stage = 0;
+    let mut initial = None;
+    while Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        let result = handle.update(cx, |view, window, cx| {
+            window.draw(cx).clear(cx);
+            let entity = view.downcast::<StartPage>().unwrap();
+            let page = entity.read(cx);
+            if page.content_surface() != ContentSurface::Live || page.loading {
+                return None;
+            }
+            let viewport = window.viewport_size();
+            if viewport.width < px(300.) || viewport.width > px(550.) {
+                return None;
+            }
+            let open = page.command_palette.is_open();
+            let focused = page.command_palette.has_focus(window);
+            let web = page.focus.is_focused(window);
+            let address = page.address_focus.is_focused(window);
+            let (key, text) = match stage {
+                0 => ("escape", None),
+                1 => {
+                    assert!(web && !open);
+                    initial = Some((page.address.clone(), page.bounds.get()));
+                    ("ctrl-alt-shift-p", None)
+                }
+                2 => {
+                    assert!(web && !open, "AltGr chord opened the palette");
+                    ("ctrl-shift-p", None)
+                }
+                3 => {
+                    assert!(open && focused && !web && !address);
+                    assert_eq!(page.bounds.get(), initial.as_ref().unwrap().1);
+                    ("tab", None)
+                }
+                4 => {
+                    assert!(open && focused && !web && !address);
+                    ("ctrl-w", None)
+                }
+                5 => {
+                    assert!(open && focused && !page.closed);
+                    assert_eq!(page.address, initial.as_ref().unwrap().0);
+                    ("text", Some("нет такой команды"))
+                }
+                6 => ("enter", None),
+                7 => {
+                    assert!(open && focused, "no-match Enter executed a command");
+                    ("escape", None)
+                }
+                8 => {
+                    assert!(!open && web && !page.closed);
+                    assert_eq!(page.address, initial.as_ref().unwrap().0);
+                    assert_eq!(page.page_zoom, 100);
+                    ("ctrl-shift-p", None)
+                }
+                9 => {
+                    assert!(open && focused);
+                    ("text", Some("МАСШТАБ увел"))
+                }
+                10 => ("enter", None),
+                11 if page.page_zoom != 110 => return None,
+                11 => {
+                    assert!(!open && web && !page.closed);
+                    ("ctrl-shift-p", None)
+                }
+                12 => {
+                    assert!(open && focused);
+                    ("text", Some("масштаб"))
+                }
+                13 => ("up", None),
+                14 => ("enter", None),
+                15 if page.page_zoom != 100 => return None,
+                15 => {
+                    assert!(!open && web && !page.closed);
+                    ("ctrl-shift-p", None)
+                }
+                16 => {
+                    assert!(open && focused);
+                    // The click is over WebContent but outside the dialog.
+                    let position = gpui::point(viewport.width / 2., viewport.height - px(16.));
+                    assert!(page.bounds.get().contains(&position));
+                    let (probe, received) = std::sync::mpsc::sync_channel(8);
+                    let original = entity.update(cx, |page, _| page.input.replace(probe));
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: gpui::Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            button: gpui::MouseButton::Left,
+                            position,
+                            modifiers: gpui::Modifiers::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                    entity.update(cx, |page, _| {
+                        page.input = original;
+                    });
+                    assert!(
+                        !received
+                            .try_iter()
+                            .any(|event| matches!(event, Control::Pointer(..))),
+                        "a backdrop click leaked to Servo"
+                    );
+                    stage += 1;
+                    return None;
+                }
+                _ => {
+                    assert!(!open && web && !page.closed);
+                    assert_eq!(page.address, initial.as_ref().unwrap().0);
+                    return Some(true);
+                }
+            };
+            let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+            if let Some(text) = text {
+                keystroke.key_char = Some(text.into());
+            }
+            window.dispatch_keystroke(keystroke.clone(), cx);
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+            stage += 1;
+            None
+        });
+        match result {
+            Ok(Some(passed)) => return passed,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Command palette smoke could not update its window: {error}");
+                return false;
+            }
+        }
+    }
+    eprintln!("Command palette smoke timed out at stage {stage}");
+    false
+}
+
 fn main() {
+    let command_palette = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--command-palette");
     let edit_address = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--edit-address");
@@ -454,6 +613,7 @@ fn main() {
         .skip(1)
         .any(|arg| arg == "--restart-after-disconnect");
     let hidden_restart = !edit_address
+        && !command_palette
         && restart_after_disconnect
         && std::env::args_os().skip(1).any(|arg| arg == "--hidden");
     let disconnect_after_frame = restart_after_disconnect
@@ -474,6 +634,7 @@ fn main() {
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
     let address_passed = passed.clone();
+    let palette_passed = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
@@ -483,7 +644,7 @@ fn main() {
             }
         })
         .detach();
-        let options = if edit_address || hidden_restart {
+        let options = if edit_address || command_palette || hidden_restart {
             WindowOptions {
                 show: false,
                 focus: false,
@@ -514,7 +675,7 @@ fn main() {
                 })
                 .detach();
             }
-            if !edit_address {
+            if !edit_address && !command_palette {
                 KeyboardProbe {
                     page: page.clone(),
                     stage: 0,
@@ -537,6 +698,10 @@ fn main() {
                 address_passed.set(check_address_editor(handle.into(), cx).await);
                 cx.update(|cx| cx.quit());
             }
+            Ok(handle) if command_palette => {
+                palette_passed.set(check_command_palette(handle.into(), cx).await);
+                cx.update(|cx| cx.quit());
+            }
             Ok(_) if hidden_restart => {}
             Ok(_) => cx.update(|cx| cx.activate(true)),
             Err(error) => {
@@ -549,6 +714,8 @@ fn main() {
     assert!(passed.get(), "GPUI smoke failed");
     if edit_address {
         println!("Aether: address editing, empty draft, local navigation and focus passed");
+    } else if command_palette {
+        println!("Aether: command palette search, focus isolation and actual Servo zoom passed");
     } else if restart_after_disconnect {
         println!(
             "Aether: retired page, restart reached by Tab, local start re-opened with a new binding"
