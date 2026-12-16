@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use browser_domain::{ProfileId, profile_catalog::ProfileBindings};
+use browser_domain::{
+    BrowserState, ProfileId, profile_catalog::ProfileBindings, profile_storage_id::ProfileStorageId,
+};
 
 use super::AppRoots;
 
@@ -35,11 +37,11 @@ impl fmt::Display for ProfilePathError {
 impl Error for ProfilePathError {}
 
 impl AppRoots {
-    /// Resolve a live profile using the current model's validated bindings.
+    /// Compute paths from a stored numeric association.
     ///
-    /// The caller supplies trusted roots and the matching binding snapshot.
-    /// No default profile, name or other root is substituted. This is purely
-    /// lexical: it never reads the environment or accesses the filesystem.
+    /// This does not verify that the binding belongs to a current live model.
+    /// Use [`Self::verified_profile_paths`] when selecting a live profile.
+    /// This is a lexical calculation, not permission to access storage.
     pub fn bound_profile_paths(
         &self,
         bindings: &ProfileBindings,
@@ -48,6 +50,28 @@ impl AppRoots {
         let id = bindings
             .storage_id(profile)
             .ok_or(ProfilePathError::UnboundProfile)?;
+        self.paths_for_storage(id)
+    }
+
+    /// Compute paths only for a verified current regular profile opening.
+    ///
+    /// The caller supplies trusted roots and the current binding snapshot.
+    /// Missing, private or unrelated openings are treated as unbound. No
+    /// alternate profile or root is substituted. This does not access the
+    /// filesystem, read the environment or authorize opening anything.
+    pub fn verified_profile_paths(
+        &self,
+        state: &BrowserState,
+        bindings: &ProfileBindings,
+        profile: ProfileId,
+    ) -> Result<ProfilePaths, ProfilePathError> {
+        let id = bindings
+            .storage_id_in(state, profile)
+            .ok_or(ProfilePathError::UnboundProfile)?;
+        self.paths_for_storage(id)
+    }
+
+    fn paths_for_storage(&self, id: ProfileStorageId) -> Result<ProfilePaths, ProfilePathError> {
         let root = self
             .profile_data_dir(id)
             .ok_or(ProfilePathError::RelativeDataRoot)?;
