@@ -63,11 +63,61 @@ fn check_hidden_navigation(engine: &mut Engine, command: &str) {
         engine.wait(remaining);
     }
 }
+fn check_hidden_zoom(engine: &mut Engine, base_url: &str) {
+    let target = format!("{base_url}navigation");
+    assert!(engine.navigate(url::Url::parse(&target).unwrap()));
+    until_url(engine, &target);
+    until(engine, "zoom 100");
+    // Browser chrome can have focus while the page is still visible.
+    engine.focus(false);
+    assert!(engine.set_page_zoom(150));
+    until(engine, "zoom 150");
+    assert!(
+        engine
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::PageZoom(150)))
+    );
+
+    engine.hide();
+    assert!(!engine.set_page_zoom(200), "a hidden view accepted zoom");
+    engine.tick();
+    assert!(
+        engine
+            .events()
+            .iter()
+            .all(|event| !matches!(event, Event::PageZoom(_))),
+        "hidden zoom reported a confirmation"
+    );
+
+    engine.show();
+    // Have the restored document report its current value on a fresh input,
+    // rather than using the cached title from before hiding.
+    engine.edit_key(true);
+    until(engine, "zoom check 150");
+    assert!(
+        engine
+            .events()
+            .iter()
+            .all(|event| !matches!(event, Event::PageZoom(_)))
+    );
+    assert!(engine.set_page_zoom(100));
+    until(engine, "zoom 100");
+    assert!(
+        engine
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::PageZoom(100)))
+    );
+}
 fn main() {
     use std::io::{Read, Write};
     let hidden_history_only = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--hidden-history");
+    let hidden_zoom_only = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--hidden-zoom");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     let base_url = format!("http://127.0.0.1:{port}/");
@@ -96,16 +146,40 @@ if(location.pathname==="/navigation"){
   requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
 }
 </script>"##;
+        let zoom_probe = if hidden_zoom_only {
+            r#"<script>
+if (location.pathname === "/navigation") {
+  window.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      document.title = "zoom check " + Math.round(window.devicePixelRatio * 100);
+    }
+  });
+}
+</script>"#
+        } else {
+            ""
+        };
         for mut stream in listener.incoming().flatten() {
             let mut request = [0; 4096];
             let _ = stream.read(&mut request);
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}{zoom_probe}",
+                body.len() + zoom_probe.len()
+            )
+            .unwrap();
         }
     });
     let mut engine = engine_servo::create();
     engine.open_local(port);
     engine.focus(true);
     until(&mut engine, "ready");
+    if hidden_zoom_only {
+        check_hidden_zoom(&mut engine, &base_url);
+        engine.focus(false);
+        engine.shutdown();
+        return;
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     while engine.title().as_deref() != Some("hover A") && Instant::now() < deadline {
         engine.pointer(5., 5., 2., Action::Move);

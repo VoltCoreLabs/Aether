@@ -154,7 +154,7 @@ impl Engine {
     }
 
     pub fn set_page_zoom(&self, percent: u16) -> bool {
-        let Some(view) = &self.view else {
+        let Some(view) = self.visible_view() else {
             return false;
         };
         if !(50..=300).contains(&percent) {
