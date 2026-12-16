@@ -135,9 +135,20 @@ impl BrowserWindow {
 pub struct Tab {
     id: TabId,
     window_id: WindowId,
+    // Address identity distinguishes two openings, not their replayable
+    // metadata. Cloning the state keeps existing openings intact.
+    opening: std::sync::Arc<()>,
 }
 
 impl Tab {
+    fn opened(id: TabId, window_id: WindowId) -> Self {
+        Self {
+            id,
+            window_id,
+            opening: std::sync::Arc::new(()),
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }
@@ -168,6 +179,12 @@ pub enum BrowserCommand {
     /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
     CreateTab {
         window_id: WindowId,
+    },
+    /// Allocate an ID above every window previously opened in this state.
+    /// The new ID is returned in [`BrowserEvent::WindowOpened`].
+    CreateWindow {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
     },
     /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
@@ -224,6 +241,15 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
+    },
+    /// Order a subtree before a sibling, or last if `before` is None.
+    /// The current parent must still match, even for an append.
+    ReorderFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        before: Option<FolderId>,
     },
     /// Record native window focus, not a request to bring the window forward.
     ReportWindowFocus {
@@ -302,6 +328,13 @@ pub enum BrowserEvent {
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
     },
+    FolderReordered {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        before: Option<FolderId>,
+    },
     /// Repeated reports and late blur notifications are replayable.
     WindowFocusReported {
         window_id: WindowId,
@@ -319,6 +352,8 @@ pub enum BrowserError {
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
+    /// No larger automatic window ID is representable.
+    WindowIdExhausted,
     /// Automatic allocation cannot advance past the highest representable ID.
     TabIdExhausted,
     EmptyName,
@@ -332,6 +367,7 @@ pub enum BrowserError {
     DuplicateFolderId,
     FolderNotFound,
     FolderWorkspaceMismatch,
+    FolderParentMismatch,
     FolderCycle,
 }
 
@@ -339,12 +375,14 @@ pub enum BrowserError {
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
     folders: HashMap<FolderId, folders::Folder>,
+    folder_order: HashMap<(WorkspaceId, Option<FolderId>), Vec<FolderId>>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
     // Host callbacks carry only WindowId. Retire closed IDs, but allow
     // previously unseen IDs in any order during session restoration.
     retired_windows: HashSet<WindowId>,
+    highest_window_id: Option<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -404,6 +442,22 @@ impl BrowserState {
                     .and_then(TabId::new)
                     .ok_or(BrowserError::TabIdExhausted)?;
                 BrowserEvent::TabOpened { id, window_id }
+            }
+            BrowserCommand::CreateWindow {
+                profile_id,
+                workspace_id,
+            } => {
+                let id = self
+                    .highest_window_id
+                    .map_or(0, WindowId::get)
+                    .checked_add(1)
+                    .and_then(WindowId::new)
+                    .ok_or(BrowserError::WindowIdExhausted)?;
+                BrowserEvent::WindowOpened {
+                    id,
+                    profile_id,
+                    workspace_id,
+                }
             }
             BrowserCommand::OpenWindow {
                 id,
@@ -466,6 +520,19 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
                 parent,
+            },
+            BrowserCommand::ReorderFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
+            } => BrowserEvent::FolderReordered {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
             },
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
@@ -617,6 +684,9 @@ impl BrowserState {
                         closed: vec![],
                     },
                 );
+                // Advance only after successful validation, including replay
+                // and explicit out-of-order opens during session restoration.
+                self.highest_window_id = self.highest_window_id.max(Some(id));
             }
             BrowserEvent::WindowClosed { window_id } => {
                 let window = self
@@ -650,7 +720,7 @@ impl BrowserState {
                 window.tabs.push(id);
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
-                self.tabs.insert(id, Tab { id, window_id });
+                self.tabs.insert(id, Tab::opened(id, window_id));
                 // Advance only after validation, including explicit opens and replay.
                 self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
@@ -684,13 +754,7 @@ impl BrowserState {
                 window.closed.retain(|closed| *closed != tab_id);
                 window.tabs.push(tab_id);
                 window.mru.push(tab_id);
-                self.tabs.insert(
-                    tab_id,
-                    Tab {
-                        id: tab_id,
-                        window_id,
-                    },
-                );
+                self.tabs.insert(tab_id, Tab::opened(tab_id, window_id));
             }
             BrowserEvent::TabActivated { window_id, tab_id } => {
                 let window = self
@@ -717,6 +781,13 @@ impl BrowserState {
                 workspace_id,
                 parent,
             } => self.move_folder(id, profile_id, workspace_id, parent)?,
+            BrowserEvent::FolderReordered {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
+            } => self.reorder_folder(id, profile_id, workspace_id, parent, before)?,
             BrowserEvent::WindowFocusReported { window_id, focused } => {
                 if !self.windows.contains_key(&window_id) {
                     return Err(BrowserError::WindowNotFound);

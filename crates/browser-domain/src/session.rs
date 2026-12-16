@@ -1,14 +1,27 @@
 //! In-memory layout of open windows, not a persistent session format.
 //! Capturing a layout does not authorize saving it or open any engine views.
 
+use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
+
+/// One in-process preparation for a particular tab opening and engine.
+/// Keep it with the asynchronous work. Drop it to abandon that preparation.
+#[derive(Debug)]
+pub struct LazyBindingRequest {
+    window: WindowId,
+    tab: TabId,
+    epoch: EngineEpoch,
+    opening: Arc<()>,
+    key: Arc<()>,
+}
 
 /// An owned snapshot of one profile's open windows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileLayout {
     profile_id: ProfileId,
     windows: Vec<WindowLayout>,
+    workspace_ids: Vec<WorkspaceId>,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -29,6 +42,8 @@ pub struct WindowLayout {
 pub enum RestoreLayoutError {
     Domain(BrowserError),
     ProfileHasWindows(ProfileId),
+    ProfileMismatch,
+    WorkspaceSetMismatch(ProfileId),
     InvalidActiveTab(WindowId),
     InvalidTabRecency(WindowId),
     TooManyClosedTabs(WindowId),
@@ -64,18 +79,55 @@ impl BrowserState {
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
     /// Recently closed IDs stay closed. No engine views are created.
+    /// Existing workspace order is unchanged. For a full [`ProfileLayout`]
+    /// use [`Self::restore_profile_snapshot`] instead.
     pub fn restore_profile_layout(
         &mut self,
         profile_id: ProfileId,
         windows: &[WindowLayout],
     ) -> Result<(), RestoreLayoutError> {
-        self.profile(profile_id)
+        self.restore_layout(profile_id, windows, None)
+    }
+
+    /// Atomically restore windows and workspace display order for the selected
+    /// profile. The target must have no windows and exactly the same registered
+    /// workspace IDs. This never creates, removes or renames a workspace.
+    pub fn restore_profile_snapshot(
+        &mut self,
+        profile_id: ProfileId,
+        snapshot: &ProfileLayout,
+    ) -> Result<(), RestoreLayoutError> {
+        if profile_id != snapshot.profile_id {
+            return Err(RestoreLayoutError::ProfileMismatch);
+        }
+        self.restore_layout(
+            profile_id,
+            snapshot.windows(),
+            Some(snapshot.workspace_ids()),
+        )
+    }
+
+    fn restore_layout(
+        &mut self,
+        profile_id: ProfileId,
+        windows: &[WindowLayout],
+        order: Option<&[WorkspaceId]>,
+    ) -> Result<(), RestoreLayoutError> {
+        let profile = self
+            .profile(profile_id)
             .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?;
         if self.windows.values().any(|w| w.profile_id() == profile_id) {
             return Err(RestoreLayoutError::ProfileHasWindows(profile_id));
         }
-        if windows.is_empty() {
+        let reorder = order.filter(|ids| *ids != profile.workspace_ids());
+        if windows.is_empty() && reorder.is_none() {
             return Ok(());
+        }
+        if let Some(ids) = reorder {
+            let mut remaining: HashSet<_> = profile.workspace_ids().iter().copied().collect();
+            if ids.len() != remaining.len() || !ids.iter().all(|id| remaining.remove(id)) {
+                return Err(RestoreLayoutError::WorkspaceSetMismatch(profile_id));
+            }
         }
 
         for window in windows {
@@ -86,6 +138,13 @@ impl BrowserState {
         }
 
         let mut next = self.clone();
+        if let Some(ids) = reorder {
+            next.profiles
+                .get_mut(&profile_id)
+                .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?
+                .workspace_ids
+                .copy_from_slice(ids);
+        }
         for window in windows {
             let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
             let window_id = window.id;
@@ -121,7 +180,8 @@ impl BrowserState {
 
     /// Capture one profile without borrowing the live model after this call.
     pub fn profile_layout(&self, profile_id: ProfileId) -> Result<ProfileLayout, BrowserError> {
-        self.profile(profile_id)
+        let profile = self
+            .profile(profile_id)
             .ok_or(BrowserError::ProfileNotFound)?;
         let mut windows: Vec<_> = self
             .windows
@@ -139,6 +199,7 @@ impl BrowserState {
         windows.sort_unstable_by_key(|window| window.id);
         Ok(ProfileLayout {
             profile_id,
+            workspace_ids: profile.workspace_ids().to_vec(),
             windows,
         })
     }
@@ -147,6 +208,11 @@ impl BrowserState {
 impl ProfileLayout {
     pub fn profile_id(&self) -> ProfileId {
         self.profile_id
+    }
+
+    /// Workspace display order, including workspaces without any open window.
+    pub fn workspace_ids(&self) -> &[WorkspaceId] {
+        &self.workspace_ids
     }
 
     /// All windows in ascending ID order, including empty ones.
@@ -164,20 +230,83 @@ impl ProfileLayout {
 
     /// Recheck the snapshot's initial selection against a live model and its
     /// registry. Omit closed, background, reassigned and already bound tabs.
-    /// No views are created or reserved: recheck after any asynchronous work.
+    /// No views are created or reserved. Call [`Self::begin_lazy_binding`]
+    /// before scheduling any asynchronous work for a selected pair.
     pub fn lazy_candidates<'a>(
         &'a self,
         state: &'a BrowserState,
-        registry: &'a super::registry::Registry,
+        registry: &'a Registry,
     ) -> impl Iterator<Item = (WindowId, TabId)> + 'a {
         self.windows.iter().filter_map(move |saved| {
-            let tab = saved.active_tab?;
-            let window = state.window(saved.id)?;
-            (window.profile_id() == self.profile_id
-                && window.workspace_id() == saved.workspace_id
-                && window.active_tab() == Some(tab)
-                && registry.for_tab(tab).is_none())
-            .then_some((saved.id, tab))
+            let tab = self.current_selection(state, saved)?;
+            registry.for_tab(tab).is_none().then_some((saved.id, tab))
         })
+    }
+
+    fn current_selection(&self, state: &BrowserState, saved: &WindowLayout) -> Option<TabId> {
+        let tab = saved.active_tab?;
+        let window = state.window(saved.id)?;
+        (window.profile_id() == self.profile_id
+            && window.workspace_id() == saved.workspace_id
+            && window.active_tab() == Some(tab))
+        .then_some(tab)
+    }
+
+    fn selected_opening(
+        &self,
+        state: &BrowserState,
+        window: WindowId,
+        tab: TabId,
+    ) -> Result<Arc<()>, RegistryError> {
+        let index = self
+            .windows
+            .binary_search_by_key(&window, |saved| saved.id)
+            .map_err(|_| RegistryError::Stale)?;
+        if self.current_selection(state, &self.windows[index]) != Some(tab) {
+            return Err(RegistryError::Stale);
+        }
+        Ok(state.tab(tab).ok_or(RegistryError::Stale)?.opening.clone())
+    }
+
+    /// Start a preparation for a pair returned by [`Self::lazy_candidates`].
+    /// Only a successful start supersedes the prior request for that window.
+    pub fn begin_lazy_binding(
+        &self,
+        state: &BrowserState,
+        registry: &mut Registry,
+        (window, tab): (WindowId, TabId),
+    ) -> Result<LazyBindingRequest, RegistryError> {
+        let opening = self.selected_opening(state, window, tab)?;
+        let key = registry.begin_lazy(window, tab)?;
+        Ok(LazyBindingRequest {
+            window,
+            tab,
+            epoch: registry.engine_epoch(),
+            opening,
+            key,
+        })
+    }
+
+    /// Register the prepared view only if the request, opening, selection
+    /// and engine are still current. A successful bind consumes the request
+    /// even if that view is subsequently detached. Errors leave the registry
+    /// unchanged; the host remains responsible for disposing of rejected views.
+    pub fn bind_lazy_candidate(
+        &self,
+        state: &BrowserState,
+        registry: &mut Registry,
+        request: &LazyBindingRequest,
+        view: ViewId,
+    ) -> Result<Binding, RegistryError> {
+        if registry.engine_epoch() != request.epoch
+            || !registry.is_current_lazy(request.window, &request.key)
+            || !Arc::ptr_eq(
+                &request.opening,
+                &self.selected_opening(state, request.window, request.tab)?,
+            )
+        {
+            return Err(RegistryError::Stale);
+        }
+        registry.bind(state, request.window, request.tab, view)
     }
 }
