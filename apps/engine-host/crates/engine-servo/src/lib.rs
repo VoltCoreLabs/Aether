@@ -123,6 +123,14 @@ impl Engine {
         true
     }
 
+    /// Dimensions of the current document's decoded icon, without copying pixel data.
+    pub fn favicon_size(&self) -> Option<(u32, u32)> {
+        self.view
+            .as_ref()?
+            .favicon()
+            .map(|icon| (icon.width, icon.height))
+    }
+
     pub fn set_page_zoom(&self, percent: u16) -> bool {
         let Some(view) = &self.view else {
             return false;
