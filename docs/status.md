@@ -754,6 +754,27 @@ control — 0 (1052 пакета, только разрешение графа �
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
 
+## 2026-12-16 · P04.5 · IN_PROGRESS — клавиши закрытия и восстановления
+
+- `apps/desktop/src/window.rs`: Ctrl+W и Ctrl+Shift+T (на macOS ⌘W и
+  ⌘⇧T) вызывают существующие действия текущей вкладки только в окне
+  GPUI. Закрытие передаёт фокус в адресную строку, восстановление
+  возвращает его странице при наличии кадра. Лишние модификаторы,
+  AltGr и автоповтор не запускают действия. Глобальных привязок нет.
+  Протокол, движок, история вкладок и правила переходов не менялись.
+- Linux x86_64: `cargo fmt --all -- --check`, `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, `cargo build --workspace --locked`,
+  `cargo test --workspace --locked` (50 тестов, включая две проверки
+  сочетаний), `git diff --check` и `sh scripts/dev/check-deps.sh` прошли.
+  С готовым локальным Servo host 0.9.0 (палитры #61 в стандартных темах)
+  прошли `toolbar_smoke` и `window_smoke`.
+- В отдельных окнах Xwayland проверены ввод со страницы и из адресной
+  строки, повторные команды, сохранение черновика и возврат страницы.
+  [Закрытие, светлая тема](screenshots/p04.5-tab-shortcuts-closed.png)
+  и [восстановление, тёмная тема](screenshots/p04.5-tab-shortcuts-restored.png).
+  Сейчас у окна одна вкладка. Следующий шаг: проверить реальные клавиши
+  на Windows и macOS, затем сценарий с несколькими вкладками.
+
 ## P03.3 · IN_PROGRESS · восстановление закрытой вкладки
 
 GPUI-кнопки закрытия и восстановления подключены к BrowserState и production

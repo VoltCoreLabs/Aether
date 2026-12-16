@@ -83,6 +83,31 @@ fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
         && key.key.eq_ignore_ascii_case("l")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabShortcut {
+    Close,
+    Restore,
+}
+
+fn tab_shortcut(key: &gpui::Keystroke, macos: bool) -> Option<TabShortcut> {
+    let mods = key.modifiers;
+    let primary = if macos {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    if !primary || mods.alt || mods.function {
+        return None;
+    }
+    if !mods.shift && key.key.eq_ignore_ascii_case("w") {
+        Some(TabShortcut::Close)
+    } else if mods.shift && key.key.eq_ignore_ascii_case("t") {
+        Some(TabShortcut::Restore)
+    } else {
+        None
+    }
+}
+
 fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
     let mods = key.modifiers;
     if !(mods.control ^ mods.platform) || mods.alt {
@@ -120,7 +145,27 @@ impl Render for StartPage {
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if is_address_shortcut(&event.keystroke) {
+                if let Some(action) = tab_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                    cx.stop_propagation();
+                    if event.is_held {
+                        return;
+                    }
+                    match action {
+                        TabShortcut::Close if !this.closed => {
+                            this.close_tab(cx);
+                            if this.closed {
+                                window.focus(&this.address_focus, cx);
+                            }
+                        }
+                        TabShortcut::Restore if this.closed => {
+                            this.restore_tab(cx);
+                            if !this.closed && this.frame.is_some() {
+                                window.focus(&this.focus, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if is_address_shortcut(&event.keystroke) {
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
@@ -956,6 +1001,54 @@ mod scroll_tests {
     fn preserves_gpui_scroll_direction_for_servo() {
         assert_eq!(servo_wheel_delta(px(12.)), 12.);
         assert_eq!(servo_wheel_delta(px(-12.)), -12.);
+    }
+}
+
+#[cfg(test)]
+mod tab_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn tab_shortcuts_match_the_host_modifier() {
+        for (macos, close, restore) in [
+            (false, "ctrl-w", "ctrl-shift-t"),
+            (true, "cmd-w", "cmd-shift-t"),
+        ] {
+            for (key, action) in [(close, TabShortcut::Close), (restore, TabShortcut::Restore)] {
+                let key = gpui::Keystroke::parse(key).unwrap();
+                assert_eq!(tab_shortcut(&key, macos), Some(action));
+                assert_eq!(tab_shortcut(&key, !macos), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_shortcuts_leave_other_commands_text_and_altgr_alone() {
+        for input in [
+            "w",
+            "t",
+            "shift-t",
+            "ctrl-t",
+            "cmd-t",
+            "ctrl-shift-w",
+            "cmd-shift-w",
+            "ctrl-alt-w",
+            "ctrl-alt-shift-t",
+            "alt-cmd-w",
+            "alt-shift-cmd-t",
+            "ctrl-cmd-w",
+            "ctrl-shift-cmd-t",
+            "fn-ctrl-w",
+            "fn-cmd-shift-t",
+            "ctrl-l",
+            "cmd-r",
+            "ctrl-0",
+        ] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            for macos in [false, true] {
+                assert_eq!(tab_shortcut(&key, macos), None, "{input}");
+            }
+        }
     }
 }
 
