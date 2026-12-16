@@ -95,6 +95,10 @@ fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
     }
 }
 
+fn can_change_zoom(closed: bool, has_frame: bool, connected: bool) -> bool {
+    !closed && has_frame && connected
+}
+
 fn next_zoom_percent(current: u16, step: i16) -> u16 {
     if step == 0 {
         100
@@ -233,7 +237,7 @@ impl Render for StartPage {
                                 },
                             )),
                     )
-                    .when(!self.closed && self.page_zoom != 100, |row| {
+                    .when(self.can_change_zoom() && self.page_zoom != 100, |row| {
                         row.child(toolbar::zoom_reset(
                             self.page_zoom,
                             &self.zoom_focus,
@@ -446,8 +450,12 @@ impl StartPage {
             let _ = tx.try_send(c);
         }
     }
+    fn can_change_zoom(&self) -> bool {
+        can_change_zoom(self.closed, self.frame.is_some(), self.input.is_some())
+    }
+
     fn change_zoom(&mut self, step: i16, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closed || self.frame.is_none() {
+        if !self.can_change_zoom() {
             return;
         }
         let percent = next_zoom_percent(self.requested_zoom, step);
@@ -814,6 +822,18 @@ mod page_zoom_tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn zoom_requires_an_open_tab_live_frame_and_engine_connection() {
+        assert!(can_change_zoom(false, true, true));
+        assert!(!can_change_zoom(true, true, true), "closed tab");
+        assert!(!can_change_zoom(false, false, true), "no live frame");
+        assert!(
+            !can_change_zoom(false, true, false),
+            "disconnected with a stale frame"
+        );
+        assert!(!can_change_zoom(false, false, false), "retired view");
     }
 
     #[test]
