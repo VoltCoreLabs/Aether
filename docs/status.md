@@ -204,6 +204,26 @@ IPC и передача кадров отсутствуют.
 Следующий пункт плана: P00.6 — подтвердить failure gate в CI и записать
 инструкции для владельца GitHub settings.
 
+## 2026-12-16 · P02.5 · IN_PROGRESS · скрытый WebView
+
+До исправления после Hide у настоящего WebView читался ожидающий кадр,
+а запоздавший Focus позволял вписать `x` в скрытое поле (`axb` вместо `ab`).
+Теперь адаптер пропускает paint/readback и ввод скрытой страницы, не выдаёт
+её курсор, сохраняет флаг готового кадра и не теряет события навигации.
+Потеря фокуса без скрытия не останавливает отрисовку.
+
+- Linux x86_64: `cargo test --locked --test visibility` в `apps/engine-host`
+  проверил Hide, показ без фокуса и восстановление после resize при 2×,
+  1,5× и 1×. Примеры `input`, `resize --cycles 3` (9 кадров) и `multi_view`
+  (6 активаций для 2 и 4 поверхностей с проверкой фокуса и цвета) прошли.
+- `scripts/dev/webview-smoke.py` прошёл с реальным host и трижды с fixture:
+  после скрытых Focus, Text и Wheel получены `Servoab` и прокрутка 60 px.
+  `--engine-smoke`, `window_smoke`, `toolbar_smoke` прошли. Системное
+  предупреждение XCompose не прервало проверки.
+- fmt, clippy, build и test обоих workspace прошли, `check-deps.sh`
+  подтвердил Servo 0.9.0. Проверка не доказывает остановку внутренних
+  задач Servo, работу split view, восстановление GPU или смену монитора.
+
 ## P02.5 · IN_PROGRESS · Windows x64
 
 В apps/engine-host команда cargo run --locked -p engine-servo --example multi_view проверила шесть активаций в группах из двух и четырёх WebView: фокус только у активного, цвет центрального пикселя соответствует странице. Добавлен запуск на Linux CI, actionlint прошёл. Потеря контекста и смена монитора не проверены. fmt, clippy, build, test обоих workspace прошли.

@@ -95,6 +95,10 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     engine.pointer(20., 100., 1., Action::Wheel(-50.));
     until(&mut engine, "scrolled");
     engine.hide();
+    // Stale input queued behind Hide must not reach the retained DOM.
+    engine.focus(true);
+    engine.text("x");
+    engine.pointer(20., 100., 1., Action::Wheel(-50.));
     engine.show();
     engine.text("b");
     until(&mut engine, "typed ab");
