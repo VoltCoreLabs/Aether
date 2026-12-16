@@ -3,7 +3,7 @@
 
 use super::{Engine, Event, Probe};
 use browser_engine::BrowserEngine;
-use servo::{RenderingContext, SoftwareRenderingContext, WebView};
+use servo::{RenderingContext, SoftwareRenderingContext, WebView, WebViewBuilder};
 use std::mem::{replace, swap};
 use std::num::NonZeroU16;
 use std::rc::Rc;
@@ -12,6 +12,17 @@ use std::rc::Rc;
 pub enum Slot {
     First,
     Second,
+}
+
+/// Why an existing engine could not acquire an inactive local peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerOpenError {
+    NoVisibleLocalView,
+    NoLocalOrigin,
+    RequiresSoftware,
+    CreatePeerSurface,
+    ActivatePeerSurface,
+    RestoreActiveSurface,
 }
 
 struct Parked {
@@ -61,6 +72,81 @@ impl LocalViewPair {
             parked,
             engine,
             selected: Slot::First,
+        })
+    }
+
+    /// Attach an inactive peer without replacing or navigating the existing view.
+    /// On error the caller keeps the original engine. A failed restore of its
+    /// active surface is reported separately; the graphics context may not be usable.
+    pub fn from_active(engine: Engine) -> Result<Self, (Box<Engine>, PeerOpenError)> {
+        let parked = match Self::stage_peer(&engine) {
+            Ok(parked) => parked,
+            Err(error) => return Err((Box::new(engine), error)),
+        };
+        Ok(Self {
+            parked,
+            engine,
+            selected: Slot::First,
+        })
+    }
+
+    fn stage_peer(engine: &Engine) -> Result<Parked, PeerOpenError> {
+        let active = engine
+            .visible_view()
+            .ok_or(PeerOpenError::NoVisibleLocalView)?;
+        let port = engine.local_port.ok_or(PeerOpenError::NoLocalOrigin)?;
+        if !active
+            .url()
+            .is_some_and(|url| super::is_allowed_local_url(Some(port), &url))
+        {
+            return Err(PeerOpenError::NoLocalOrigin);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if engine._host.is_some() {
+            return Err(PeerOpenError::RequiresSoftware);
+        }
+
+        // Even a failed allocation may have switched the thread's context.
+        let staged = Self::build_hidden_peer(engine, active, port);
+        if engine.context.make_current().is_err() {
+            drop(staged);
+            return Err(PeerOpenError::RestoreActiveSurface);
+        }
+        staged
+    }
+
+    fn build_hidden_peer(
+        engine: &Engine,
+        active: &WebView,
+        port: NonZeroU16,
+    ) -> Result<Parked, PeerOpenError> {
+        let size = engine.size;
+        let context = Rc::new(
+            SoftwareRenderingContext::new(size.into())
+                .map_err(|_| PeerOpenError::CreatePeerSurface)?,
+        );
+        context
+            .make_current()
+            .map_err(|_| PeerOpenError::ActivatePeerSurface)?;
+        let probe = Rc::new(Probe::default());
+        probe.local_port.set(Some(port.get()));
+        probe.hidden.set(true);
+        let view = WebViewBuilder::new(&engine.engine, context.clone())
+            .url(
+                format!("http://127.0.0.1:{port}/")
+                    .parse()
+                    .expect("local URL"),
+            )
+            .hidpi_scale_factor(active.hidpi_scale_factor())
+            .delegate(probe.clone())
+            .build();
+        view.set_focused(false);
+        view.hide();
+        Ok(Parked {
+            view,
+            probe,
+            context,
+            size,
         })
     }
 
