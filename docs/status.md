@@ -552,6 +552,36 @@ IPC и передача кадров отсутствуют.
 - Это не тест аварийного выхода или автоперезапуска. Несколько WebView на
   поток, ID навигации в IPC и проверка Windows/macOS остаются открытыми.
 
+## 2026-12-16 · P02.6 · IN_PROGRESS — завершение GPUI и Servo на Linux
+
+Добавлена ограниченная локальная проверка двух штатных сценариев:
+`toolbar_smoke --close-after-frame` ждёт живой кадр перед закрытием окна,
+`--disconnect-after-frame` ждёт сброс привязки и кадра после EOF.
+Оба сценария требуют успешного выхода GPUI и исчезновения именно запущенного
+Servo (PID и время запуска из Linux `/proc`). Временный launcher заменяется
+через `exec`, не удерживая каналы движка. Скрипт не посылает сигналы и
+останавливается на первой ошибке; оба исполняемых файла нужно собрать заранее.
+
+```sh
+cargo build --locked -p aether --example toolbar_smoke
+(cd apps/engine-host && cargo build --locked)
+python3 -B scripts/dev/test_desktop_lifecycle.py
+python3 -B scripts/dev/desktop_lifecycle.py \
+  --toolbar target/debug/examples/toolbar_smoke \
+  --engine apps/engine-host/target/debug/aether-engine-host --cycles 3
+```
+
+- Нужна графическая сессия Linux; по умолчанию одна пара проверок, максимум
+  три. Arch Linux x86_64, приватный Xwayland, GPUI и Servo собраны из
+  `8fc35ea`: три нормальных закрытия после живого кадра и три EOF завершились
+  кодом 0 у GPUI; все шесть собственных процессов Servo исчезли. В тесте
+  использован стандартный CPU-путь передачи кадров.
+- Linux x86_64: 7 Python-тестов проходят; fmt, Clippy, сборка и тесты
+  корневого workspace, сборка Servo/примеров и живой `window_smoke` проходят.
+- Не измеряет потребление памяти, время кадра или настоящий вывод GPU, не
+  подтверждает код завершения Servo отдельно и не заменяет длительный
+  тест или проверки Windows/macOS. Не закрывает P02.6 и G2.
+
 ## 2026-12-16 · P03.2 · IN_PROGRESS — сброс реестра при выходе Servo
 
 Добавлена операция `Registry::invalidate_engine`. Для завершающегося процесса
