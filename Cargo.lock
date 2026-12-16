@@ -113,6 +113,7 @@ dependencies = [
 name = "aether"
 version = "0.1.0-dev"
 dependencies = [
+ "ashpd 0.13.13",
  "async-channel",
  "browser-domain",
  "embed-resource",
