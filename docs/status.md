@@ -575,6 +575,35 @@ root, fixture check и input example прошли. Физические дейс
   подключение нескольких вкладок к GPUI. Правила URL, запуск и AE01 не менялись.
   Windows, macOS и восстановление после потери контекста не проверены.
 
+## 2026-12-16 · P02.5 · IN_PROGRESS — переключение локальных WebView в GPUI smoke
+
+Два запускаемых вручную примера связывают эксперимент `local-views` из #77
+с нативным окном GPUI. Фикстура запускает один Servo, две программные
+поверхности и два фиксированных документа на одном loopback-origin с
+автоматически выбранным портом. Она принимает только тестовые A/B и EOF и
+отдаёт подтверждение и кадр только сфокусированной поверхности. GPUI
+использует существующий разбор кадров, держит только выбранное изображение
+и переключает A → B → A через Tab и Enter. По завершении он закрывает
+локальный канал и требует успешного выхода Servo.
+
+```sh
+(cd apps/engine-host && cargo build --locked -p engine-servo \
+  --features local-views --example local_views_gpui_fixture)
+cargo build --locked -p aether --example local_views_gpui_smoke
+target/debug/examples/local_views_gpui_smoke \
+  apps/engine-host/target/debug/examples/local_views_gpui_fixture
+```
+
+- Arch Linux x86_64, приватный Xwayland: обычные Tab/Enter открыли реальные
+  кадры A → B → A. Фикстура подтвердила фокус только выбранного WebView
+  и цвет центра в каждом кадре; оба процесса и Xwayland штатно завершились.
+  Оба opt-in примера собраны, `fmt` и отдельный unit-тест A/B/EOF прошли.
+  Существующее предупреждение об отсутствии XCompose не сорвало проверку.
+- Это проверка двух настоящих WebView по очереди, не две production-вкладки,
+  не одновременный split и не GPU-путь. Обычный запуск браузера, протокол
+  production UI и правила доступа к URL не менялись; Windows/macOS и G2
+  целиком не проверялись.
+
 ## P02.6 · IN_PROGRESS · Windows x64
 
 Тесты evidence.py воспроизвели ложное распознавание смены кадра и фиксированный порог 320×180. После исправления прошли три теста и два запуска Servo с разными PNG и Clean shutdown. fmt, clippy, build, test обоих workspace прошли.
