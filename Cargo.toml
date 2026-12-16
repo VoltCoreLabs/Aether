@@ -1,5 +1,10 @@
 [workspace]
-members = ["apps/desktop", "crates/browser-domain", "crates/render-bridge"]
+members = [
+  "apps/desktop",
+  "crates/browser-domain",
+  "crates/browser-storage",
+  "crates/render-bridge",
+]
 default-members = ["apps/desktop"]
 exclude = ["apps/engine-host"]
 resolver = "3"
