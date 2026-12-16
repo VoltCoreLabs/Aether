@@ -27,6 +27,7 @@ impl servo::EventLoopWaker for Wake {
 struct Probe {
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
+    hidden: Cell<bool>,
     events: RefCell<Vec<Event>>,
     local_port: Cell<Option<u16>>,
 }
@@ -69,7 +70,9 @@ impl WebViewDelegate for Probe {
         self.title.replace(title);
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        self.events.borrow_mut().push(Event::Cursor(cursor));
+        if !self.hidden.get() {
+            self.events.borrow_mut().push(Event::Cursor(cursor));
+        }
     }
     fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
         let allowed = self.local_port.get().is_some_and(|port| {
@@ -87,6 +90,12 @@ impl WebViewDelegate for Probe {
 }
 
 impl Engine {
+    // An unfocused view can still be visible (for example while editing the
+    // address bar). Only a hidden view must reject all input and readback.
+    fn visible_view(&self) -> Option<&WebView> {
+        self.view.as_ref().filter(|_| !self.probe.hidden.get())
+    }
+
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> bool {
         let Some(view) = self.view.as_ref() else {
             return false;
@@ -244,7 +253,8 @@ impl BrowserEngine for Engine {
         self.probe.title.borrow().clone()
     }
     fn take_frame(&self) -> Option<Vec<u8>> {
-        let view = self.view.as_ref()?;
+        // Preserve the single pending frame flag until the view is shown.
+        let view = self.visible_view()?;
         if !self.probe.frame.replace(false) {
             return None;
         }
@@ -289,7 +299,13 @@ impl BrowserEngine for Engine {
     }
 
     fn hide(&self) {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.visible_view() {
+            self.probe.hidden.set(true);
+            // A cursor change queued just before Hide belongs to the old surface.
+            self.probe
+                .events
+                .borrow_mut()
+                .retain(|event| !matches!(event, Event::Cursor(_)));
             view.set_focused(false);
             view.hide();
         }
@@ -297,6 +313,7 @@ impl BrowserEngine for Engine {
 
     fn show(&self) {
         if let Some(view) = &self.view {
+            self.probe.hidden.set(false);
             view.show();
             view.set_focused(true);
         }

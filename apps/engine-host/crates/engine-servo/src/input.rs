@@ -17,15 +17,15 @@ fn point(x: f32, y: f32, scale: f32, size: (u32, u32)) -> Option<DevicePoint> {
 }
 impl Engine {
     pub fn focus(&self, on: bool) {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.visible_view() {
             view.set_focused(on);
         }
     }
     pub fn cursor(&self) -> Option<servo::Cursor> {
-        self.view.as_ref().map(servo::WebView::cursor)
+        self.visible_view().map(servo::WebView::cursor)
     }
     pub fn pointer(&self, x: f32, y: f32, scale: f32, action: Action) {
-        let (Some(view), Some(p)) = (&self.view, point(x, y, scale, self.size)) else {
+        let (Some(view), Some(p)) = (self.visible_view(), point(x, y, scale, self.size)) else {
             return;
         };
         let p = p.into();
@@ -55,7 +55,7 @@ impl Engine {
         view.notify_input_event(event);
     }
     pub fn key(&self, key: Key, down: bool) {
-        if let Some(view) = &self.view
+        if let Some(view) = self.visible_view()
             && view.focused()
         {
             view.notify_input_event(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(

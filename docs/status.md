@@ -276,6 +276,44 @@ IPC и передача кадров отсутствуют.
 Следующий пункт плана: P00.6 — подтвердить failure gate в CI и записать
 инструкции для владельца GitHub settings.
 
+## 2026-12-16 · P02.5 · IN_PROGRESS · скрытый WebView
+
+До исправления после Hide у настоящего WebView читался ожидающий кадр,
+а запоздавший Focus позволял вписать `x` в скрытое поле (`axb` вместо `ab`).
+Теперь адаптер пропускает paint/readback и ввод скрытой страницы, не выдаёт
+её курсор, сохраняет флаг готового кадра и не теряет события навигации.
+Потеря фокуса без скрытия не останавливает отрисовку.
+
+- Linux x86_64: `cargo test --locked --test visibility` в `apps/engine-host`
+  проверил Hide, показ без фокуса и восстановление после resize при 2×,
+  1,5× и 1×. Примеры `input`, `resize --cycles 3` (9 кадров) и `multi_view`
+  (6 активаций для 2 и 4 поверхностей с проверкой фокуса и цвета) прошли.
+- `scripts/dev/webview-smoke.py` прошёл с реальным host и трижды с fixture:
+  после скрытых Focus, Text и Wheel получены `Servoab` и прокрутка 60 px.
+  `--engine-smoke`, `window_smoke`, `toolbar_smoke` прошли. Системное
+  предупреждение XCompose не прервало проверки.
+- fmt, clippy, build и test обоих workspace прошли, `check-deps.sh`
+  подтвердил Servo 0.9.0. Проверка не доказывает остановку внутренних
+  задач Servo, работу split view, восстановление GPU или смену монитора.
+- В Windows CI на `0859d9e` тест `visibility` падал до первой проверки:
+  `RequiredExtensionUnavailable` при создании программной поверхности WGL.
+  Для тестов и примеров Windows включён `no-wgl` из Servo 0.9.0 (ANGLE/WARP).
+  Сценарий и проверки не изменены. В `cargo tree --locked` обычная сборка
+  Windows сохраняет WGL; на Linux и обеих архитектурах macOS граф без ANGLE.
+  На Linux прошли все 7 тестов движка и пример `input`; исполнение на Windows
+  требует новой проверки CI.
+- На `7babbad` в Windows CI срабатывал STL1000: LLVM 20.1.8 из образа
+  не может разобрать заголовки MSVC 14.52 при генерации привязок mozangle.
+  Для примеров и тестов движка на Windows x64 `native-build.sh` теперь
+  выбирает установленный v143 14.44 через vswhere и vcvarsall. Несовпадение
+  версии, отсутствие x64 или ошибка Cargo прерывают сборку. Установки ПО,
+  изменений workflow и отключения проверок нет.
+- `bash scripts/dev/test-native-build.sh` проверил команды для четырёх
+  платформ и передачу ошибок. На Linux x86_64 прошли настоящий native-build,
+  fmt, Clippy, сборка обоих workspace, 40 тестов корня с all-features и все
+  7 тестов движка, включая visibility. `check-deps.sh` подтвердил Servo 0.9.0.
+  Вызов Windows CMD и работу ANGLE/WARP на Windows должен подтвердить CI.
+
 ## P02.5 · IN_PROGRESS · Windows x64
 
 В apps/engine-host команда cargo run --locked -p engine-servo --example multi_view проверила шесть активаций в группах из двух и четырёх WebView: фокус только у активного, цвет центрального пикселя соответствует странице. Добавлен запуск на Linux CI, actionlint прошёл. Потеря контекста и смена монитора не проверены. fmt, clippy, build, test обоих workspace прошли.
