@@ -113,7 +113,7 @@ fn stream() {
 
         engine.tick();
         for event in engine.events() {
-            if write_event(event.wire_message().as_bytes()).is_err() {
+            if write_event(stream_event_message(&event).as_bytes()).is_err() {
                 break 'session;
             }
         }
@@ -143,4 +143,81 @@ fn write_frame(width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
     stdout.write_all(&header)?;
     stdout.write_all(rgba)?;
     stdout.flush()
+}
+
+fn stream_event_message(event: &engine_servo::Event) -> String {
+    use engine_servo::Event;
+
+    match event {
+        Event::Title(title) => {
+            bounded_display_text("AETHER_TITLE=", title.as_deref().unwrap_or(""))
+        }
+        Event::Error(error) => bounded_display_text("AETHER_ERROR=", error),
+        // The address and machine-readable fields remain exact.
+        _ => event.wire_message(),
+    }
+}
+
+fn bounded_display_text(prefix: &str, body: &str) -> String {
+    const ELLIPSIS: &str = "…";
+    let budget = render_bridge::MAX_EVENT_BYTES - prefix.len();
+    let (body, suffix) = if body.len() > budget {
+        let end = body.floor_char_boundary(budget - ELLIPSIS.len());
+        (&body[..end], ELLIPSIS)
+    } else {
+        (body, "")
+    };
+    let mut message = String::with_capacity(prefix.len() + body.len() + suffix.len());
+    message.push_str(prefix);
+    message.push_str(body);
+    message.push_str(suffix);
+    message
+}
+
+#[cfg(test)]
+mod display_event_tests {
+    use super::*;
+    use engine_servo::Event;
+
+    #[test]
+    fn short_display_events_and_other_fields_preserve_the_old_bytes() {
+        for event in [
+            Event::Title(None),
+            Event::Title(Some("О проекте — Aether".into())),
+            Event::Error("Страница недоступна".into()),
+            Event::Url("http://127.0.0.1:8080/about".parse().unwrap()),
+            Event::PageZoom(150),
+        ] {
+            assert_eq!(stream_event_message(&event), event.wire_message());
+        }
+    }
+
+    #[test]
+    fn display_text_at_the_limit_remains_unchanged() {
+        let prefix = "AETHER_TITLE=";
+        let budget = render_bridge::MAX_EVENT_BYTES - prefix.len();
+        let body = format!("{}я", "a".repeat(budget - 'я'.len_utf8()));
+        let event = Event::Title(Some(body));
+        let message = stream_event_message(&event);
+        assert_eq!(message, event.wire_message());
+        assert_eq!(message.len(), render_bridge::MAX_EVENT_BYTES);
+        assert!(render_bridge::event_header(message.len()).is_ok());
+    }
+
+    #[test]
+    fn long_display_text_keeps_utf8_and_the_suffix_inside_the_event() {
+        for (prefix, event) in [
+            ("AETHER_TITLE=", Event::Title as fn(Option<String>) -> Event),
+            ("AETHER_ERROR=", |value| Event::Error(value.unwrap())),
+        ] {
+            let budget = render_bridge::MAX_EVENT_BYTES - prefix.len();
+            // The last permitted body byte falls inside a multibyte character.
+            let prefix_body = "a".repeat(budget - '…'.len_utf8() - 1);
+            let original = format!("{prefix_body}я — Aether");
+            let message = stream_event_message(&event(Some(original)));
+
+            assert_eq!(message, format!("{prefix}{prefix_body}…"));
+            assert!(render_bridge::event_header(message.len()).is_ok());
+        }
+    }
 }
