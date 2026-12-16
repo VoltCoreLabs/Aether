@@ -37,7 +37,10 @@ impl KeyboardProbe {
                 self.schedule(window);
                 return;
             }
-            if viewport.origin.y < px(52.)
+            if viewport.origin.x != px(8.)
+                || (viewport.origin.x + viewport.size.width + px(8.) - window_size.width).abs()
+                    > px(1.)
+                || viewport.origin.y < px(60.)
                 || viewport.origin.y + viewport.size.height > window_size.height
             {
                 eprintln!(
@@ -66,6 +69,16 @@ impl KeyboardProbe {
             6 => ("tab", closed && address),
             7 => ("space", closed && !address),
             8 => ("ctrl-l", !closed && web),
+            9 => ("ctrl-=", address && !closed && page.page_zoom == 100),
+            10 if page.page_zoom != 110 => {
+                self.schedule(window);
+                return;
+            }
+            10 => ("ctrl-0", address && !closed),
+            _ if page.page_zoom != 100 => {
+                self.schedule(window);
+                return;
+            }
             _ => {
                 self.passed.set(address && !closed);
                 window.remove_window();
@@ -96,12 +109,16 @@ fn main() {
     let close_after_frame = std::env::args()
         .skip(1)
         .any(|arg| arg == "--close-after-frame");
-    let host = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../engine-host/target/debug")
-        .join(format!(
-            "aether-engine-host{}",
-            std::env::consts::EXE_SUFFIX
-        ));
+    let host = std::env::var_os("AETHER_ENGINE_HOST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../engine-host/target/debug")
+                .join(format!(
+                    "aether-engine-host{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+        });
     assert!(host.is_file(), "Build apps/engine-host in debug mode first");
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
@@ -140,6 +157,6 @@ fn main() {
     if close_after_frame {
         println!("Aether: live Servo frame displayed; app close requested");
     } else {
-        println!("Aether: keyboard focus, close and restore passed");
+        println!("Aether: keyboard focus, close/restore and zoom passed");
     }
 }

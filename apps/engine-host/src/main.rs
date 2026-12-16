@@ -82,6 +82,9 @@ fn stream() {
                 Control::Back => engine.go_back(),
                 Control::Forward => engine.go_forward(),
                 Control::Reload => engine.reload(),
+                Control::PageZoom(percent) => {
+                    let _ = engine.set_page_zoom(percent);
+                }
                 Control::Navigate(value) => {
                     let accepted = url::Url::parse(&value).is_ok_and(|url| engine.navigate(url));
                     if !accepted

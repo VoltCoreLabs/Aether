@@ -8,7 +8,10 @@ use gpui::{
 };
 
 use gpui::{FocusHandle, Pixels, Point};
-use render_bridge::{Packet, control::Control};
+use render_bridge::{
+    Packet,
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+};
 use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
@@ -17,11 +20,14 @@ use toolbar::Action;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
+const VIEWPORT_SIDE_INSET: f32 = 8.;
+const VIEWPORT_RADIUS: f32 = 14.;
+
 #[derive(IntoElement)]
 struct WebContent(Arc<gpui::RenderImage>);
 impl RenderOnce for WebContent {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        gpui::img(self.0).size_full()
+        gpui::img(self.0).size_full().rounded(px(VIEWPORT_RADIUS))
     }
 }
 struct StartPage {
@@ -39,6 +45,8 @@ struct StartPage {
     local_origin: Option<url::Url>,
     page_title: String,
     loading: bool,
+    requested_zoom: u16,
+    page_zoom: u16,
     tab: TabId,
     browser: BrowserState,
     window_id: WindowId,
@@ -47,12 +55,53 @@ struct StartPage {
     theme: Theme,
 }
 
+fn viewport_pointer(bounds: Bounds<Pixels>, pos: Point<Pixels>, scale: f32) -> Option<(f32, f32)> {
+    if !bounds.contains(&pos) {
+        return None;
+    }
+    let offset = pos - bounds.origin;
+    let x = f32::from(offset.x);
+    let y = f32::from(offset.y);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let radius = VIEWPORT_RADIUS.min(width.min(height) / 2.);
+    let dx = x - x.clamp(radius, width - radius);
+    let dy = y - y.clamp(radius, height - radius);
+    if dx * dx + dy * dy > radius * radius {
+        return None;
+    }
+    Some((x * scale, y * scale))
+}
+
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
     let modifiers = key.modifiers;
     (modifiers.control ^ modifiers.platform)
         && !modifiers.alt
         && !modifiers.shift
         && key.key.eq_ignore_ascii_case("l")
+}
+
+fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
+    let mods = key.modifiers;
+    if !(mods.control ^ mods.platform) || mods.alt {
+        return None;
+    }
+    match key.key.as_str() {
+        "=" | "+" | "equal" | "plus" => Some(10),
+        "-" | "minus" if !mods.shift => Some(-10),
+        "0" if !mods.shift => Some(0),
+        _ => None,
+    }
+}
+
+fn next_zoom_percent(current: u16, step: i16) -> u16 {
+    if step == 0 {
+        100
+    } else {
+        current
+            .saturating_add_signed(step)
+            .clamp(MIN_PAGE_ZOOM, MAX_PAGE_ZOOM)
+    }
 }
 
 impl Render for StartPage {
@@ -73,6 +122,19 @@ impl Render for StartPage {
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
+                } else if let Some(step) = page_zoom_step(&event.keystroke) {
+                    if !this.closed && this.frame.is_some() {
+                        let percent = next_zoom_percent(this.requested_zoom, step);
+                        if percent != this.requested_zoom
+                            && this
+                                .input
+                                .as_ref()
+                                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
+                        {
+                            this.requested_zoom = percent;
+                        }
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -180,6 +242,17 @@ impl Render for StartPage {
                                 },
                             )),
                     )
+                    .when(!self.closed && self.page_zoom != 100, |row| {
+                        row.child(
+                            div()
+                                .id("page-zoom")
+                                .role(gpui::Role::Status)
+                                .aria_label(format!("Масштаб страницы {}%", self.page_zoom))
+                                .text_color(rgb(colors.secondary))
+                                .text_size(px(12.))
+                                .child(format!("{}%", self.page_zoom)),
+                        )
+                    })
                     .child(
                         if self.closed {
                             Action::Restore
@@ -205,7 +278,9 @@ impl Render for StartPage {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .w_full()
+                            .mx(px(VIEWPORT_SIDE_INSET))
+                            .bg(rgb(colors.surface))
+                            .rounded(px(VIEWPORT_RADIUS))
                             .track_focus(&self.focus)
                             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
                                 this.pointer(e.position, b'M', 0.)
@@ -213,8 +288,16 @@ impl Render for StartPage {
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                    w.focus(&this.focus, cx);
-                                    this.pointer(e.position, b'D', 0.);
+                                    if viewport_pointer(
+                                        this.bounds.get(),
+                                        e.position,
+                                        this.scale.get(),
+                                    )
+                                    .is_some()
+                                    {
+                                        w.focus(&this.focus, cx);
+                                        this.pointer(e.position, b'D', 0.);
+                                    }
                                 }),
                             )
                             .on_mouse_up(
@@ -399,15 +482,9 @@ impl StartPage {
         cx.notify();
     }
     fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
-        let bounds = self.bounds.get();
-        if bounds.contains(&pos) {
-            let offset = pos - bounds.origin;
-            self.send(Control::Pointer(
-                tag,
-                f32::from(offset.x) * self.scale.get(),
-                f32::from(offset.y) * self.scale.get(),
-                delta * self.scale.get(),
-            ));
+        let scale = self.scale.get();
+        if let Some((x, y)) = viewport_pointer(self.bounds.get(), pos, scale) {
+            self.send(Control::Pointer(tag, x, y, delta * scale));
         }
     }
     fn close_tab(&mut self, cx: &mut Context<Self>) {
@@ -491,6 +568,8 @@ impl StartPage {
             local_origin: None,
             page_title: String::new(),
             loading: false,
+            requested_zoom: 100,
+            page_zoom: 100,
             browser,
             window_id,
             closed: false,
@@ -570,6 +649,12 @@ impl StartPage {
                                         this.status = "Загрузка страницы…".into();
                                     } else if this.status.starts_with("Загрузка") {
                                         this.status.clear();
+                                    }
+                                } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
+                                    if let Ok(percent) = value.parse::<u16>()
+                                        && (MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent)
+                                    {
+                                        this.page_zoom = percent;
                                     }
                                 } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
                                     this.loading = false;
@@ -688,6 +773,51 @@ mod navigation_tests {
 }
 
 #[cfg(test)]
+mod page_zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_shortcuts_require_control_or_command_without_altgr() {
+        for (key, step) in [
+            ("ctrl-=", 10),
+            ("ctrl-shift-=", 10),
+            ("cmd-=", 10),
+            ("ctrl--", -10),
+            ("cmd--", -10),
+            ("ctrl-0", 0),
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                Some(step),
+                "{key}"
+            );
+        }
+        for key in [
+            "=",
+            "alt-=",
+            "ctrl-alt-=",
+            "ctrl-shift-0",
+            "ctrl-l",
+            "ctrl-r",
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_zoom_has_safe_bounds_and_a_reset() {
+        assert_eq!(next_zoom_percent(50, -10), 50);
+        assert_eq!(next_zoom_percent(100, 10), 110);
+        assert_eq!(next_zoom_percent(300, 10), 300);
+        assert_eq!(next_zoom_percent(170, 0), 100);
+    }
+}
+
+#[cfg(test)]
 mod cursor_tests {
     use super::*;
 
@@ -730,5 +860,55 @@ mod address_focus_tests {
         for key in ["l", "alt-l", "ctrl-alt-l", "ctrl-shift-l", "ctrl-r"] {
             assert!(!is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_input_tests {
+    use super::*;
+    use gpui::point;
+
+    fn viewport() -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(8.), px(60.)),
+            size: size(px(120.), px(100.)),
+        }
+    }
+
+    #[test]
+    fn pointer_offsets_from_the_inset_viewport_and_scales_once() {
+        let bounds = viewport();
+        let pos = point(px(48.), px(90.));
+        assert_eq!(viewport_pointer(bounds, pos, 1.), Some((40., 30.)));
+        assert_eq!(viewport_pointer(bounds, pos, 2.), Some((80., 60.)));
+    }
+
+    #[test]
+    fn pointer_rejects_gutters_and_rounded_cutouts() {
+        let bounds = viewport();
+        for pos in [
+            (7., 100.),
+            (50., 59.),
+            (8., 60.),
+            (127., 159.),
+            (128., 110.),
+        ] {
+            assert_eq!(
+                viewport_pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
+                None
+            );
+        }
+        assert_eq!(
+            viewport_pointer(bounds, point(px(8.), px(82.)), 1.),
+            Some((0., 22.))
+        );
+        let tiny = Bounds {
+            size: size(px(6.), px(6.)),
+            ..bounds
+        };
+        assert_eq!(
+            viewport_pointer(tiny, point(px(11.), px(63.)), 1.),
+            Some((3., 3.))
+        );
     }
 }

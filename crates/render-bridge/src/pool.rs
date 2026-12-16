@@ -1,16 +1,37 @@
 //! Experimental per-view ownership model. A release must follow GPU completion.
+//! Tickets are local to this process; they are not IPC or GPU handles.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ticket {
+    owner: u64,
     slot: usize,
     sequence: u64,
     generation: u64,
 }
 
-#[derive(Default)]
 pub struct Pool {
+    id: u64,
     pending: [Option<Ticket>; 2],
     sequence: u64,
     generation: u64,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        let id = NEXT_POOL_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("frame pool identity exhausted");
+        Self {
+            id,
+            pending: [None; 2],
+            sequence: 0,
+            generation: 0,
+        }
+    }
 }
 
 impl Pool {
@@ -19,6 +40,7 @@ impl Pool {
         let slot = self.pending.iter().position(Option::is_none)?;
         self.sequence = self.sequence.checked_add(1)?;
         let ticket = Ticket {
+            owner: self.id,
             slot,
             sequence: self.sequence,
             generation: self.generation,
