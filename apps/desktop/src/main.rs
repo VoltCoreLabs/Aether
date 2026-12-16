@@ -68,23 +68,12 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
         .ok_or("не удалось определить корень проекта")?;
     let target_dir = project_root.join("apps/engine-host/target");
     let manifest = project_root.join("apps/engine-host/Cargo.toml");
-    let cargo = "cargo";
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    let mut command = Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--locked")
-        .arg("--all-features")
-        .arg("--manifest-path")
-        .arg(&manifest);
-    if profile == "release" {
-        command.arg("--release");
-    }
-    let status = command
+    let status = engine_host_build_command(&manifest, profile == "release")
         .env("CARGO_TARGET_DIR", &target_dir)
         .current_dir(project_root.join("apps/engine-host"))
         .status()
@@ -97,6 +86,21 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
     path.is_file()
         .then_some(path.clone())
         .ok_or_else(|| format!("Cargo не создал {}", path.display()))
+}
+
+#[cfg(any(feature = "native-ui", test))]
+fn engine_host_build_command(manifest: &std::path::Path, release: bool) -> Command {
+    // Implicit builds stay on the production defaults, not opt-in host features.
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--locked")
+        .arg("--manifest-path")
+        .arg(manifest);
+    if release {
+        command.arg("--release");
+    }
+    command
 }
 
 fn engine_smoke() -> Result<(), String> {
@@ -115,4 +119,30 @@ fn engine_smoke() -> Result<(), String> {
     }
     println!("Aether: GPUI launcher reached Servo host; host exited successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn engine_host_fallback_build_only_uses_default_features() {
+        let manifest = Path::new("apps/engine-host/Cargo.toml");
+        let debug_args = [
+            OsStr::new("build"),
+            OsStr::new("--locked"),
+            OsStr::new("--manifest-path"),
+            manifest.as_os_str(),
+        ];
+        for release in [false, true] {
+            let mut expected = debug_args.to_vec();
+            if release {
+                expected.push(OsStr::new("--release"));
+            }
+            let command = engine_host_build_command(manifest, release);
+            assert_eq!(command.get_program(), OsStr::new("cargo"));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
 }
