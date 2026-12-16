@@ -1,3 +1,5 @@
+#[path = "frame_trace.rs"]
+mod frame_trace;
 #[path = "toolbar.rs"]
 mod toolbar;
 #[path = "viewport.rs"]
@@ -36,6 +38,7 @@ impl RenderOnce for WebContent {
 }
 struct StartPage {
     frame: Option<Arc<gpui::RenderImage>>,
+    frame_trace: std::rc::Weak<frame_trace::Trace>,
     status: String,
     cursor: gpui::CursorStyle,
     input: Option<std::sync::mpsc::SyncSender<Control>>,
@@ -170,8 +173,23 @@ impl Render for StartPage {
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ));
-        if self.frame.is_some() && std::env::var_os("AETHER_FRAME_TRACE").is_some() {
-            window.on_next_frame(|_, _| eprintln!("WebContent presented"));
+        if let Some(trace) = self.frame_trace.upgrade()
+            && let Some(id) =
+                trace.schedule(!self.closed && self.frame.is_some() && window.is_visible())
+        {
+            let stream = self.frame_trace.clone();
+            let page = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let Some(page) = page.upgrade() else { return };
+                let page = page.read(cx);
+                let visible = window.is_visible() && !page.closed && page.frame.is_some();
+                if let Some(elapsed) = frame_trace::Trace::finish(&stream, &page.frame_trace, id, visible) {
+                    eprintln!(
+                        "WebContent presented seq={id} stage=gpui_next_frame receive_to_callback_us={}",
+                        elapsed.as_micros()
+                    );
+                }
+            });
         }
         div()
             .id("browser")
@@ -645,6 +663,7 @@ impl StartPage {
         let mut page = Self {
             tab,
             frame: None,
+            frame_trace: std::rc::Weak::new(),
             status: String::new(),
             cursor: gpui::CursorStyle::Arrow,
             input: None,
@@ -669,6 +688,13 @@ impl StartPage {
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
         };
+        // The receive task owns the trace. EOF invalidates outstanding callbacks
+        // without retaining the window, the stream, or any image data.
+        let trace =
+            std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
+        if let Some(trace) = &trace {
+            page.frame_trace = Rc::downgrade(trace);
+        }
         window.focus(&page.address_focus, cx);
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
@@ -768,11 +794,8 @@ impl StartPage {
                                 height,
                                 rgba,
                             } => {
-                                if std::env::var_os("AETHER_FRAME_TRACE").is_some() {
-                                    eprintln!(
-                                        "WebContent received {width}x{height} frame ({} bytes)",
-                                        rgba.len()
-                                    );
+                                if let Some(trace) = &trace {
+                                    trace.received(width, height, rgba.len(), this.closed);
                                 }
                                 let buffer =
                                     image::RgbaImage::from_raw(width, height, rgba).unwrap();
