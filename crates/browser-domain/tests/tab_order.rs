@@ -168,3 +168,52 @@ fn invalid_moves_leave_both_profiles_unchanged_on_dispatch_and_replay() {
         assert_eq!(state, original);
     }
 }
+
+#[test]
+fn tab_ranges_follow_current_strip_order_in_both_directions_not_recency() {
+    let (mut state, window_id, [a, b, c, d], _, _) = setup();
+    assert_eq!(
+        state.window(window_id).unwrap().tab_range(b, d),
+        Some([b, c, d].as_slice())
+    );
+    state
+        .dispatch(ActivateTab {
+            window_id,
+            tab_id: a,
+        })
+        .unwrap();
+    state
+        .dispatch(MoveTab {
+            window_id,
+            tab_id: d,
+            before: Some(a),
+        })
+        .unwrap();
+
+    let window = state.window(window_id).unwrap();
+    assert_eq!(window.tabs(), &[d, a, b, c]);
+    assert_eq!(window.tab_range(b, d), Some([d, a, b].as_slice()));
+    assert_eq!(window.tab_range(d, b), Some([d, a, b].as_slice()));
+    assert_eq!(window.tab_range(b, b), Some([b].as_slice()));
+    assert_eq!(window.tab_range(c, d), Some(window.tabs()));
+    assert_eq!(window.active_tab(), Some(a));
+}
+
+#[test]
+fn a_missing_closed_or_foreign_endpoint_never_selects_a_partial_range() {
+    let (mut state, window_id, [a, b, c, d], other, foreign) = setup();
+    state
+        .dispatch(CloseTab {
+            window_id,
+            tab_id: b,
+        })
+        .unwrap();
+    let window = state.window(window_id).unwrap();
+    assert_eq!(window.tab_range(a, d), Some([a, c, d].as_slice()));
+    for id in [b, foreign, TabId::new(99).unwrap()] {
+        assert_eq!(window.tab_range(a, id), None);
+        assert_eq!(window.tab_range(id, d), None);
+        assert_eq!(window.tab_range(id, id), None);
+    }
+    assert_eq!(state.window(other).unwrap().tab_range(a, d), None);
+}

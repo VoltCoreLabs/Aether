@@ -95,6 +95,16 @@ impl BrowserWindow {
         &self.tabs
     }
 
+    /// Inclusive multi-selection range in current strip order, even when
+    /// selecting backwards. Both endpoints must still be open in this window.
+    /// This does not activate a tab or change the selection.
+    pub fn tab_range(&self, anchor: TabId, target: TabId) -> Option<&[TabId]> {
+        let position = |id| self.tabs.iter().position(|&tab| tab == id);
+        let a = position(anchor)?;
+        let b = position(target)?;
+        Some(&self.tabs[a.min(b)..=a.max(b)])
+    }
+
     /// Open tabs from most to least recently active in this window.
     /// The first item is the active tab. Strip order is available via [`Self::tabs`].
     pub fn tabs_by_recency(
