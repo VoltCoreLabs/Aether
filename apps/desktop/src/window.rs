@@ -47,6 +47,7 @@ struct StartPage {
     scale: Rc<Cell<f32>>,
     focus: FocusHandle,
     address_focus: FocusHandle,
+    zoom_focus: FocusHandle,
     address: String,
     address_input: String,
     local_origin: Option<url::Url>,
@@ -136,6 +137,10 @@ fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
         "0" if !mods.shift => Some(0),
         _ => None,
     }
+}
+
+fn can_change_zoom(closed: bool, has_frame: bool, connected: bool) -> bool {
+    !closed && has_frame && connected
 }
 
 fn is_reload_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
@@ -233,17 +238,7 @@ impl Render for StartPage {
                     window.focus(&this.address_focus, cx);
                     cx.notify();
                 } else if let Some(step) = page_zoom_step(&event.keystroke) {
-                    if !this.closed && this.frame.is_some() {
-                        let percent = next_zoom_percent(this.requested_zoom, step);
-                        if percent != this.requested_zoom
-                            && this
-                                .input
-                                .as_ref()
-                                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
-                        {
-                            this.requested_zoom = percent;
-                        }
-                    }
+                    this.change_zoom(step, window, cx);
                     cx.stop_propagation();
                 } else if is_reload_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
                     if !event.is_held && !this.closed && this.frame.is_some() {
@@ -349,16 +344,13 @@ impl Render for StartPage {
                                 },
                             )),
                     )
-                    .when(!self.closed && self.page_zoom != 100, |row| {
-                        row.child(
-                            div()
-                                .id("page-zoom")
-                                .role(gpui::Role::Status)
-                                .aria_label(format!("Масштаб страницы {}%", self.page_zoom))
-                                .text_color(rgb(colors.secondary))
-                                .text_size(px(12.))
-                                .child(format!("{}%", self.page_zoom)),
-                        )
+                    .when(self.can_change_zoom() && self.page_zoom != 100, |row| {
+                        row.child(toolbar::zoom_reset(
+                            self.page_zoom,
+                            &self.zoom_focus,
+                            colors,
+                            cx,
+                        ))
                     })
                     .child(
                         if self.closed {
@@ -567,6 +559,29 @@ impl StartPage {
             let _ = tx.try_send(c);
         }
     }
+    fn can_change_zoom(&self) -> bool {
+        can_change_zoom(self.closed, self.frame.is_some(), self.input.is_some())
+    }
+
+    fn change_zoom(&mut self, step: i16, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_zoom() {
+            return;
+        }
+        let percent = next_zoom_percent(self.requested_zoom, step);
+        if percent != self.requested_zoom
+            && self
+                .input
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
+        {
+            self.requested_zoom = percent;
+            // Keep keyboard focus when the reset button disappears on confirmation.
+            if percent == 100 && self.zoom_focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
+    }
+
     fn submit_address(&mut self, cx: &mut Context<Self>) {
         if self.closed {
             self.status = "Сначала восстановите закрытую вкладку".into();
@@ -694,6 +709,7 @@ impl StartPage {
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle().tab_stop(true),
             address_focus: cx.focus_handle().tab_stop(true),
+            zoom_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
             address_input: String::new(),
             local_origin: None,
@@ -1039,6 +1055,18 @@ mod page_zoom_tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn zoom_requires_an_open_tab_live_frame_and_engine_connection() {
+        assert!(can_change_zoom(false, true, true));
+        assert!(!can_change_zoom(true, true, true), "closed tab");
+        assert!(!can_change_zoom(false, false, true), "no live frame");
+        assert!(
+            !can_change_zoom(false, true, false),
+            "disconnected with a stale frame"
+        );
+        assert!(!can_change_zoom(false, false, false), "retired view");
     }
 
     #[test]
