@@ -1,8 +1,7 @@
 #[test]
 fn nearest_rank_and_bandwidth() {
     let samples: Vec<_> = (1..=20).rev().collect();
-    assert_eq!(percentile(&samples, 50), 10);
-    assert_eq!(percentile(&samples, 95), 19);
+    assert_eq!(percentiles(&samples), [10, 19, 20]);
     assert_eq!(mbps(1_000_000, &[1000, 1000]), 1000.);
 }
 
@@ -24,11 +23,43 @@ fn input_latency_batch_returns_fixture_to_its_baseline_state() {
 }
 
 #[test]
-fn quick_mode_uses_the_single_reference_resolution() {
-    assert_eq!(benchmark_sizes(Some("--quick")).unwrap(), &[(1280, 720)]);
-    assert_eq!(benchmark_sizes(None).unwrap(), ALL_SIZES);
-    assert!(benchmark_sizes(Some("--invalid")).is_err());
+fn quick_and_p99_can_be_selected_independently() {
+    assert_eq!(Options::parse(["--quick"]).unwrap().sizes(), &[(1280, 720)]);
+    assert_eq!(Options::parse(["--p99"]).unwrap().sizes(), ALL_SIZES);
+    for args in [["--quick", "--p99"], ["--p99", "--quick"]] {
+        let options = Options::parse(args).unwrap();
+        assert_eq!(options.sizes(), QUICK_SIZES);
+        assert!(options.p99);
+    }
+    for args in [
+        ["--quick", "--invalid"],
+        ["--quick", "--quick"],
+        ["--p99", "--p99"],
+    ] {
+        assert!(Options::parse(args).is_err());
+    }
 }
+
+#[test]
+fn p99_appends_separate_nearest_ranks_without_changing_existing_csv() {
+    // At 100 samples nearest-rank p99 is no longer the maximum.
+    let frames: Vec<_> = (1..=100).rev().collect();
+    let inputs: Vec<_> = (101..=200).rev().collect();
+    let header = "width,height,n,p50_us,p95_us,MB_s,input_p50_us,input_p95_us";
+    let row = "101,10,100,50,95,80.0,150,195";
+    for args in [&[][..], &["--quick"][..]] {
+        let options = Options::parse(args).unwrap();
+        assert_eq!(options.header(), header);
+        assert_eq!(options.row(101, 10, &frames, &inputs), row);
+    }
+    let extended = Options::parse(["--p99"]).unwrap();
+    assert_eq!(extended.header(), format!("{header},p99_us,input_p99_us"));
+    assert_eq!(
+        extended.row(101, 10, &frames, &inputs),
+        format!("{row},99,199")
+    );
+}
+
 use browser_engine::BrowserEngine;
 use engine_servo::{Action, Engine};
 use std::time::{Duration, Instant};
@@ -47,18 +78,58 @@ fn input_color(sample: usize) -> [u8; 4] {
     }
 }
 
-fn benchmark_sizes(arg: Option<&str>) -> Result<&'static [(u32, u32)], ()> {
-    match arg {
-        None => Ok(ALL_SIZES),
-        Some("--quick") => Ok(QUICK_SIZES),
-        _ => Err(()),
+#[derive(Default)]
+struct Options {
+    quick: bool,
+    p99: bool,
+}
+
+impl Options {
+    fn parse(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, ()> {
+        let mut options = Self::default();
+        for arg in args {
+            match arg.as_ref() {
+                "--quick" if !options.quick => options.quick = true,
+                "--p99" if !options.p99 => options.p99 = true,
+                _ => return Err(()),
+            }
+        }
+        Ok(options)
+    }
+
+    fn sizes(&self) -> &'static [(u32, u32)] {
+        if self.quick { QUICK_SIZES } else { ALL_SIZES }
+    }
+
+    fn header(&self) -> String {
+        let base = "width,height,n,p50_us,p95_us,MB_s,input_p50_us,input_p95_us";
+        if self.p99 {
+            format!("{base},p99_us,input_p99_us")
+        } else {
+            base.to_owned()
+        }
+    }
+
+    fn row(&self, w: u32, h: u32, frames: &[u128], inputs: &[u128]) -> String {
+        let [p50, p95, p99] = percentiles(frames);
+        let [input_p50, input_p95, input_p99] = percentiles(inputs);
+        let base = format!(
+            "{w},{h},{},{p50},{p95},{:.1},{input_p50},{input_p95}",
+            frames.len(),
+            mbps((w * h * 4) as usize, frames),
+        );
+        if self.p99 {
+            format!("{base},{p99},{input_p99}")
+        } else {
+            base
+        }
     }
 }
 
-fn percentile(samples: &[u128], pct: usize) -> u128 {
+fn percentiles(samples: &[u128]) -> [u128; 3] {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
-    sorted[(sorted.len() * pct).div_ceil(100) - 1]
+    [50, 95, 99].map(|pct| sorted[(sorted.len() * pct).div_ceil(100) - 1])
 }
 
 // Decimal MB/s: bytes divided by microseconds.
@@ -92,8 +163,8 @@ fn input_to_frame_us(engine: &mut Engine, width: u32, height: u32, color: [u8; 4
 }
 
 fn main() {
-    let sizes = benchmark_sizes(std::env::args().nth(1).as_deref())
-        .unwrap_or_else(|()| panic!("usage: readback [--quick]"));
+    let options = Options::parse(std::env::args().skip(1))
+        .unwrap_or_else(|()| panic!("usage: readback [--quick] [--p99]"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     std::thread::spawn(move || {
@@ -104,8 +175,8 @@ fn main() {
     let mut engine = engine_servo::create();
     engine.open_local(port);
     // This latency is synthetic input to a CPU-readable Servo frame, not display latency.
-    println!("width,height,n,p50_us,p95_us,MB_s,input_p50_us,input_p95_us");
-    for &(w, h) in sizes {
+    println!("{}", options.header());
+    for &(w, h) in options.sizes() {
         assert!(engine.resize(w, h, 1.));
         let bytes = (w * h * 4) as usize;
         let mut samples = Vec::new();
@@ -135,15 +206,7 @@ fn main() {
         for sample in 0..INPUT_SAMPLES {
             input_samples.push(input_to_frame_us(&mut engine, w, h, input_color(sample)));
         }
-        println!(
-            "{w},{h},{},{},{},{:.1},{},{}",
-            samples.len(),
-            percentile(&samples, 50),
-            percentile(&samples, 95),
-            mbps(bytes, &samples),
-            percentile(&input_samples, 50),
-            percentile(&input_samples, 95),
-        );
+        println!("{}", options.row(w, h, &samples, &input_samples));
     }
     engine.shutdown();
 }
