@@ -68,6 +68,34 @@ class DesktopLifecycleTest(unittest.TestCase):
                 probe.check_toolbar(0, io.BytesIO(marker), io.BytesIO(b"thread panicked at"), marker)
 
 
+    def test_trace_summary_is_opt_in_and_does_not_replace_lifecycle_checks(self):
+        flag, expected = probe.MODES[0]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {"AETHER_FRAME_TRACE": "already-exported"}):
+                with patch.object(probe, "read_engine", return_value=(41, 79)), patch.object(
+                    probe, "check_engine_exit"
+                ) as engine_exit:
+                    with patch.object(probe.subprocess, "Popen") as popen:
+                        app = popen.return_value
+                        app.wait.return_value = 0
+
+                        def fixture(argv, *, env, stdout, stderr):
+                            self.assertEqual(argv, [Path("/toolbar"), flag])
+                            stdout.write(expected + b"\n")
+                            stderr.write(b"WebContent received 1x1 frame (4 bytes) seq=1\n")
+                            stderr.write(b"WebContent presented seq=1 stage=gpui_next_frame receive_to_callback_us=19\n")
+                            return app
+
+                        popen.side_effect = fixture
+                        common = (Path("/toolbar"), Path("/engine"), Path(directory), flag, expected)
+                        self.assertIsNone(probe.run_once(*common))
+                        self.assertNotIn("AETHER_FRAME_TRACE", popen.call_args.kwargs["env"])
+                        report = probe.run_once(*common, with_frame_trace=True)
+                        self.assertEqual(popen.call_args.kwargs["env"]["AETHER_FRAME_TRACE"], "1")
+                        self.assertEqual((report.callbacks, report.p95_us), (1, 19))
+                        self.assertEqual(engine_exit.call_count, 2)
+                        engine_exit.assert_called_with(41, 79)
+
     def test_timeout_reports_only_its_pid_and_does_not_send_signals(self):
         flag, expected = probe.MODES[0]
         with tempfile.TemporaryDirectory() as directory:
