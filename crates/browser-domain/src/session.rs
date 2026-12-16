@@ -3,7 +3,18 @@
 
 use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
+
+/// One in-process preparation for a particular tab opening and engine.
+/// Keep it with the asynchronous work. Drop it to abandon that preparation.
+#[derive(Debug)]
+pub struct LazyBindingRequest {
+    window: WindowId,
+    tab: TabId,
+    epoch: EngineEpoch,
+    opening: Arc<()>,
+    key: Arc<()>,
+}
 
 /// An owned snapshot of one profile's open windows.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,8 +169,8 @@ impl ProfileLayout {
 
     /// Recheck the snapshot's initial selection against a live model and its
     /// registry. Omit closed, background, reassigned and already bound tabs.
-    /// No views are created or reserved. Use [`Self::bind_lazy_candidate`]
-    /// to recheck the selected pair after any asynchronous work.
+    /// No views are created or reserved. Call [`Self::begin_lazy_binding`]
+    /// before scheduling any asynchronous work for a selected pair.
     pub fn lazy_candidates<'a>(
         &'a self,
         state: &'a BrowserState,
@@ -180,32 +191,61 @@ impl ProfileLayout {
         .then_some(tab)
     }
 
-    /// Recheck and register a prepared view in one synchronous operation.
-    /// Pass the original pair from [`Self::lazy_candidates`] and the engine
-    /// epoch captured when starting the work, not the current selection/epoch.
-    ///
-    /// A replaced engine or mismatched selection returns [`RegistryError::Stale`].
-    /// Existing mappings and requests are never replaced. The host still owns
-    /// request cancellation and disposal of a rejected view.
+    fn selected_opening(
+        &self,
+        state: &BrowserState,
+        window: WindowId,
+        tab: TabId,
+    ) -> Result<Arc<()>, RegistryError> {
+        let index = self
+            .windows
+            .binary_search_by_key(&window, |saved| saved.id)
+            .map_err(|_| RegistryError::Stale)?;
+        if self.current_selection(state, &self.windows[index]) != Some(tab) {
+            return Err(RegistryError::Stale);
+        }
+        Ok(state.tab(tab).ok_or(RegistryError::Stale)?.opening.clone())
+    }
+
+    /// Start a preparation for a pair returned by [`Self::lazy_candidates`].
+    /// Only a successful start supersedes the prior request for that window.
+    pub fn begin_lazy_binding(
+        &self,
+        state: &BrowserState,
+        registry: &mut Registry,
+        (window, tab): (WindowId, TabId),
+    ) -> Result<LazyBindingRequest, RegistryError> {
+        let opening = self.selected_opening(state, window, tab)?;
+        let key = registry.begin_lazy(window, tab)?;
+        Ok(LazyBindingRequest {
+            window,
+            tab,
+            epoch: registry.engine_epoch(),
+            opening,
+            key,
+        })
+    }
+
+    /// Register the prepared view only if the request, opening, selection
+    /// and engine are still current. A successful bind consumes the request
+    /// even if that view is subsequently detached. Errors leave the registry
+    /// unchanged; the host remains responsible for disposing of rejected views.
     pub fn bind_lazy_candidate(
         &self,
         state: &BrowserState,
         registry: &mut Registry,
-        epoch: EngineEpoch,
-        candidate: (WindowId, TabId),
+        request: &LazyBindingRequest,
         view: ViewId,
     ) -> Result<Binding, RegistryError> {
-        let (window_id, tab_id) = candidate;
-        if registry.engine_epoch() != epoch {
+        if registry.engine_epoch() != request.epoch
+            || !registry.is_current_lazy(request.window, &request.key)
+            || !Arc::ptr_eq(
+                &request.opening,
+                &self.selected_opening(state, request.window, request.tab)?,
+            )
+        {
             return Err(RegistryError::Stale);
         }
-        let index = self
-            .windows
-            .binary_search_by_key(&window_id, |saved| saved.id)
-            .map_err(|_| RegistryError::Stale)?;
-        if self.current_selection(state, &self.windows[index]) != Some(tab_id) {
-            return Err(RegistryError::Stale);
-        }
-        registry.bind(state, window_id, tab_id, view)
+        registry.bind(state, request.window, request.tab, view)
     }
 }
