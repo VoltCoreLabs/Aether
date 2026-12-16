@@ -8,8 +8,8 @@ mod retained_tab;
 mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
-use aether::omnibox::{self, Intent};
-use aether::theme::Theme;
+use aether::omnibox::{self, EditKey, Editor, Intent};
+use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
@@ -57,7 +57,7 @@ struct StartPage {
     address_focus: FocusHandle,
     zoom_focus: FocusHandle,
     address: String,
-    address_input: String,
+    address_input: Editor,
     local_origin: Option<url::Url>,
     page_title: String,
     title_changed: bool,
@@ -190,11 +190,11 @@ fn is_reload_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
     primary && key.key.eq_ignore_ascii_case("r")
 }
 
-fn confirm_address(current: &mut String, draft: &mut String, url: &url::Url) {
+fn confirm_address(current: &mut String, draft: &mut Editor, url: &url::Url) {
     // Servo also reports the current URL after reloading the same page.
     if current.as_str() != url.as_str() {
         *current = url.to_string();
-        draft.clear();
+        draft.cancel();
     }
 }
 
@@ -207,14 +207,14 @@ enum AddressQueueError {
 fn enqueue_address(
     input: Option<&std::sync::mpsc::SyncSender<Control>>,
     url: &url::Url,
-    draft: &mut String,
+    draft: &mut Editor,
 ) -> Result<(), AddressQueueError> {
     use std::sync::mpsc::TrySendError;
 
     let input = input.ok_or(AddressQueueError::Disconnected)?;
     match input.try_send(Control::Navigate(url.to_string())) {
         Ok(()) => {
-            draft.clear();
+            draft.cancel();
             Ok(())
         }
         Err(TrySendError::Full(_)) => Err(AddressQueueError::Busy),
@@ -300,7 +300,7 @@ impl Render for StartPage {
                 } else if is_address_shortcut(&event.keystroke, gpui::Modifiers::secondary_key(cx))
                 {
                     cx.stop_propagation();
-                    this.address_input.clear();
+                    this.address_input.select_all();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
                 } else if let Some(step) = page_zoom_step(&event.keystroke) {
@@ -343,6 +343,7 @@ impl Render for StartPage {
                             .id("address")
                             .role(gpui::Role::TextInput)
                             .aria_label("Адресная строка")
+                            .aria_placeholder("Введите адрес")
                             .aria_value(self.address_value().to_owned())
                             .flex_1()
                             .min_w_0()
@@ -367,48 +368,13 @@ impl Render for StartPage {
                                     window.focus(&this.address_focus, cx);
                                 }),
                             )
-                            .on_key_down(cx.listener(
-                                |this, event: &gpui::KeyDownEvent, window, cx| {
-                                    let key = &event.keystroke;
-                                    if key.modifiers.control
-                                        || key.modifiers.platform
-                                        || key.modifiers.alt
-                                    {
-                                        return;
-                                    }
-                                    match key.key.as_str() {
-                                        "escape" if !this.closed && this.frame.is_some() => {
-                                            this.address_input.clear();
-                                            window.focus(&this.focus, cx);
-                                            cx.notify();
-                                        }
-                                        "enter" => this.submit_address(cx),
-                                        "backspace" => {
-                                            this.address_input.pop();
-                                            cx.notify();
-                                        }
-                                        "space" => {
-                                            this.address_input.push(' ');
-                                            cx.notify();
-                                        }
-                                        _ => {
-                                            if let Some(chars) = &key.key_char {
-                                                this.address_input.push_str(chars);
-                                                cx.notify();
-                                            }
-                                        }
-                                    }
-                                },
-                            ))
+                            .on_key_down(cx.listener(Self::edit_address))
                             .when(self.loading, |field| {
                                 field.child(toolbar::loading_indicator(colors))
                             })
-                            .child(div().flex_1().min_w_0().truncate().child(
-                                match self.address_value() {
-                                    "" => "Введите адрес".to_owned(),
-                                    value => value.to_owned(),
-                                },
-                            )),
+                            .child(
+                                self.address_text(self.address_focus.is_focused(window), colors),
+                            ),
                     )
                     .when(self.can_change_zoom() && self.page_zoom != 100, |row| {
                         row.child(toolbar::zoom_reset(
@@ -638,7 +604,131 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
 
 impl StartPage {
     fn address_value(&self) -> &str {
-        omnibox::field_value(&self.address, &self.address_input)
+        self.address_input.value(&self.address)
+    }
+
+    fn address_text(&self, focused: bool, colors: Palette) -> gpui::AnyElement {
+        let value = self.address_value();
+        let placeholder = value.is_empty();
+        let text = if placeholder {
+            "Введите адрес"
+        } else {
+            value
+        }
+        .to_owned();
+        if !focused {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(placeholder, |label| label.text_color(rgb(colors.secondary)))
+                .child(text)
+                .into_any_element();
+        }
+
+        let selection = self.address_input.selection(&self.address);
+        gpui::canvas(
+            move |_, window, _| {
+                let style = window.text_style();
+                let mut run = style.to_run(text.len());
+                if placeholder {
+                    run.color = rgb(colors.secondary).into();
+                }
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                window
+                    .text_system()
+                    .shape_line(text.into(), font_size, &[run], None)
+            },
+            move |bounds, line, window, cx| {
+                let caret = line.x_for_index(selection.end);
+                let scroll = (caret + px(2.) - bounds.size.width).max(px(0.));
+                let origin = bounds.origin - gpui::point(scroll, px(0.));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    let x = origin.x + caret;
+                    if !selection.is_empty() {
+                        let start = origin.x + line.x_for_index(selection.start);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                gpui::point(start.min(x), bounds.top()),
+                                size((x - start).abs(), bounds.size.height),
+                            ),
+                            rgb(colors.active),
+                        ));
+                    }
+                    let _ = line.paint(
+                        origin,
+                        bounds.size.height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    if selection.is_empty() {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                gpui::point(x, bounds.top() + px(2.)),
+                                size(px(2.), px(16.)),
+                            ),
+                            rgb(colors.accent),
+                        ));
+                    }
+                });
+            },
+        )
+        .flex_1()
+        .min_w_0()
+        .h(px(20.))
+        .into_any_element()
+    }
+
+    fn edit_address(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        if !self.address_focus.is_focused(window)
+            || (key.modifiers.modified() && key.modifiers != gpui::Modifiers::shift())
+        {
+            return;
+        }
+
+        let edit = match (key.key.as_str(), key.modifiers.shift) {
+            ("left", false) => Some(EditKey::Left),
+            ("right", false) => Some(EditKey::Right),
+            ("home", false) => Some(EditKey::Home),
+            ("end", false) => Some(EditKey::End),
+            ("backspace", false) => Some(EditKey::Backspace),
+            ("delete", false) => Some(EditKey::Delete),
+            _ => None,
+        };
+        if let Some(edit) = edit {
+            self.address_input.edit(&self.address, edit);
+        } else {
+            match (key.key.as_str(), key.modifiers.shift) {
+                ("escape", false) => {
+                    self.address_input.cancel();
+                    if !self.closed && self.frame.is_some() {
+                        window.focus(&self.focus, cx);
+                    }
+                }
+                ("enter", false) => {
+                    if !event.is_held {
+                        self.submit_address(cx);
+                    }
+                }
+                ("space", _) => self.address_input.insert(&self.address, " "),
+                _ => match &key.key_char {
+                    Some(text) if !text.chars().any(char::is_control) => {
+                        self.address_input.insert(&self.address, text);
+                    }
+                    _ => return,
+                },
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn send(&self, c: Control) {
@@ -769,7 +859,7 @@ impl StartPage {
         };
 
         // This is a new local start page, not a replay into the new process.
-        self.address_input.clear();
+        self.address_input.cancel();
         self.requested_zoom = 100;
         self.page_zoom = 100;
         self.status = "Запускаем Servo…".into();
@@ -834,7 +924,7 @@ impl StartPage {
             address_focus: cx.focus_handle().tab_stop(true),
             zoom_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
-            address_input: String::new(),
+            address_input: Editor::default(),
             local_origin: None,
             page_title: String::new(),
             title_changed: true,
@@ -1135,7 +1225,8 @@ mod navigation_tests {
         let start = url::Url::parse("http://127.0.0.1:8080/").unwrap();
         let about = start.join("about").unwrap();
         let mut current = start.to_string();
-        let mut draft = about.to_string();
+        let mut draft = Editor::default();
+        draft.insert("", about.as_str());
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
 
         assert_eq!(enqueue_address(Some(&sender), &about, &mut draft), Ok(()));
@@ -1143,7 +1234,7 @@ mod navigation_tests {
             receiver.try_recv().unwrap(),
             Control::Navigate(about.to_string())
         );
-        assert!(draft.is_empty());
+        assert_eq!(draft.value(&current), start.as_str());
         assert_eq!(current, start.as_str());
 
         confirm_address(&mut current, &mut draft, &about);
@@ -1153,7 +1244,8 @@ mod navigation_tests {
     #[test]
     fn address_submission_retains_a_draft_if_the_queue_rejects_it() {
         let about = url::Url::parse("http://127.0.0.1:8080/about").unwrap();
-        let mut draft = about.to_string();
+        let mut draft = Editor::default();
+        draft.insert("", about.as_str());
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         sender.try_send(Control::Reload).unwrap();
 
@@ -1161,7 +1253,7 @@ mod navigation_tests {
             enqueue_address(Some(&sender), &about, &mut draft),
             Err(AddressQueueError::Busy)
         );
-        assert_eq!(draft, about.as_str());
+        assert_eq!(draft.value(""), about.as_str());
         assert_eq!(receiver.try_recv().unwrap(), Control::Reload);
 
         drop(receiver);
@@ -1170,7 +1262,7 @@ mod navigation_tests {
                 enqueue_address(sender, &about, &mut draft),
                 Err(AddressQueueError::Disconnected)
             );
-            assert_eq!(draft, about.as_str());
+            assert_eq!(draft.value(""), about.as_str());
         }
     }
 
@@ -1261,15 +1353,16 @@ mod reload_shortcut_tests {
         let start = url::Url::parse("http://127.0.0.1:8000/").unwrap();
         let about = start.join("about").unwrap();
         let mut current = start.to_string();
-        let mut draft = String::from("unfinished text");
+        let mut draft = Editor::default();
+        draft.insert("", "unfinished text");
 
         confirm_address(&mut current, &mut draft, &start);
         assert_eq!(current, start.as_str());
-        assert_eq!(draft, "unfinished text");
+        assert_eq!(draft.value(&current), "unfinished text");
 
         confirm_address(&mut current, &mut draft, &about);
         assert_eq!(current, about.as_str());
-        assert!(draft.is_empty());
+        assert_eq!(draft.value(&current), about.as_str());
     }
 
     #[test]
