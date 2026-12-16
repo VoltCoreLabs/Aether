@@ -1,0 +1,133 @@
+//! One loopback listener per engine-host session, owned until Servo shuts down.
+use crate::local_pages;
+use std::io::{self, Read};
+use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+pub(super) struct PageServer {
+    listener: TcpListener,
+    stopping: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PageServer {
+    pub(super) fn start(theme: Option<String>) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        // Keep the address bound until join, even if a final pending request
+        // lets the worker observe the stop flag before we wake accept.
+        let requests = listener.try_clone()?;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
+        let worker = thread::Builder::new()
+            .name("aether-pages".into())
+            .spawn(move || {
+                for connection in requests.incoming() {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // One disconnected client must not stop subsequent local pages.
+                    if let Ok(stream) = connection {
+                        let _ = respond(stream, theme.as_deref());
+                    }
+                }
+            })?;
+        Ok(Self {
+            listener,
+            stopping,
+            worker: Some(worker),
+        })
+    }
+
+    pub(super) fn port(&self) -> NonZeroU16 {
+        NonZeroU16::new(self.listener.local_addr().expect("bound listener").port())
+            .expect("nonzero port")
+    }
+
+    pub(super) fn shutdown(mut self) -> io::Result<()> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        self.stopping.store(true, Ordering::Release);
+        if !worker.is_finished() {
+            // Wake the blocking accept without polling or reserving an HTTP route.
+            TcpStream::connect_timeout(&self.listener.local_addr()?, IO_TIMEOUT)?;
+        }
+        self.worker
+            .take()
+            .expect("server worker")
+            .join()
+            .map_err(|_| io::Error::other("page server thread panicked"))
+    }
+}
+
+impl Drop for PageServer {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("Could not stop the page server: {error}");
+        }
+    }
+}
+
+fn respond(mut stream: TcpStream, theme: Option<&str>) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut request = [0; 8192];
+    let count = stream.read(&mut request)?;
+    let path = std::str::from_utf8(&request[..count])
+        .ok()
+        .and_then(|request| request.split_whitespace().nth(1))
+        .unwrap_or("/");
+    local_pages::respond(&mut stream, path, theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn dropping_the_server_releases_its_loopback_listener() {
+        let server = PageServer::start(None).unwrap();
+        let address = server.listener.local_addr().unwrap();
+        assert!(address.ip().is_loopback());
+        assert_eq!(address.port(), server.port().get());
+        drop(server);
+        assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
+    }
+
+    #[test]
+    fn local_pages_work_until_orderly_shutdown() {
+        let server = PageServer::start(Some("dark".into())).unwrap();
+        let address = server.listener.local_addr().unwrap();
+        for (path, status, title) in [
+            ("/", "200 OK", "Aether"),
+            ("/about", "200 OK", "О проекте — Aether"),
+            ("/missing", "404 Not Found", "Страница не найдена"),
+        ] {
+            let mut socket = TcpStream::connect_timeout(&address, LIMIT).unwrap();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            socket.set_write_timeout(Some(LIMIT)).unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            socket.write_all(request.as_bytes()).unwrap();
+            let mut body = String::new();
+            socket.read_to_string(&mut body).unwrap();
+            assert!(body.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+            assert!(body.contains(&format!("<title>{title}</title>")));
+            assert!(body.contains(r#"<style media="all">"#));
+        }
+        server.shutdown().unwrap();
+        assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
+    }
+}

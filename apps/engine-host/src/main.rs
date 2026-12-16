@@ -1,11 +1,11 @@
 mod local_pages;
+mod page_server;
 
 use browser_engine::BrowserEngine;
 use engine_servo::Action;
 use render_bridge::control::Control;
 use std::{
-    io::{self, Read, Write},
-    net::TcpListener,
+    io::{self, Write},
     sync::mpsc,
     time::Duration,
 };
@@ -20,20 +20,9 @@ fn main() {
 }
 
 fn stream() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local start page");
-    let port = listener.local_addr().unwrap().port().try_into().unwrap();
-    let theme = std::env::var("AETHER_THEME").ok();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = [0; 8192];
-            let count = stream.read(&mut request).unwrap_or(0);
-            let path = std::str::from_utf8(&request[..count])
-                .ok()
-                .and_then(|request| request.split_whitespace().nth(1))
-                .unwrap_or("/");
-            let _ = local_pages::respond(&mut stream, path, theme.as_deref());
-        }
-    });
+    let pages = page_server::PageServer::start(std::env::var("AETHER_THEME").ok())
+        .expect("start local page server");
+    let port = pages.port();
 
     let mut engine = engine_servo::create();
     engine.open_local(port);
@@ -125,6 +114,7 @@ fn stream() {
         }
     }
     engine.shutdown();
+    pages.shutdown().expect("stop local page server");
 }
 
 fn write_packet(tag: u8, payload: &[u8]) -> io::Result<()> {
