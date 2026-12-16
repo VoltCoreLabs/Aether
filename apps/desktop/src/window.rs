@@ -26,6 +26,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use toolbar::Action;
 
+#[path = "density.rs"]
+mod density;
+
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
 #[derive(IntoElement)]
@@ -56,6 +59,7 @@ struct StartPage {
     page_title: String,
     title_changed: bool,
     viewport: Viewport,
+    toolbar_density: density::ToolbarDensity,
     loading: bool,
     requested_zoom: u16,
     page_zoom: u16,
@@ -234,6 +238,7 @@ impl Render for StartPage {
                 }
             });
         }
+        let toolbar = self.toolbar_density.metrics();
         div()
             .id("browser")
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
@@ -289,15 +294,15 @@ impl Render for StartPage {
                     .role(gpui::Role::Toolbar)
                     .aria_label("Навигация")
                     .w_full()
-                    .h(px(52.))
+                    .h(px(toolbar.height))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
                     .px(px(8.))
-                    .child(Action::Back.navigation_button(self.closed, colors, cx))
-                    .child(Action::Forward.navigation_button(self.closed, colors, cx))
-                    .child(Action::Reload.navigation_button(self.closed, colors, cx))
+                    .child(Action::Back.navigation_button(self.closed, toolbar, colors, cx))
+                    .child(Action::Forward.navigation_button(self.closed, toolbar, colors, cx))
+                    .child(Action::Reload.navigation_button(self.closed, toolbar, colors, cx))
                     .child(
                         div()
                             .id("address")
@@ -312,8 +317,8 @@ impl Render for StartPage {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .px(px(12.))
-                            .py(px(8.))
-                            .h(px(40.))
+                            .py(px(toolbar.address_padding_y))
+                            .h(px(toolbar.address_height))
                             .rounded(px(12.))
                             .border_1()
                             .border_color(rgb(colors.border))
@@ -384,7 +389,7 @@ impl Render for StartPage {
                         } else {
                             Action::Close
                         }
-                        .button(colors, cx),
+                        .button(toolbar, colors, cx),
                     ),
             )
             .when(!self.status.is_empty(), |root| {
@@ -748,6 +753,9 @@ impl StartPage {
             page_title: String::new(),
             title_changed: true,
             viewport: Viewport::from_preference(std::env::var("AETHER_VIEWPORT").ok().as_deref()),
+            toolbar_density: density::ToolbarDensity::from_preference(
+                std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
+            ),
             loading: false,
             requested_zoom: 100,
             page_zoom: 100,

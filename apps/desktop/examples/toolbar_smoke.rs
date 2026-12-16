@@ -136,20 +136,27 @@ impl KeyboardProbe {
                     _ => px(8.),
                 }
             };
+            let toolbar = match std::env::var("AETHER_TOOLBAR_DENSITY").as_deref() {
+                Ok("compact") => px(44.),
+                Ok("airy") => px(60.),
+                _ => px(52.),
+            };
             if viewport.origin.x != inset
                 || (viewport.origin.x + viewport.size.width + inset - window_size.width).abs()
                     > px(1.)
-                || viewport.origin.y != px(52.) + inset
+                || viewport.origin.y != toolbar + inset
                 || (viewport.origin.y + viewport.size.height + inset - window_size.height).abs()
                     > px(1.)
             {
                 eprintln!(
-                    "Unexpected WebContent bounds: {viewport:?}, window={window_size:?}, inset={inset:?}"
+                    "Unexpected WebContent bounds: {viewport:?}, window={window_size:?}, inset={inset:?}, toolbar={toolbar:?}"
                 );
                 window.remove_window();
                 return;
             }
-            println!("Aether: viewport={viewport:?}, window={window_size:?}, inset={inset:?}");
+            println!(
+                "Aether: viewport={viewport:?}, window={window_size:?}, inset={inset:?}, toolbar={toolbar:?}"
+            );
         }
         if self.close_after_frame {
             self.passed.set(true);

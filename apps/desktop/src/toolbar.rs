@@ -1,6 +1,6 @@
 //! Navigation controls for the native GPUI window.
 
-use super::StartPage;
+use super::{StartPage, density::ToolbarMetrics};
 use aether::theme::Palette;
 use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
@@ -55,21 +55,21 @@ impl Action {
         }
     }
 
-    fn icon(self, color: u32) -> gpui::Stateful<gpui::Div> {
+    fn icon(self, color: u32, metrics: ToolbarMetrics) -> gpui::Stateful<gpui::Div> {
         div()
             .id(self.id())
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(36.))
+            .size(px(metrics.button))
             .rounded(px(10.))
             .border_2()
             .border_color(gpui::transparent_black())
             .child(
                 svg()
                     .data(self.bytes())
-                    .size(px(18.))
+                    .size(px(metrics.icon))
                     .text_color(rgb(color)),
             )
     }
@@ -77,27 +77,29 @@ impl Action {
     pub(super) fn navigation_button(
         self,
         closed: bool,
+        metrics: ToolbarMetrics,
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
         if let Some(hint) = self.inactive_hint(closed) {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
-                .icon(colors.secondary)
+                .icon(colors.secondary, metrics)
                 .role(Role::Image)
                 .aria_label(hint)
                 .cursor_not_allowed()
                 .tooltip(move |_, cx| cx.new(|_| Hint(hint, colors)).into());
         }
-        self.button(colors, cx)
+        self.button(metrics, colors, cx)
     }
 
     pub(super) fn button(
         self,
+        metrics: ToolbarMetrics,
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.icon(colors.text)
+        self.icon(colors.text, metrics)
             .role(Role::Button)
             .aria_label(self.label())
             .focusable()
