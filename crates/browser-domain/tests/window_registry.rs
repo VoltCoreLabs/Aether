@@ -162,3 +162,56 @@ fn open_and_unknown_windows_cannot_discard_a_live_binding() {
     }
     assert!(registry.complete(pending));
 }
+
+#[test]
+fn closing_a_window_without_views_retires_only_its_pending_opening() {
+    let (mut state, first, second) = setup();
+    let mut registry = Registry::default();
+    let first_layout = state.profile_layout(ProfileId::new(1).unwrap()).unwrap();
+    let second_layout = state.profile_layout(ProfileId::new(2).unwrap()).unwrap();
+    let pending = first_layout
+        .begin_lazy_binding(&state, &mut registry, (first, tab(2)))
+        .unwrap();
+    let other = second_layout
+        .begin_lazy_binding(&state, &mut registry, (second, tab(3)))
+        .unwrap();
+
+    let selection_at_start = state.clone();
+    state.dispatch(CloseWindow { window_id: first }).unwrap();
+    for _ in 0..2 {
+        assert_eq!(registry.detach_closed_window(&state, first), Ok(vec![]));
+    }
+    // Even the immutable selection from the start of preparation no longer
+    // suffices: the registry itself has retired this request.
+    assert_eq!(
+        first_layout.bind_lazy_candidate(&selection_at_start, &mut registry, &pending, view(1)),
+        Err(RegistryError::Stale)
+    );
+    assert!(registry.lookup(view(1)).is_none());
+    let bound = second_layout
+        .bind_lazy_candidate(&state, &mut registry, &other, view(1))
+        .unwrap();
+    assert_eq!(bound.tab(), tab(3));
+    assert_eq!(registry.for_tab(tab(3)), Some(bound));
+}
+
+#[test]
+fn rejected_window_cleanup_preserves_a_pending_opening() {
+    let (state, first, _) = setup();
+    let mut registry = Registry::default();
+    let layout = state.profile_layout(ProfileId::new(1).unwrap()).unwrap();
+    let pending = layout
+        .begin_lazy_binding(&state, &mut registry, (first, tab(2)))
+        .unwrap();
+    for id in [first, WindowId::new(42).unwrap()] {
+        assert_eq!(
+            registry.detach_closed_window(&state, id),
+            Err(RegistryError::Stale)
+        );
+    }
+    let bound = layout
+        .bind_lazy_candidate(&state, &mut registry, &pending, view(2))
+        .unwrap();
+    assert_eq!(bound.tab(), tab(2));
+    assert_eq!(registry.lookup(view(2)), Some(bound));
+}
