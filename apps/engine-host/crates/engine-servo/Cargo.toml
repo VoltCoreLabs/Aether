@@ -4,6 +4,13 @@ version = "0.1.0-dev"
 edition = "2024"
 publish = false
 
+[features]
+local-views = []
+
+[[example]]
+name = "local_views"
+required-features = ["local-views"]
+
 [lints.rust]
 unsafe_code = "forbid"
 [dependencies]
