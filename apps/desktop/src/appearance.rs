@@ -98,7 +98,7 @@ impl ToolbarAppearance {
                     .flex_none()
                     .items_center()
                     .gap(px(4.))
-                    .min_h(px(32.))
+                    .min_h(px(40.))
                     .px(px(8.))
                     .rounded(px(10.))
                     .border_2()
@@ -114,7 +114,12 @@ impl ToolbarAppearance {
                             Self::close(page, window, cx);
                         }
                     }))
-                    .child(div().w(px(10.)).child(if selected { "✓" } else { "" }))
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded(px(4.))
+                            .when(selected, |dot| dot.bg(rgb(colors.text))),
+                    )
                     .child(label)
             })
             .collect();
@@ -131,7 +136,7 @@ impl ToolbarAppearance {
             .p(px(8.))
             .gap(px(4.))
             .text_size(px(13.))
-            .rounded(px(12.))
+            .rounded(px(16.))
             .border_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.surface))
@@ -171,7 +176,7 @@ mod tests {
     };
     use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 
-    fn send(key: &str, window: &mut Window, cx: &mut App) {
+    fn send(key: &'static str, window: &mut Window, cx: &mut App) {
         let keystroke = Keystroke::parse(key).unwrap();
         window.dispatch_keystroke(keystroke.clone(), cx);
         window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);

@@ -26,10 +26,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use toolbar::Action;
 
-#[path = "density.rs"]
-mod density;
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "density.rs"]
+mod density;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
