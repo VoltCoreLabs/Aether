@@ -135,9 +135,20 @@ impl BrowserWindow {
 pub struct Tab {
     id: TabId,
     window_id: WindowId,
+    // Address identity distinguishes two openings, not their replayable
+    // metadata. Cloning the state keeps existing openings intact.
+    opening: std::sync::Arc<()>,
 }
 
 impl Tab {
+    fn opened(id: TabId, window_id: WindowId) -> Self {
+        Self {
+            id,
+            window_id,
+            opening: std::sync::Arc::new(()),
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }
@@ -650,7 +661,7 @@ impl BrowserState {
                 window.tabs.push(id);
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
-                self.tabs.insert(id, Tab { id, window_id });
+                self.tabs.insert(id, Tab::opened(id, window_id));
                 // Advance only after validation, including explicit opens and replay.
                 self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
@@ -684,13 +695,7 @@ impl BrowserState {
                 window.closed.retain(|closed| *closed != tab_id);
                 window.tabs.push(tab_id);
                 window.mru.push(tab_id);
-                self.tabs.insert(
-                    tab_id,
-                    Tab {
-                        id: tab_id,
-                        window_id,
-                    },
-                );
+                self.tabs.insert(tab_id, Tab::opened(tab_id, window_id));
             }
             BrowserEvent::TabActivated { window_id, tab_id } => {
                 let window = self

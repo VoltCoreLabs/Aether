@@ -3,7 +3,10 @@ use super::{BrowserState, TabId, WindowId};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 id_type!(ViewId);
@@ -70,6 +73,9 @@ pub struct Registry {
     owner: RegistryId,
     by_tab: HashMap<TabId, Binding>,
     by_view: HashMap<ViewId, Binding>,
+    // One current preparation per window. Dropping its token abandons the
+    // work without retaining a window, tab or host resource in the registry.
+    lazy: HashMap<WindowId, (TabId, Weak<()>)>,
     pending: HashMap<TabId, Navigation>,
     sequence: u64,
     epoch: u64,
@@ -98,7 +104,28 @@ impl Registry {
         self.by_tab.clear();
         self.by_view.clear();
         self.pending.clear();
+        self.lazy.clear();
         Ok(true)
+    }
+
+    pub(super) fn begin_lazy(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+    ) -> Result<Arc<()>, RegistryError> {
+        if self.for_tab(tab).is_some() {
+            return Err(RegistryError::Occupied);
+        }
+        self.lazy.retain(|_, (_, key)| key.strong_count() > 0);
+        let key = Arc::new(());
+        self.lazy.insert(window, (tab, Arc::downgrade(&key)));
+        Ok(key)
+    }
+
+    pub(super) fn is_current_lazy(&self, window: WindowId, key: &Arc<()>) -> bool {
+        self.lazy
+            .get(&window)
+            .is_some_and(|(_, current)| current.ptr_eq(&Arc::downgrade(key)))
     }
 
     pub fn bind(
@@ -123,6 +150,14 @@ impl Registry {
         };
         self.by_tab.insert(tab, binding);
         self.by_view.insert(view, binding);
+        // Consume only on success, including an ordinary bind of this tab.
+        if self
+            .lazy
+            .get(&owner)
+            .is_some_and(|(requested, _)| *requested == tab)
+        {
+            self.lazy.remove(&owner);
+        }
         Ok(binding)
     }
     pub fn lookup(&self, view: ViewId) -> Option<Binding> {
