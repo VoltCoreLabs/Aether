@@ -753,6 +753,21 @@ root, fixture check и input example прошли. Физические дейс
 
 Тесты evidence.py воспроизвели ложное распознавание смены кадра и фиксированный порог 320×180. После исправления прошли три теста и два запуска Servo с разными PNG и Clean shutdown. fmt, clippy, build, test обоих workspace прошли.
 
+## 2026-12-16 · P07.4 · IN_PROGRESS — локальная проверка WAV metadata
+
+В `apps/engine-host`: `cargo run --locked -p engine-servo --example media_capabilities`.
+Встроенный data-документ проверяет только синтетический моно PCM WAV
+(100 мс, 8 кГц, 16 бит, тишина). Элемент остаётся paused, загрузка ограничена
+metadata; нет воспроизведения, HTTP-запросов и новых зависимостей.
+
+- Linux x86_64, два запуска: `canPlayType("audio/wav")` вернул пустую строку;
+  за 8 с не поступили ни metadata, ни завершившая запрос ошибка. WAV в этом
+  режиме не подтверждён. В locked-графе default-сборки есть
+  `servo-media-dummy`, нет feature `media-gstreamer`.
+- Прошли fmt, сборка, строгий Clippy и unit формата WAV/тишины (1/1).
+  Это проверка заявленной поддержки и metadata, не воспроизведения,
+  устройств, других форматов или Windows/macOS.
+
 ## P01.6 · Локальная проверка
 
 Windows: из временной папки с одной копией fixture.exe получены Load(Complete), два разных PNG 320×180 и Clean shutdown; PNG повторно открыты через System.Drawing.
