@@ -197,6 +197,15 @@ pub enum BrowserCommand {
     CloseWindow {
         window_id: WindowId,
     },
+    /// Move the exact nonempty selection from [`BrowserWindow::tab_range`]
+    /// before a tab in its own window, or to the end with `None`. The IDs
+    /// must still be contiguous in strip order. An anchor inside the selected
+    /// range leaves the order unchanged.
+    MoveTabRange {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+        before: Option<TabId>,
+    },
     /// Move a tab before another in its window, or to the end with `None`.
     /// Moving a tab before itself leaves the order unchanged.
     MoveTab {
@@ -302,6 +311,12 @@ pub enum BrowserEvent {
     WindowClosed {
         window_id: WindowId,
     },
+    /// The original IDs, not just endpoints: replay cannot pick up new neighbors.
+    TabRangeMoved {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+        before: Option<TabId>,
+    },
     /// A strip-order change, independent of activation history.
     TabMoved {
         window_id: WindowId,
@@ -390,6 +405,7 @@ pub enum BrowserError {
     TabNotFound,
     TabNotInWindow,
     TabNotRecentlyClosed,
+    InvalidTabRange,
     DuplicateFolderId,
     FolderNotFound,
     FolderWorkspaceMismatch,
@@ -495,6 +511,15 @@ impl BrowserState {
                 workspace_id,
             },
             BrowserCommand::CloseWindow { window_id } => BrowserEvent::WindowClosed { window_id },
+            BrowserCommand::MoveTabRange {
+                window_id,
+                tabs,
+                before,
+            } => BrowserEvent::TabRangeMoved {
+                window_id,
+                tabs,
+                before,
+            },
             BrowserCommand::MoveTab {
                 window_id,
                 tab_id,
@@ -649,33 +674,16 @@ impl BrowserState {
                 }
                 workspace.name = normalized_name(name)?;
             }
+            BrowserEvent::TabRangeMoved {
+                window_id,
+                tabs,
+                before,
+            } => self.move_tab_range(window_id, &tabs, before)?,
             BrowserEvent::TabMoved {
                 window_id,
                 tab_id,
                 before,
-            } => {
-                let window = self
-                    .windows
-                    .get_mut(&window_id)
-                    .ok_or(BrowserError::WindowNotFound)?;
-                let position = |id| {
-                    if !self.tabs.contains_key(&id) {
-                        return Err(BrowserError::TabNotFound);
-                    }
-                    window
-                        .tabs
-                        .iter()
-                        .position(|&candidate| candidate == id)
-                        .ok_or(BrowserError::TabNotInWindow)
-                };
-                let from = position(tab_id)?;
-                let to = match before {
-                    Some(anchor) => position(anchor)?,
-                    None => window.tabs.len(),
-                };
-
-                move_before(&mut window.tabs, from, to);
-            }
+            } => self.move_tab_range(window_id, &[tab_id], before)?,
             BrowserEvent::WorkspaceMoved {
                 profile_id,
                 workspace_id,
@@ -874,6 +882,47 @@ impl BrowserState {
                 }
                 window.split = split;
             }
+        }
+        Ok(())
+    }
+
+    fn move_tab_range(
+        &mut self,
+        window_id: WindowId,
+        tabs: &[TabId],
+        before: Option<TabId>,
+    ) -> Result<(), BrowserError> {
+        let window = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(BrowserError::WindowNotFound)?;
+        let position = |id| {
+            if !self.tabs.contains_key(&id) {
+                return Err(BrowserError::TabNotFound);
+            }
+            window
+                .tabs
+                .iter()
+                .position(|&candidate| candidate == id)
+                .ok_or(BrowserError::TabNotInWindow)
+        };
+        let first = *tabs.first().ok_or(BrowserError::InvalidTabRange)?;
+        let start = position(first)?;
+        if !window.tabs[start..].starts_with(tabs) {
+            return Err(BrowserError::InvalidTabRange);
+        }
+        let end = start + tabs.len();
+        let to = before
+            .map(position)
+            .transpose()?
+            .unwrap_or(window.tabs.len());
+
+        // Rotate only the affected strip segment. An internal anchor, or the
+        // tab immediately following the selection, already needs no movement.
+        if to < start {
+            window.tabs[to..end].rotate_right(tabs.len());
+        } else if to > end {
+            window.tabs[start..to].rotate_left(tabs.len());
         }
         Ok(())
     }
