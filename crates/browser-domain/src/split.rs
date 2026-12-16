@@ -51,7 +51,45 @@ impl Split {
     }
 }
 
+/// Read-only snapshot of the active content in a non-empty window.
+/// Recompute after window state changes. This says nothing about native
+/// focus, occlusion or whether a particular view is ready to paint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VisibleLayout {
+    focused: TabId,
+    split: Option<Split>,
+}
+
+impl VisibleLayout {
+    /// One tab or both panes in display order, never in MRU order.
+    pub fn tabs(&self) -> &[TabId] {
+        match &self.split {
+            Some(pair) => &pair.tabs,
+            None => std::slice::from_ref(&self.focused),
+        }
+    }
+
+    /// The window-local command target. Exactly one visible tab has focus.
+    pub fn focused_tab(self) -> TabId {
+        self.focused
+    }
+
+    /// Geometry settings only for a pair that is currently visible.
+    pub fn split(self) -> Option<Split> {
+        self.split
+    }
+}
+
 impl BrowserWindow {
+    /// Project the current selection without activating or binding any tabs.
+    /// A third tab is shown alone, leaving the configured [pair](Self::split)
+    /// intact. A window with no active tab has no visible layout.
+    pub fn visible_layout(&self) -> Option<VisibleLayout> {
+        let focused = self.active_tab()?;
+        let split = self.split.filter(|pair| pair.tabs.contains(&focused));
+        Some(VisibleLayout { focused, split })
+    }
+
     /// Configured layout, retained when a different tab is active. The active
     /// tab identifies the focused pane only when it belongs to the pair.
     pub fn split(&self) -> Option<Split> {
