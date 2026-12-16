@@ -25,3 +25,34 @@ fn resize_retires_but_does_not_recycle_in_flight_frames() {
     assert!(pool.release(a));
     assert!(pool.acquire().is_some());
 }
+
+#[test]
+fn tickets_only_belong_to_their_issuing_pool() {
+    let mut left = Pool::default();
+    let mut right = Pool::default();
+    let left_frame = left.acquire().unwrap();
+    let right_frame = right.acquire().unwrap();
+    let right_second = right.acquire().unwrap();
+
+    assert_ne!(left_frame, right_frame);
+    assert!(!right.current(left_frame));
+    assert!(!right.release(left_frame));
+    assert!(!left.release(right_frame));
+    assert!(right.current(right_frame));
+    assert!(right.current(right_second));
+    assert!(right.acquire().is_none());
+
+    assert!(left.release(left_frame));
+    assert!(right.release(right_frame));
+    assert!(right.acquire().is_some());
+}
+
+#[test]
+fn a_new_pool_does_not_inherit_the_previous_pools_tickets() {
+    let retired = Pool::default().acquire().unwrap();
+    let mut reopened = Pool::default();
+    let active = reopened.acquire().unwrap();
+    assert!(!reopened.current(retired));
+    assert!(!reopened.release(retired));
+    assert!(reopened.current(active));
+}
