@@ -94,6 +94,30 @@ fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
     }
 }
 
+fn is_reload_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
+    let mods = key.modifiers;
+    if mods.alt || mods.shift || mods.function {
+        return false;
+    }
+    if key.key == "f5" {
+        return !mods.control && !mods.platform;
+    }
+    let primary = if macos {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    primary && key.key.eq_ignore_ascii_case("r")
+}
+
+fn confirm_address(current: &mut String, draft: &mut String, url: &url::Url) {
+    // Servo also reports the current URL after reloading the same page.
+    if current.as_str() != url.as_str() {
+        *current = url.to_string();
+        draft.clear();
+    }
+}
+
 fn next_zoom_percent(current: u16, step: i16) -> u16 {
     if step == 0 {
         100
@@ -133,6 +157,11 @@ impl Render for StartPage {
                         {
                             this.requested_zoom = percent;
                         }
+                    }
+                    cx.stop_propagation();
+                } else if is_reload_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                    if !event.is_held && !this.closed && this.frame.is_some() {
+                        this.send(Control::Reload);
                     }
                     cx.stop_propagation();
                 }
@@ -328,16 +357,6 @@ impl Render for StartPage {
                                         }
                                         _ => {}
                                     }
-                                }
-                                if (k.modifiers.control || k.modifiers.platform)
-                                    && k.key.eq_ignore_ascii_case("r")
-                                {
-                                    this.send(Control::Reload);
-                                    return;
-                                }
-                                if k.key == "f5" {
-                                    this.send(Control::Reload);
-                                    return;
                                 }
                                 if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
                                     return;
@@ -635,8 +654,11 @@ impl StartPage {
                             Packet::Event(s) => {
                                 if let Some(value) = s.strip_prefix("AETHER_URL=") {
                                     if let Ok(url) = url::Url::parse(value) {
-                                        this.address = url.to_string();
-                                        this.address_input.clear();
+                                        confirm_address(
+                                            &mut this.address,
+                                            &mut this.address_input,
+                                            &url,
+                                        );
                                         if this.local_origin.is_none() {
                                             this.local_origin = Some(url);
                                         }
@@ -814,6 +836,68 @@ mod page_zoom_tests {
         assert_eq!(next_zoom_percent(100, 10), 110);
         assert_eq!(next_zoom_percent(300, 10), 300);
         assert_eq!(next_zoom_percent(170, 0), 100);
+    }
+}
+
+#[cfg(test)]
+mod reload_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn confirming_the_same_url_keeps_a_draft_but_navigation_discards_it() {
+        let start = url::Url::parse("http://127.0.0.1:8000/").unwrap();
+        let about = start.join("about").unwrap();
+        let mut current = start.to_string();
+        let mut draft = String::from("unfinished text");
+
+        confirm_address(&mut current, &mut draft, &start);
+        assert_eq!(current, start.as_str());
+        assert_eq!(draft, "unfinished text");
+
+        confirm_address(&mut current, &mut draft, &about);
+        assert_eq!(current, about.as_str());
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn reload_accepts_f5_and_the_platform_primary_modifier() {
+        for (macos, input) in [(false, "ctrl-r"), (true, "cmd-r")] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            assert!(is_reload_shortcut(&key, macos));
+            assert!(!is_reload_shortcut(&key, !macos));
+            assert!(is_reload_shortcut(
+                &gpui::Keystroke::parse("f5").unwrap(),
+                macos
+            ));
+        }
+    }
+
+    #[test]
+    fn reload_leaves_altgr_other_commands_and_modified_f5_alone() {
+        for input in [
+            "r",
+            "shift-r",
+            "ctrl-alt-r",
+            "alt-cmd-r",
+            "ctrl-shift-r",
+            "cmd-shift-r",
+            "ctrl-cmd-r",
+            "fn-ctrl-r",
+            "ctrl-f5",
+            "cmd-f5",
+            "alt-f5",
+            "shift-f5",
+            "ctrl-w",
+            "ctrl-l",
+            "cmd-0",
+            "alt-left",
+            "alt-right",
+        ] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            for macos in [false, true] {
+                assert!(!is_reload_shortcut(&key, macos), "{input}");
+            }
+        }
     }
 }
 
