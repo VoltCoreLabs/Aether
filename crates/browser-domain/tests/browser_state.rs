@@ -386,3 +386,104 @@ fn engine_loss_invalidates_all_bindings_and_pending_requests() {
     assert!(!registry.complete(first_request));
     assert!(registry.complete(new_request));
 }
+
+#[test]
+fn renaming_a_workspace_replays_without_changing_window_or_tab_selection() {
+    let mut state = BrowserState::default();
+    let profile_id = profile(&mut state);
+    let id = workspace(&mut state, profile_id);
+    let window_id = WindowId::new(1).unwrap();
+    state
+        .dispatch(BrowserCommand::OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id: id,
+        })
+        .unwrap();
+    state
+        .dispatch(BrowserCommand::CreateTab { window_id })
+        .unwrap();
+    let other = WorkspaceId::new(2).unwrap();
+    state
+        .dispatch(BrowserCommand::CreateWorkspace {
+            id: other,
+            profile_id,
+            name: "Personal".into(),
+        })
+        .unwrap();
+    let before = state.window(window_id).unwrap().clone();
+    let mut replay = state.clone();
+    let name = "  Project notes\u{2003}";
+    let events = state
+        .dispatch(BrowserCommand::RenameWorkspace {
+            id,
+            profile_id,
+            name: name.into(),
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![browser_domain::BrowserEvent::WorkspaceRenamed {
+            id,
+            profile_id,
+            name: name.into(),
+        }]
+    );
+    for event in events {
+        replay.reduce(event).unwrap();
+    }
+    assert_eq!(state, replay);
+    let renamed = state.workspace(id).unwrap();
+    assert_eq!(renamed.name(), "Project notes");
+    assert_eq!(renamed.profile_id(), profile_id);
+    assert_eq!(state.workspace(other).unwrap().name(), "Personal");
+    assert_eq!(state.window(window_id), Some(&before));
+}
+
+#[test]
+fn invalid_workspace_renames_are_atomic_on_dispatch_and_replay() {
+    use BrowserError::{EmptyName, ProfileNotFound, WorkspaceNotFound, WorkspaceProfileMismatch};
+
+    let mut state = BrowserState::default();
+    let owner = profile(&mut state);
+    let target = workspace(&mut state, owner);
+    let other = ProfileId::new(2).unwrap();
+    state
+        .dispatch(BrowserCommand::CreateProfile {
+            id: other,
+            name: "Work".into(),
+        })
+        .unwrap();
+    let before = state.clone();
+
+    for (id, profile_id, name, error) in [
+        (target, owner, "\t\u{2003} ", EmptyName),
+        (target, other, "Notes", WorkspaceProfileMismatch),
+        (target, ProfileId::new(3).unwrap(), "Notes", ProfileNotFound),
+        (
+            WorkspaceId::new(2).unwrap(),
+            owner,
+            "Notes",
+            WorkspaceNotFound,
+        ),
+    ] {
+        assert_eq!(
+            state.dispatch(BrowserCommand::RenameWorkspace {
+                id,
+                profile_id,
+                name: name.into()
+            }),
+            Err(error)
+        );
+        assert_eq!(state, before);
+        assert_eq!(
+            state.reduce(browser_domain::BrowserEvent::WorkspaceRenamed {
+                id,
+                profile_id,
+                name: name.into()
+            }),
+            Err(error)
+        );
+        assert_eq!(state, before);
+    }
+}
