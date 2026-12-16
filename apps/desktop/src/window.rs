@@ -264,6 +264,7 @@ impl Render for StartPage {
             });
         }
         let toolbar = self.toolbar_density.metrics();
+        let shortcuts = toolbar::ShortcutContext::for_page(self, window);
         div()
             .id("browser")
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
@@ -334,9 +335,9 @@ impl Render for StartPage {
                     .items_center()
                     .gap(px(4.))
                     .px(px(8.))
-                    .child(Action::Back.navigation_button(self.closed, toolbar, colors, cx))
-                    .child(Action::Forward.navigation_button(self.closed, toolbar, colors, cx))
-                    .child(Action::Reload.navigation_button(self.closed, toolbar, colors, cx))
+                    .child(Action::Back.button(shortcuts, toolbar, colors, cx))
+                    .child(Action::Forward.button(shortcuts, toolbar, colors, cx))
+                    .child(Action::Reload.button(shortcuts, toolbar, colors, cx))
                     .child(
                         div()
                             .id("address")
@@ -423,7 +424,7 @@ impl Render for StartPage {
                         } else {
                             Action::Close
                         }
-                        .button(toolbar, colors, cx),
+                        .button(shortcuts, toolbar, colors, cx),
                     )
                     .child(self.appearance.button(toolbar, colors, cx)),
             )
