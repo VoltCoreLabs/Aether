@@ -102,3 +102,79 @@ fn cannot_restore_tab_from_another_window_or_restore_it_twice() {
     );
     assert_eq!(state, before);
 }
+
+#[test]
+fn another_window_cannot_claim_a_restorable_tab_id() {
+    let (mut state, first, second, tab_id) = setup();
+    let before = state.clone();
+    assert_eq!(
+        state.dispatch(BrowserCommand::OpenTab {
+            id: tab_id,
+            window_id: second,
+        }),
+        Err(BrowserError::DuplicateTabId)
+    );
+    assert_eq!(state, before);
+
+    // Event replay must enforce the same ownership rule as dispatch.
+    assert_eq!(
+        state.reduce(BrowserEvent::TabOpened {
+            id: tab_id,
+            window_id: second,
+        }),
+        Err(BrowserError::DuplicateTabId)
+    );
+    assert_eq!(state, before);
+    state
+        .dispatch(BrowserCommand::RestoreClosedTab {
+            window_id: first,
+            tab_id,
+        })
+        .unwrap();
+    assert_eq!(state.tab(tab_id).unwrap().window_id(), first);
+}
+
+#[test]
+fn reopening_in_the_owner_window_consumes_the_closed_entry() {
+    let (mut state, first, _, tab_id) = setup();
+    state
+        .dispatch(BrowserCommand::OpenTab {
+            id: tab_id,
+            window_id: first,
+        })
+        .unwrap();
+    let window = state.window(first).unwrap();
+    assert_eq!(window.active_tab(), Some(tab_id));
+    assert!(window.recently_closed().is_empty());
+}
+
+#[test]
+fn expired_closed_tab_ids_can_be_reused_in_another_window() {
+    let (mut state, first, second, tab_id) = setup();
+    // A window retains the last 20 closed tabs.
+    for value in 2..=21 {
+        let id = TabId::new(value).unwrap();
+        state
+            .dispatch(BrowserCommand::OpenTab {
+                id,
+                window_id: first,
+            })
+            .unwrap();
+        state
+            .dispatch(BrowserCommand::CloseTab {
+                tab_id: id,
+                window_id: first,
+            })
+            .unwrap();
+    }
+    let history = state.window(first).unwrap().recently_closed();
+    assert_eq!(history.len(), 20);
+    assert!(!history.contains(&tab_id));
+    state
+        .dispatch(BrowserCommand::OpenTab {
+            id: tab_id,
+            window_id: second,
+        })
+        .unwrap();
+    assert_eq!(state.tab(tab_id).unwrap().window_id(), second);
+}

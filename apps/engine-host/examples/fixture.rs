@@ -88,6 +88,9 @@ fn main() {
                 Some(Control::Text(c)) => engine.text(&c.to_string()),
                 Some(Control::Enter) => engine.edit_key(true),
                 Some(Control::Backspace) => engine.edit_key(false),
+                Some(Control::ArrowLeft) => engine.arrow_left(),
+                Some(Control::ArrowRight) => engine.arrow_right(),
+                Some(Control::Delete) => engine.delete_forward(),
                 Some(Control::Resize(width, height, scale)) => {
                     if engine.resize(width, height, scale) {
                         size = (width, height);

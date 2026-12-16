@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::{collections::HashMap, num::NonZeroU64};
 
 macro_rules! id_type {
@@ -92,6 +94,14 @@ impl BrowserWindow {
         &self.tabs
     }
 
+    /// Open tabs from most to least recently active in this window.
+    /// The first item is the active tab. Strip order is available via [`Self::tabs`].
+    pub fn tabs_by_recency(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = TabId> + ExactSizeIterator + '_ {
+        self.mru.iter().rev().copied()
+    }
+
     pub fn active_tab(&self) -> Option<TabId> {
         self.mru.last().copied()
     }
@@ -124,10 +134,22 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         name: String,
     },
+    /// Open with an ID greater than any previously opened in this state.
+    /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
+    CreateTab {
+        window_id: WindowId,
+    },
     OpenWindow {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    /// Move a tab before another in its window, or to the end with `None`.
+    /// Moving a tab before itself leaves the order unchanged.
+    MoveTab {
+        window_id: WindowId,
+        tab_id: TabId,
+        before: Option<TabId>,
     },
     OpenTab {
         id: TabId,
@@ -144,6 +166,11 @@ pub enum BrowserCommand {
     ActivateTab {
         window_id: WindowId,
         tab_id: TabId,
+    },
+    /// Record native window focus, not a request to bring the window forward.
+    ReportWindowFocus {
+        window_id: WindowId,
+        focused: bool,
     },
 }
 
@@ -163,6 +190,12 @@ pub enum BrowserEvent {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
     },
+    /// A strip-order change, independent of activation history.
+    TabMoved {
+        window_id: WindowId,
+        tab_id: TabId,
+        before: Option<TabId>,
+    },
     TabOpened {
         id: TabId,
         window_id: WindowId,
@@ -179,6 +212,11 @@ pub enum BrowserEvent {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Repeated reports and late blur notifications are replayable.
+    WindowFocusReported {
+        window_id: WindowId,
+        focused: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,6 +225,8 @@ pub enum BrowserError {
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
+    /// Automatic allocation cannot advance past the highest representable ID.
+    TabIdExhausted,
     EmptyName,
     ProfileNotFound,
     WorkspaceNotFound,
@@ -199,13 +239,20 @@ pub enum BrowserError {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
+    highest_tab_id: Option<TabId>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
     tabs: HashMap<TabId, Tab>,
+    focused_window: Option<WindowId>,
 }
 
 impl BrowserState {
+    /// The window reported as focused by the host, independent of tab selection.
+    pub fn focused_window(&self) -> Option<WindowId> {
+        self.focused_window
+    }
+
     pub fn profile(&self, id: ProfileId) -> Option<&Profile> {
         self.profiles.get(&id)
     }
@@ -238,6 +285,15 @@ impl BrowserState {
                 profile_id,
                 name,
             },
+            BrowserCommand::CreateTab { window_id } => {
+                let id = self
+                    .highest_tab_id
+                    .map_or(0, TabId::get)
+                    .checked_add(1)
+                    .and_then(TabId::new)
+                    .ok_or(BrowserError::TabIdExhausted)?;
+                BrowserEvent::TabOpened { id, window_id }
+            }
             BrowserCommand::OpenWindow {
                 id,
                 profile_id,
@@ -246,6 +302,15 @@ impl BrowserState {
                 id,
                 profile_id,
                 workspace_id,
+            },
+            BrowserCommand::MoveTab {
+                window_id,
+                tab_id,
+                before,
+            } => BrowserEvent::TabMoved {
+                window_id,
+                tab_id,
+                before,
             },
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
             BrowserCommand::CloseTab { window_id, tab_id } => {
@@ -256,6 +321,9 @@ impl BrowserState {
             }
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
+            }
+            BrowserCommand::ReportWindowFocus { window_id, focused } => {
+                BrowserEvent::WindowFocusReported { window_id, focused }
             }
         };
         self.reduce(event.clone())?;
@@ -292,6 +360,39 @@ impl BrowserState {
                     },
                 );
             }
+            BrowserEvent::TabMoved {
+                window_id,
+                tab_id,
+                before,
+            } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                let position = |id| {
+                    if !self.tabs.contains_key(&id) {
+                        return Err(BrowserError::TabNotFound);
+                    }
+                    window
+                        .tabs
+                        .iter()
+                        .position(|&candidate| candidate == id)
+                        .ok_or(BrowserError::TabNotInWindow)
+                };
+                let from = position(tab_id)?;
+                let to = match before {
+                    Some(anchor) => position(anchor)?,
+                    None => window.tabs.len(),
+                };
+
+                // Resolve both IDs first. Moving forward excludes the anchor;
+                // moving backward shifts it right to make room for the tab.
+                if from < to {
+                    window.tabs[from..to].rotate_left(1);
+                } else if from > to {
+                    window.tabs[to..=from].rotate_right(1);
+                }
+            }
             BrowserEvent::WindowOpened {
                 id,
                 profile_id,
@@ -323,7 +424,14 @@ impl BrowserState {
                 );
             }
             BrowserEvent::TabOpened { id, window_id } => {
-                if self.tabs.contains_key(&id) {
+                // A closed tab keeps its ID in its window until restored or
+                // evicted from that window's bounded history.
+                if self.tabs.contains_key(&id)
+                    || self
+                        .windows
+                        .values()
+                        .any(|window| window.id != window_id && window.closed.contains(&id))
+                {
                     return Err(BrowserError::DuplicateTabId);
                 }
                 let window = self
@@ -334,6 +442,8 @@ impl BrowserState {
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
                 self.tabs.insert(id, Tab { id, window_id });
+                // Advance only after validation, including explicit opens and replay.
+                self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
             BrowserEvent::TabClosed { window_id, tab_id } => {
                 let window = self
@@ -384,6 +494,17 @@ impl BrowserState {
                 window.mru.retain(|t| *t != tab_id);
                 window.mru.push(tab_id);
             }
+            BrowserEvent::WindowFocusReported { window_id, focused } => {
+                if !self.windows.contains_key(&window_id) {
+                    return Err(BrowserError::WindowNotFound);
+                }
+                if focused {
+                    self.focused_window = Some(window_id);
+                } else if self.focused_window == Some(window_id) {
+                    // Another window may have gained focus before this blur arrived.
+                    self.focused_window = None;
+                }
+            }
         }
         Ok(())
     }
@@ -398,3 +519,4 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod registry;
+pub mod session;
