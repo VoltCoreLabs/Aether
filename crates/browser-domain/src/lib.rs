@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod profile_catalog;
 use std::{collections::HashMap, num::NonZeroU64};
 
 macro_rules! id_type {
