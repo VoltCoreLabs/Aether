@@ -1,9 +1,10 @@
 use browser_domain::{
     BrowserCommand::{
         ActivateTab, CloseTab, CreateProfile, CreateWorkspace, OpenTab, OpenWindow,
-        RestoreClosedTab,
+        ReportWindowFocus, RestoreClosedTab,
     },
     BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    tab_cycle::TabCycle,
 };
 
 fn setup() -> (BrowserState, WindowId, WindowId) {
@@ -101,5 +102,95 @@ fn closing_and_restoring_tabs_preserves_window_local_recency_on_replay() {
         assert_eq!(window.active_tab(), expected.first().copied());
         assert!(state.window(other).unwrap().tabs_by_recency().eq([d]));
         assert_eq!(state, replay);
+    }
+}
+
+#[test]
+fn cycling_previews_in_mru_order_but_only_commits_the_final_choice() {
+    let (mut state, window_id, _) = setup();
+    let [a, b, c] = [1, 2, 3].map(|n| TabId::new(n).unwrap());
+    for id in [a, b, c] {
+        state.dispatch(OpenTab { id, window_id }).unwrap();
+    }
+    state
+        .dispatch(ActivateTab {
+            window_id,
+            tab_id: a,
+        })
+        .unwrap();
+    state
+        .dispatch(ReportWindowFocus {
+            window_id,
+            focused: true,
+        })
+        .unwrap();
+    let mut before = state.clone();
+    let mut cycle = TabCycle::start(&state).unwrap();
+    assert_eq!(cycle.forward(), c);
+    assert_eq!(cycle.forward(), b);
+    assert_eq!(cycle.forward(), a);
+    assert_eq!(cycle.backward(), b);
+    assert_eq!(state, before);
+
+    let command = cycle.finish(&state).unwrap();
+    assert_eq!(
+        command,
+        ActivateTab {
+            window_id,
+            tab_id: b
+        }
+    );
+    for event in state.dispatch(command).unwrap() {
+        before.reduce(event).unwrap();
+    }
+    assert_eq!(state, before);
+    let window = state.window(window_id).unwrap();
+    assert!(window.tabs_by_recency().eq([b, a, c]));
+    assert_eq!(window.tabs(), &[a, b, c]);
+}
+
+#[test]
+fn cycling_requires_a_focused_window_and_a_distinct_live_choice() {
+    let (mut state, window_id, other) = setup();
+    let [a, b] = [1, 2].map(|n| TabId::new(n).unwrap());
+    let focus = |window_id| ReportWindowFocus {
+        window_id,
+        focused: true,
+    };
+    state.dispatch(focus(window_id)).unwrap();
+    assert!(TabCycle::start(&state).is_none());
+    state.dispatch(OpenTab { id: a, window_id }).unwrap();
+    assert!(TabCycle::start(&state).is_none());
+    state.dispatch(OpenTab { id: b, window_id }).unwrap();
+    state
+        .dispatch(ReportWindowFocus {
+            window_id,
+            focused: false,
+        })
+        .unwrap();
+    assert!(TabCycle::start(&state).is_none());
+    state.dispatch(focus(window_id)).unwrap();
+
+    let mut cycle = TabCycle::start(&state).unwrap();
+    assert_eq!(cycle.forward(), a);
+    assert_eq!(cycle.backward(), b);
+    assert_eq!(cycle.finish(&state), None);
+
+    for change in [
+        focus(other),
+        CloseTab {
+            window_id,
+            tab_id: a,
+        },
+        ActivateTab {
+            window_id,
+            tab_id: a,
+        },
+    ] {
+        let mut live = state.clone();
+        let mut cycle = TabCycle::start(&live).unwrap();
+        assert_eq!(cycle.forward(), a);
+        live.dispatch(change).unwrap();
+        assert_eq!(cycle.finish(&live), None);
     }
 }

@@ -523,3 +523,4 @@ pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
 pub mod session;
+pub mod tab_cycle;
