@@ -1,7 +1,7 @@
 //! In-memory layout of open windows, not a persistent session format.
 //! Capturing a layout does not authorize saving it or open any engine views.
 
-use super::{BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
+use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 
 /// An owned snapshot of one profile's open windows.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,7 +20,60 @@ pub struct WindowLayout {
     pub active_tab: Option<TabId>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestoreLayoutError {
+    Domain(BrowserError),
+    ProfileHasWindows(ProfileId),
+    InvalidActiveTab(WindowId),
+}
+
 impl BrowserState {
+    /// Restore open window metadata into an app-selected, registered profile.
+    /// The profile must have no windows; workspaces must already be registered.
+    /// On error, the entire state (including the tab ID allocator) is unchanged.
+    /// This does not restore closed tabs, previous activation history, or views.
+    pub fn restore_profile_layout(
+        &mut self,
+        profile_id: ProfileId,
+        windows: &[WindowLayout],
+    ) -> Result<(), RestoreLayoutError> {
+        self.profile(profile_id)
+            .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?;
+        if self.windows.values().any(|w| w.profile_id() == profile_id) {
+            return Err(RestoreLayoutError::ProfileHasWindows(profile_id));
+        }
+        if windows.is_empty() {
+            return Ok(());
+        }
+
+        let mut next = self.clone();
+        let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
+        for window in windows {
+            let window_id = window.id;
+            let valid_active = match window.active_tab {
+                Some(tab_id) => window.tabs.contains(&tab_id),
+                None => window.tabs.is_empty(),
+            };
+            if !valid_active {
+                return Err(RestoreLayoutError::InvalidActiveTab(window_id));
+            }
+
+            apply(BrowserEvent::WindowOpened {
+                id: window_id,
+                profile_id,
+                workspace_id: window.workspace_id,
+            })?;
+            for &id in &window.tabs {
+                apply(BrowserEvent::TabOpened { id, window_id })?;
+            }
+            if let Some(tab_id) = window.active_tab {
+                apply(BrowserEvent::TabActivated { window_id, tab_id })?;
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// Capture one profile without borrowing the live model after this call.
     pub fn profile_layout(&self, profile_id: ProfileId) -> Result<ProfileLayout, BrowserError> {
         self.profile(profile_id)

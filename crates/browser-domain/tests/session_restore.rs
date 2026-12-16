@@ -1,0 +1,198 @@
+use browser_domain::{
+    BrowserCommand::{CloseTab, CreateProfile, CreateTab, CreateWorkspace, OpenTab, OpenWindow},
+    BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    session::{RestoreLayoutError, WindowLayout},
+};
+
+fn profile_id(id: u64) -> ProfileId {
+    ProfileId::new(id).unwrap()
+}
+
+fn window_id(id: u64) -> WindowId {
+    WindowId::new(id).unwrap()
+}
+
+fn workspace_id(id: u64) -> WorkspaceId {
+    WorkspaceId::new(id).unwrap()
+}
+
+fn tab_id(id: u64) -> TabId {
+    TabId::new(id).unwrap()
+}
+
+fn layout(id: u64, workspace: u64, tabs: &[u64], active_tab: Option<u64>) -> WindowLayout {
+    WindowLayout {
+        id: window_id(id),
+        workspace_id: workspace_id(workspace),
+        tabs: tabs.iter().copied().map(tab_id).collect(),
+        active_tab: active_tab.map(tab_id),
+    }
+}
+
+fn profiles() -> BrowserState {
+    let mut state = BrowserState::default();
+    for n in [1, 2] {
+        let profile_id = profile_id(n);
+        state
+            .dispatch(CreateProfile {
+                id: profile_id,
+                name: format!("Profile {n}"),
+            })
+            .unwrap();
+        state
+            .dispatch(CreateWorkspace {
+                id: workspace_id(n),
+                profile_id,
+                name: "Work".into(),
+            })
+            .unwrap();
+    }
+    state
+}
+
+fn other_window(state: &mut BrowserState, opened: u64, closed: u64) {
+    let id = window_id(9);
+    state
+        .dispatch(OpenWindow {
+            id,
+            profile_id: profile_id(2),
+            workspace_id: workspace_id(2),
+        })
+        .unwrap();
+    for n in [opened, closed] {
+        state
+            .dispatch(OpenTab {
+                id: tab_id(n),
+                window_id: id,
+            })
+            .unwrap();
+    }
+    state
+        .dispatch(CloseTab {
+            window_id: id,
+            tab_id: tab_id(closed),
+        })
+        .unwrap();
+}
+
+#[test]
+fn restores_strip_order_and_active_tabs_without_touching_another_profile() {
+    for (closed_id, restored_id, next_id) in [(100, 27, 101), (12, 90, 91)] {
+        let mut state = profiles();
+        other_window(&mut state, 5, closed_id);
+        let other = state.window(window_id(9)).unwrap().clone();
+        let other_tab = state.tab(tab_id(5)).unwrap().clone();
+        let selected = profile_id(1);
+        let empty = layout(2, 1, &[], None);
+        let filled = layout(1, 1, &[restored_id, 7, 21], Some(7));
+        state
+            .restore_profile_layout(selected, &[empty.clone(), filled.clone()])
+            .unwrap();
+
+        let snapshot = state.profile_layout(selected).unwrap();
+        assert_eq!(snapshot.windows(), &[filled, empty]);
+        assert!(snapshot.active_tabs().eq([(window_id(1), tab_id(7))]));
+        assert_eq!(state.window(window_id(9)), Some(&other));
+        assert_eq!(state.tab(tab_id(5)), Some(&other_tab));
+
+        let mut restored = profiles();
+        restored
+            .restore_profile_layout(selected, snapshot.windows())
+            .unwrap();
+        assert_eq!(restored.profile_layout(selected).unwrap(), snapshot);
+
+        state
+            .dispatch(CreateTab {
+                window_id: window_id(1),
+            })
+            .unwrap();
+        assert_eq!(
+            state.window(window_id(1)).unwrap().active_tab(),
+            Some(tab_id(next_id))
+        );
+    }
+}
+
+#[test]
+fn requires_a_registered_profile_with_no_existing_windows() {
+    let mut state = profiles();
+    let selected = profile_id(1);
+    let initial = state.clone();
+    assert_eq!(
+        state.restore_profile_layout(profile_id(3), &[]),
+        Err(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))
+    );
+    state.restore_profile_layout(selected, &[]).unwrap();
+    assert_eq!(state, initial);
+
+    state
+        .dispatch(OpenWindow {
+            id: window_id(8),
+            profile_id: selected,
+            workspace_id: workspace_id(1),
+        })
+        .unwrap();
+    let existing = state.clone();
+    assert_eq!(
+        state.restore_profile_layout(selected, &[layout(1, 1, &[17], Some(17))]),
+        Err(RestoreLayoutError::ProfileHasWindows(selected))
+    );
+    assert_eq!(state, existing);
+}
+
+#[test]
+fn rejects_active_tabs_that_do_not_match_their_own_window() {
+    let mut state = profiles();
+    let selected = profile_id(1);
+    let initial = state.clone();
+    let first = layout(1, 1, &[10], Some(10));
+    for malformed in [
+        layout(2, 1, &[11], None),
+        layout(2, 1, &[], Some(11)),
+        layout(2, 1, &[11], Some(10)),
+        layout(2, 1, &[11], Some(77)),
+    ] {
+        assert_eq!(
+            state.restore_profile_layout(selected, &[first.clone(), malformed]),
+            Err(RestoreLayoutError::InvalidActiveTab(window_id(2)))
+        );
+        assert_eq!(state, initial);
+    }
+}
+
+#[test]
+fn later_conflicts_roll_back_all_windows_tabs_and_allocator_progress() {
+    use BrowserError::{
+        DuplicateTabId, DuplicateWindowId, WorkspaceNotFound, WorkspaceProfileMismatch,
+    };
+
+    let mut state = profiles();
+    other_window(&mut state, 5, 6);
+    let initial = state.clone();
+    let first = layout(1, 1, &[900], Some(900));
+    for (conflict, error) in [
+        (layout(1, 1, &[], None), DuplicateWindowId),
+        (layout(9, 1, &[], None), DuplicateWindowId),
+        (layout(2, 1, &[900], Some(900)), DuplicateTabId),
+        (layout(2, 1, &[7, 7], Some(7)), DuplicateTabId),
+        (layout(2, 1, &[7, 5], Some(7)), DuplicateTabId),
+        (layout(2, 1, &[7, 6], Some(7)), DuplicateTabId),
+        (layout(2, 2, &[], None), WorkspaceProfileMismatch),
+        (layout(2, 3, &[], None), WorkspaceNotFound),
+    ] {
+        assert_eq!(
+            state.restore_profile_layout(profile_id(1), &[first.clone(), conflict]),
+            Err(RestoreLayoutError::Domain(error))
+        );
+        assert_eq!(state, initial);
+    }
+    state
+        .dispatch(CreateTab {
+            window_id: window_id(9),
+        })
+        .unwrap();
+    assert_eq!(
+        state.window(window_id(9)).unwrap().active_tab(),
+        Some(tab_id(7))
+    );
+}
