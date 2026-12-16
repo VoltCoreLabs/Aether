@@ -78,6 +78,25 @@ impl BrowserState {
         Ok(folder)
     }
 
+    pub(super) fn rename_folder(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        name: String,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(BrowserError::FolderNotFound)?;
+        if folder.workspace_id != workspace_id {
+            return Err(BrowserError::FolderWorkspaceMismatch);
+        }
+        folder.name = normalized_name(name)?;
+        Ok(())
+    }
+
     pub(super) fn create_folder(
         &mut self,
         id: FolderId,
