@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -142,10 +145,16 @@ pub enum BrowserCommand {
     CreateTab {
         window_id: WindowId,
     },
+    /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    /// Remove window-local metadata. The host owns view teardown and must
+    /// detach any retained bindings separately; this does not close OS windows.
+    CloseWindow {
+        window_id: WindowId,
     },
     /// Move a tab before another in its window, or to the end with `None`.
     /// Moving a tab before itself leaves the order unchanged.
@@ -192,6 +201,9 @@ pub enum BrowserEvent {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    WindowClosed {
+        window_id: WindowId,
     },
     /// A strip-order change, independent of activation history.
     TabMoved {
@@ -246,6 +258,9 @@ pub struct BrowserState {
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
+    // Host callbacks carry only WindowId. Retire closed IDs, but allow
+    // previously unseen IDs in any order during session restoration.
+    retired_windows: HashSet<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -306,6 +321,7 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             },
+            BrowserCommand::CloseWindow { window_id } => BrowserEvent::WindowClosed { window_id },
             BrowserCommand::MoveTab {
                 window_id,
                 tab_id,
@@ -401,7 +417,7 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             } => {
-                if self.windows.contains_key(&id) {
+                if self.windows.contains_key(&id) || self.retired_windows.contains(&id) {
                     return Err(BrowserError::DuplicateWindowId);
                 }
                 if !self.profiles.contains_key(&profile_id) {
@@ -425,6 +441,20 @@ impl BrowserState {
                         closed: vec![],
                     },
                 );
+            }
+            BrowserEvent::WindowClosed { window_id } => {
+                let window = self
+                    .windows
+                    .remove(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                self.retired_windows.insert(window_id);
+                for id in window.tabs {
+                    self.tabs.remove(&id);
+                }
+                // Do not guess which remaining window, if any, now has focus.
+                if self.focused_window == Some(window_id) {
+                    self.focused_window = None;
+                }
             }
             BrowserEvent::TabOpened { id, window_id } => {
                 // A closed tab keeps its ID in its window until restored or
