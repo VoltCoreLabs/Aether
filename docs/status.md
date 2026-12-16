@@ -104,6 +104,30 @@ XDG-каталоги пользователя и копирует бинарни
   результат производительности. Импорт реального Servo surface остаётся P02.3.
 - Изменены `docs/architecture/ADR-003.md`, `docs/plan.md`, `docs/status.md`.
 
+## 2026-12-16 · P03.4 · IN_PROGRESS · встроенные страницы Servo
+
+У стартовой страницы, «О проекте» и локальной 404 общие стили из
+`design.md`: Light и Dark Graphite, лавандовый фокус, адаптивные отступы.
+`AETHER_THEME=light|dark` задаёт палитру явно; в остальных случаях её
+выбирает `prefers-color-scheme` Servo. Значок Aether встроен в бинарник;
+путь запроса не используется для доступа к файлам и не попадает в HTML.
+
+- Linux x86_64: fmt, clippy, build и тесты обоих workspace прошли, включая
+  четыре новых теста документов, тем, MIME и локальных ссылок.
+- `AETHER_SMOKE_BINARY=apps/engine-host/target/debug/aether-engine-host python3 -B scripts/dev/webview-smoke.py`:
+  прошли AE01, resize 640×360 → 320×180, переход на `/about` и чистый выход.
+  Отдельно проверены шесть кадров Servo (три страницы в обеих темах):
+  [стартовая Light](screenshots/p03.4-start-light.png),
+  [стартовая Graphite](screenshots/p03.4-start-graphite.png),
+  [404 при ширине 320 px](screenshots/p03.4-404-graphite.png).
+- `--engine-smoke`, `window_smoke` и `toolbar_smoke` (Graphite) прошли,
+  включая фокус, закрытие и восстановление. Предупреждения xkbcommon об
+  отсутствующем XCompose не сорвали проверки. `sh scripts/dev/check-deps.sh`
+  подтвердил актуальный Servo 0.9.0.
+- Это только локальная 404, не экран ошибок TLS или сети. Удалённая
+  навигация не включалась. Смена системной темы во время работы и другие
+  ОС не проверялись.
+
 ## P03.4 · IN_PROGRESS · адресная строка и локальная навигация Servo
 
 В GPUI добавлена адресная строка: ввод/Backspace/Enter и Ctrl+L. Она использует
