@@ -8,6 +8,8 @@ struct KeyboardProbe {
     page: gpui::Entity<StartPage>,
     stage: usize,
     close_after_frame: bool,
+    disconnect_after_frame: bool,
+    previous_route: Option<StreamRoute>,
     deadline: Instant,
     passed: Rc<Cell<bool>>,
 }
@@ -25,6 +27,61 @@ impl KeyboardProbe {
         }
 
         let page = self.page.read(cx);
+        if self.disconnect_after_frame {
+            if self.previous_route.is_none()
+                && page.frame.is_some()
+                && page.local_origin.is_some()
+                && !page.page_title.is_empty()
+                && !page.loading
+                && page.bounds.get().size.width > px(0.)
+                && page.bounds.get().size.height > px(0.)
+            {
+                let route = StreamRoute {
+                    binding: page.registry.for_tab(page.tab).expect("bound live view"),
+                    epoch: page.registry.engine_epoch(),
+                };
+                assert!(route.current(&page.registry, page.tab));
+                self.previous_route = Some(route);
+                // Close only this example's command pipe. The real host exits on
+                // EOF; the normal reader must then retire the view on its own.
+                self.page.update(cx, |page, cx| {
+                    assert!(page.input.take().is_some());
+                    cx.notify();
+                });
+            } else if let Some(previous) = self.previous_route
+                && page.registry.engine_epoch() != previous.epoch
+            {
+                let retired = !previous.current(&page.registry, page.tab)
+                    && page.registry.for_tab(page.tab).is_none()
+                    && page.registry.lookup(previous.binding.view()).is_none()
+                    && page.frame.is_none()
+                    && page.cursor == gpui::CursorStyle::Arrow
+                    && page.bounds.get() == Bounds::default()
+                    && page.last_size.get() == (0, 0, 0)
+                    && page.scale.get() == 1.
+                    && page.input.is_none()
+                    && page.local_origin.is_none()
+                    && page.page_title.is_empty()
+                    && page.address.is_empty()
+                    && !page.loading
+                    && page.status == "Нет связи с Servo";
+                if !retired {
+                    eprintln!(
+                        "Stale state after EOF: frame={}, origin={}, title={}, loading={}",
+                        page.frame.is_some(),
+                        page.local_origin.is_some(),
+                        !page.page_title.is_empty(),
+                        page.loading
+                    );
+                }
+                self.passed.set(retired);
+                window.remove_window();
+                return;
+            }
+            window.refresh();
+            self.schedule(window);
+            return;
+        }
         if page.frame.is_none() {
             self.schedule(window);
             return;
@@ -99,6 +156,9 @@ fn main() {
     let close_after_frame = std::env::args()
         .skip(1)
         .any(|arg| arg == "--close-after-frame");
+    let disconnect_after_frame = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--disconnect-after-frame");
     let host = std::env::var_os("AETHER_ENGINE_HOST")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -128,6 +188,8 @@ fn main() {
                 page: page.clone(),
                 stage: 0,
                 close_after_frame,
+                disconnect_after_frame,
+                previous_route: None,
                 deadline: Instant::now() + Duration::from_secs(10),
                 passed: finished,
             }
@@ -143,8 +205,10 @@ fn main() {
         })
         .detach();
     });
-    assert!(passed.get(), "GPUI focus or activation mismatch");
-    if close_after_frame {
+    assert!(passed.get(), "GPUI smoke failed");
+    if disconnect_after_frame {
+        println!("Aether: disconnected Servo view retired");
+    } else if close_after_frame {
         println!("Aether: live Servo frame displayed; app close requested");
     } else {
         println!("Aether: keyboard focus, close and restore passed");
