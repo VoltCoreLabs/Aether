@@ -81,6 +81,7 @@ pub struct BrowserWindow {
     profile_id: ProfileId,
     workspace_id: WorkspaceId,
     tabs: Vec<TabId>,
+    split: Option<split::Split>,
     mru: Vec<TabId>,
     closed: Vec<TabId>,
 }
@@ -229,6 +230,12 @@ pub enum BrowserCommand {
         window_id: WindowId,
         focused: bool,
     },
+    /// Configure, swap or resize a two-tab split; None removes the layout.
+    /// This does not activate a tab or request native focus.
+    SetSplit {
+        window_id: WindowId,
+        split: Option<split::Split>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -299,6 +306,10 @@ pub enum BrowserEvent {
     WindowFocusReported {
         window_id: WindowId,
         focused: bool,
+    },
+    SplitSet {
+        window_id: WindowId,
+        split: Option<split::Split>,
     },
 }
 
@@ -459,6 +470,9 @@ impl BrowserState {
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
             }
+            BrowserCommand::SetSplit { window_id, split } => {
+                BrowserEvent::SplitSet { window_id, split }
+            }
         };
         self.reduce(event.clone())?;
         Ok(vec![event])
@@ -598,6 +612,7 @@ impl BrowserState {
                         profile_id,
                         workspace_id,
                         tabs: Vec::new(),
+                        split: None,
                         mru: vec![],
                         closed: vec![],
                     },
@@ -648,6 +663,7 @@ impl BrowserState {
                 if tab.window_id != window_id {
                     return Err(BrowserError::TabNotInWindow);
                 }
+                window.collapse_split_on_close(tab_id);
                 self.tabs.remove(&tab_id);
                 window.tabs.retain(|t| *t != tab_id);
                 window.mru.retain(|t| *t != tab_id);
@@ -712,6 +728,21 @@ impl BrowserState {
                     self.focused_window = None;
                 }
             }
+            BrowserEvent::SplitSet { window_id, split } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                if let Some(pair) = split {
+                    for id in pair.tabs() {
+                        let tab = self.tabs.get(&id).ok_or(BrowserError::TabNotFound)?;
+                        if tab.window_id != window_id {
+                            return Err(BrowserError::TabNotInWindow);
+                        }
+                    }
+                }
+                window.split = split;
+            }
         }
         Ok(())
     }
@@ -740,4 +771,5 @@ pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
 pub mod session;
+pub mod split;
 pub mod tab_cycle;
