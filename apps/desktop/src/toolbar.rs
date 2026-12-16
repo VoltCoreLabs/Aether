@@ -18,7 +18,41 @@ pub(super) enum Action {
     Restore,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ShortcutContext {
+    closed: bool,
+    connected: bool,
+    has_frame: bool,
+    web_focused: bool,
+}
+
+impl ShortcutContext {
+    pub(super) fn for_page(page: &StartPage, window: &Window) -> Self {
+        Self {
+            closed: page.closed,
+            connected: page.input.is_some() && page.registry.for_tab(page.tab).is_some(),
+            has_frame: page.frame.is_some(),
+            web_focused: page.focus.is_focused(window),
+        }
+    }
+}
+
 impl Action {
+    fn shortcuts(self, context: ShortcutContext) -> Option<&'static str> {
+        if !cfg!(any(target_os = "windows", target_os = "linux")) {
+            return None;
+        }
+        let ready = !context.closed && context.connected && context.has_frame;
+        match self {
+            // Alt+arrows are handled by WebContent, not by the address field.
+            Self::Back if ready && context.web_focused => Some("Alt+ArrowLeft"),
+            Self::Forward if ready && context.web_focused => Some("Alt+ArrowRight"),
+            Self::Reload if ready => Some("Control+R F5"),
+            Self::Close if !context.closed => Some("Control+W"),
+            Self::Restore if context.closed && context.connected => Some("Control+Shift+T"),
+            _ => None,
+        }
+    }
     fn id(self) -> &'static str {
         match self {
             Self::Back => "back",
@@ -77,14 +111,14 @@ impl Action {
             )
     }
 
-    pub(super) fn navigation_button(
+    pub(super) fn button(
         self,
-        closed: bool,
+        context: ShortcutContext,
         metrics: ToolbarMetrics,
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        if let Some(hint) = self.inactive_hint(closed) {
+        if let Some(hint) = self.inactive_hint(context.closed) {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
@@ -93,18 +127,12 @@ impl Action {
                 .cursor_not_allowed()
                 .tooltip(move |_, cx| cx.new(|_| Hint(hint, colors)).into());
         }
-        self.button(metrics, colors, cx)
-    }
-
-    pub(super) fn button(
-        self,
-        metrics: ToolbarMetrics,
-        colors: Palette,
-        cx: &mut Context<StartPage>,
-    ) -> gpui::Stateful<gpui::Div> {
         self.icon(colors.text, metrics)
             .role(Role::Button)
             .aria_label(self.label())
+            .when_some(self.shortcuts(context), |button, keys| {
+                button.aria_keyshortcuts(keys)
+            })
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
@@ -149,6 +177,10 @@ pub(super) fn zoom_reset(
         .id("page-zoom")
         .role(Role::Button)
         .aria_label(format!("Масштаб страницы {percent}%. Сбросить до 100%"))
+        .when(
+            cfg!(any(target_os = "windows", target_os = "linux")),
+            |button| button.aria_keyshortcuts("Control+0"),
+        )
         .track_focus(focus)
         .flex()
         .flex_none()
@@ -216,6 +248,55 @@ pub(super) fn loading_indicator(colors: Palette) -> impl IntoElement {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn shortcut_metadata_tracks_focus_and_view_availability() {
+        let open = ShortcutContext {
+            closed: false,
+            connected: true,
+            has_frame: true,
+            web_focused: true,
+        };
+        let address = ShortcutContext {
+            web_focused: false,
+            ..open
+        };
+        let closed = ShortcutContext {
+            closed: true,
+            ..open
+        };
+        let loading = ShortcutContext {
+            has_frame: false,
+            ..open
+        };
+        let offline = ShortcutContext {
+            connected: false,
+            ..open
+        };
+
+        assert_eq!(Action::Back.shortcuts(open), Some("Alt+ArrowLeft"));
+        assert_eq!(Action::Forward.shortcuts(open), Some("Alt+ArrowRight"));
+        assert_eq!(Action::Back.shortcuts(address), None);
+        assert_eq!(Action::Forward.shortcuts(address), None);
+        assert_eq!(Action::Reload.shortcuts(address), Some("Control+R F5"));
+        assert_eq!(Action::Close.shortcuts(open), Some("Control+W"));
+        assert_eq!(Action::Close.shortcuts(closed), None);
+        assert_eq!(Action::Restore.shortcuts(open), None);
+        assert_eq!(Action::Restore.shortcuts(closed), Some("Control+Shift+T"));
+        assert_eq!(
+            Action::Restore.shortcuts(ShortcutContext {
+                connected: false,
+                ..closed
+            }),
+            None
+        );
+        for state in [closed, loading, offline] {
+            for action in [Action::Back, Action::Forward, Action::Reload] {
+                assert_eq!(action.shortcuts(state), None);
+            }
+        }
+    }
 
     #[test]
     fn only_navigation_loses_its_actions_when_the_tab_closes() {
