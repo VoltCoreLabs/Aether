@@ -1,3 +1,5 @@
+#[path = "engine_session.rs"]
+mod engine_session;
 #[path = "frame_trace.rs"]
 mod frame_trace;
 #[path = "retained_tab.rs"]
@@ -8,7 +10,7 @@ mod toolbar;
 mod viewport;
 use aether::omnibox::{self, Intent};
 use aether::theme::Theme;
-use browser_domain::registry::{Binding, EngineEpoch, Registry, ViewId};
+use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -21,7 +23,6 @@ use render_bridge::{
     control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
 };
 use std::cell::Cell;
-use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 use toolbar::Action;
@@ -70,6 +71,9 @@ struct StartPage {
     closed: bool,
     use_inter: bool,
     theme: Theme,
+    engine_host: std::path::PathBuf,
+    restart_focus: FocusHandle,
+    restart_ready: bool,
 }
 
 fn window_title(page: &str, closed: bool) -> String {
@@ -406,6 +410,32 @@ impl Render for StartPage {
                         .child(self.status.clone()),
                 )
             })
+            .when(self.can_restart_engine(), |root| {
+                root.child(
+                    div().flex_none().px(px(12.)).py(px(4.)).child(
+                        div()
+                            .id("restart-servo")
+                            .role(gpui::Role::Button)
+                            .aria_label("Открыть стартовую заново")
+                            .track_focus(&self.restart_focus)
+                            .cursor_pointer()
+                            .rounded(px(12.))
+                            .border_2()
+                            .border_color(gpui::transparent_black())
+                            .px(px(10.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(colors.text))
+                            .bg(rgb(colors.surface))
+                            .hover(|style| style.bg(rgb(colors.hover)))
+                            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.restart_engine(window, cx);
+                            }))
+                            .child("Открыть стартовую заново"),
+                    ),
+                )
+            })
             .when_some(
                 (!self.closed).then(|| self.frame.clone()).flatten(),
                 |root, image| {
@@ -692,6 +722,36 @@ impl StartPage {
         cx.notify();
     }
 
+    fn can_restart_engine(&self) -> bool {
+        self.restart_ready
+            && !self.closed
+            && self.input.is_none()
+            && self.registry.for_tab(self.tab).is_none()
+    }
+
+    fn restart_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_restart_engine() {
+            return;
+        }
+        self.restart_ready = false;
+        let Ok(route) =
+            StreamRoute::try_attach(&mut self.registry, &self.browser, self.window_id, self.tab)
+        else {
+            self.status = "Не удалось открыть стартовую страницу заново".into();
+            cx.notify();
+            return;
+        };
+
+        // This is a new local start page, not a replay into the new process.
+        self.address_input.clear();
+        self.requested_zoom = 100;
+        self.page_zoom = 100;
+        self.status = "Запускаем Servo…".into();
+        window.focus(&self.address_focus, cx);
+        self.start_stream(route, cx);
+        cx.notify();
+    }
+
     fn initial_browser(tab: TabId) -> (BrowserState, WindowId) {
         let profile_id = ProfileId::new(1).expect("nonzero profile ID");
         let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
@@ -765,14 +825,10 @@ impl StartPage {
             closed: false,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
+            engine_host,
+            restart_focus: cx.focus_handle().tab_stop(true),
+            restart_ready: false,
         };
-        // The receive task owns the trace. EOF invalidates outstanding callbacks
-        // without retaining the window, the stream, or any image data.
-        let trace =
-            std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
-        if let Some(trace) = &trace {
-            page.frame_trace = Rc::downgrade(trace);
-        }
         window.focus(&page.address_focus, cx);
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
@@ -782,47 +838,23 @@ impl StartPage {
             this.send(Control::Focus(false));
         })
         .detach();
-        let (tx, rx) = async_channel::bounded(2);
-        let (stop, closed) = std::sync::mpsc::sync_channel::<Control>(128);
-        page.input = Some(stop);
-        std::thread::spawn(move || {
-            use std::process::{Command, Stdio};
-            let Ok(mut child) = Command::new(engine_host)
-                .arg("--stream")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-            else {
-                return;
-            };
-            let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
-            std::thread::spawn(move || {
-                if render_bridge::handshake(&mut reader).is_ok() {
-                    while let Ok(packet) = render_bridge::read_packet(&mut reader) {
-                        if tx.send_blocking(packet).is_err() {
-                            break;
-                        }
-                    }
-                }
-            });
-            while let Ok(cmd) = closed.recv() {
-                let Ok(bytes) = cmd.encode() else { break };
-                if child.stdin.as_mut().unwrap().write_all(&bytes).is_err() {
-                    break;
-                }
-            }
-            drop(child.stdin.take());
-            for _ in 0..50 {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        });
+        page.start_stream(route, cx);
+        page
+    }
+
+    fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
+        // The receive task owns the trace; the retired stream cannot keep it alive.
+        let trace =
+            std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
+        self.frame_trace = trace.as_ref().map(Rc::downgrade).unwrap_or_default();
+        let engine_session::EngineSession {
+            commands,
+            packets,
+            stopped,
+        } = engine_session::EngineSession::spawn(self.engine_host.clone());
+        self.input = Some(commands);
         cx.spawn(async move |this, cx| {
-            while let Ok(packet) = rx.recv().await {
+            while let Ok(packet) = packets.recv().await {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
                     .await;
@@ -891,29 +923,52 @@ impl StartPage {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                if !route.retire(&mut this.registry, this.tab) {
-                    return;
-                }
-                this.input = None;
-                this.local_origin = None;
-                this.address.clear();
-                this.page_title.clear();
-                this.title_changed = true;
-                this.loading = false;
-                this.cursor = gpui::CursorStyle::Arrow;
-                this.bounds.set(Bounds::default());
-                this.last_size.set((0, 0, 0));
-                this.scale.set(1.);
-                if let Some(frame) = this.frame.take() {
-                    cx.drop_image(frame, None);
-                }
-                this.status = "Нет связи с Servo".into();
-                cx.notify();
-            });
+            let retired_epoch = this
+                .update(cx, |this, cx| {
+                    if !route.retire(&mut this.registry, this.tab) {
+                        return None;
+                    }
+                    this.input = None;
+                    this.restart_ready = false;
+                    this.local_origin = None;
+                    this.address.clear();
+                    this.page_title.clear();
+                    this.title_changed = true;
+                    this.loading = false;
+                    this.cursor = gpui::CursorStyle::Arrow;
+                    this.bounds.set(Bounds::default());
+                    this.last_size.set((0, 0, 0));
+                    this.scale.set(1.);
+                    if let Some(frame) = this.frame.take() {
+                        cx.drop_image(frame, None);
+                    }
+                    this.status = "Нет связи с Servo".into();
+                    cx.notify();
+                    let epoch = this.registry.engine_epoch();
+                    (epoch != route.epoch).then_some(epoch)
+                })
+                .ok()
+                .flatten();
+            drop(trace);
+            if let Some(epoch) = retired_epoch
+                && matches!(
+                    stopped.recv().await,
+                    Ok(engine_session::StopReceipt::Reaped)
+                )
+            {
+                let _ = this.update(cx, |this, cx| {
+                    if this.registry.engine_epoch() == epoch
+                        && this.registry.for_tab(this.tab).is_none()
+                        && this.input.is_none()
+                        && !this.closed
+                    {
+                        this.restart_ready = true;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
-        page
     }
 }
 
@@ -932,13 +987,21 @@ impl StreamRoute {
         window: WindowId,
         tab: TabId,
     ) -> Self {
+        Self::try_attach(registry, browser, window, tab)
+            .expect("initial tab belongs to this window")
+    }
+
+    fn try_attach(
+        registry: &mut Registry,
+        browser: &BrowserState,
+        window: WindowId,
+        tab: TabId,
+    ) -> Result<Self, RegistryError> {
         let view = ViewId::new(1).expect("single AE01 view");
-        Self {
-            binding: registry
-                .bind(browser, window, tab, view)
-                .expect("initial tab belongs to this window"),
+        Ok(Self {
+            binding: registry.bind(browser, window, tab, view)?,
             epoch: registry.engine_epoch(),
-        }
+        })
     }
 
     fn current(self, registry: &Registry, tab: TabId) -> bool {

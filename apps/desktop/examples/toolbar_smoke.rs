@@ -9,6 +9,7 @@ struct KeyboardProbe {
     stage: usize,
     close_after_frame: bool,
     disconnect_after_frame: bool,
+    restart_after_disconnect: bool,
     previous_route: Option<StreamRoute>,
     title_reset_requested: Rc<Cell<bool>>,
     deadline: Instant,
@@ -24,6 +25,11 @@ impl KeyboardProbe {
         if Instant::now() >= self.deadline {
             eprintln!("Timed out at stage {}", self.stage);
             window.remove_window();
+            return;
+        }
+
+        if self.restart_after_disconnect && self.stage >= 2 {
+            self.advance_restart(window, cx);
             return;
         }
 
@@ -97,6 +103,16 @@ impl KeyboardProbe {
                     && page.address.is_empty()
                     && !page.loading
                     && page.status == "Нет связи с Servo";
+                if self.restart_after_disconnect && retired {
+                    if page.can_restart_engine() {
+                        let focus = page.restart_focus.clone();
+                        window.focus(&focus, cx);
+                        self.stage = 2;
+                    }
+                    window.refresh();
+                    self.schedule(window);
+                    return;
+                }
                 if !retired {
                     eprintln!(
                         "Stale state after EOF: frame={}, origin={}, title={:?}, native_title={native_title:?}, title_reset={title_reset}, loading={}",
@@ -227,15 +243,67 @@ impl KeyboardProbe {
         self.stage += 1;
         self.schedule(window);
     }
+
+    fn advance_restart(mut self, window: &mut Window, cx: &mut App) {
+        let page = self.page.read(cx);
+        if self.stage == 2 {
+            assert!(page.can_restart_engine(), "owned Servo has not been reaped");
+            assert!(page.restart_focus.is_focused(window));
+            let enter = gpui::Keystroke::parse("enter").unwrap();
+            window.dispatch_keystroke(enter.clone(), cx);
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: enter }),
+                cx,
+            );
+            assert!(
+                self.page.read(cx).input.is_some(),
+                "activating the actual restart button did not launch a stream"
+            );
+            self.stage = 3;
+        } else {
+            let previous = self.previous_route.expect("retired original stream");
+            let at_start = page.local_origin.as_ref().is_some_and(|url| {
+                url.host_str() == Some("127.0.0.1")
+                    && url.path() == "/"
+                    && page.address == url.as_str()
+            });
+            let restarted = page.tab == previous.binding.tab()
+                && page.registry.engine_epoch() != previous.epoch
+                && page
+                    .registry
+                    .for_tab(page.tab)
+                    .is_some_and(|binding| binding != previous.binding)
+                && !previous.current(&page.registry, page.tab)
+                && !page.closed
+                && page.input.is_some()
+                && page.frame.is_some()
+                && !page.loading
+                && at_start
+                && page.page_title == "Aether"
+                && page.address_input.is_empty()
+                && page.page_zoom == 100;
+            if restarted {
+                self.passed.set(true);
+                window.remove_window();
+                return;
+            }
+        }
+        window.refresh();
+        self.schedule(window);
+    }
 }
 
 fn main() {
     let close_after_frame = std::env::args()
         .skip(1)
         .any(|arg| arg == "--close-after-frame");
-    let disconnect_after_frame = std::env::args()
+    let restart_after_disconnect = std::env::args_os()
         .skip(1)
-        .any(|arg| arg == "--disconnect-after-frame");
+        .any(|arg| arg == "--restart-after-disconnect");
+    let disconnect_after_frame = restart_after_disconnect
+        || std::env::args()
+            .skip(1)
+            .any(|arg| arg == "--disconnect-after-frame");
     let host = std::env::var_os("AETHER_ENGINE_HOST")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -282,6 +350,7 @@ fn main() {
                 stage: 0,
                 close_after_frame,
                 disconnect_after_frame,
+                restart_after_disconnect,
                 previous_route: None,
                 title_reset_requested,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -300,7 +369,9 @@ fn main() {
         .detach();
     });
     assert!(passed.get(), "GPUI smoke failed");
-    if disconnect_after_frame {
+    if restart_after_disconnect {
+        println!("Aether: reaped Servo and opened the local start page with a new binding");
+    } else if disconnect_after_frame {
         println!("Aether: disconnected Servo view retired");
     } else if close_after_frame {
         println!("Aether: live Servo frame displayed; app close requested");
