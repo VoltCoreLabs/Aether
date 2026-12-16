@@ -99,6 +99,17 @@ fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<C
     }
 }
 
+fn is_fullscreen_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
+    let mods = key.modifiers;
+    let key_name = if macos { "f" } else { "f11" };
+    key.key.eq_ignore_ascii_case(key_name)
+        && mods.control == macos
+        && mods.platform == macos
+        && !mods.alt
+        && !mods.shift
+        && !mods.function
+}
+
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
     let modifiers = key.modifiers;
     (modifiers.control ^ modifiers.platform)
@@ -244,7 +255,14 @@ impl Render for StartPage {
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if let Some(action) = tab_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                if is_fullscreen_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        window.toggle_fullscreen();
+                    }
+                } else if let Some(action) =
+                    tab_shortcut(&event.keystroke, cfg!(target_os = "macos"))
+                {
                     cx.stop_propagation();
                     if event.is_held {
                         return;
@@ -1299,6 +1317,50 @@ mod tab_shortcut_tests {
             for macos in [false, true] {
                 assert_eq!(tab_shortcut(&key, macos), None, "{input}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_accepts_only_the_native_window_shortcut() {
+        assert!(is_fullscreen_shortcut(
+            &gpui::Keystroke::parse("f11").unwrap(),
+            false
+        ));
+        assert!(is_fullscreen_shortcut(
+            &gpui::Keystroke::parse("ctrl-cmd-f").unwrap(),
+            true
+        ));
+
+        for key in [
+            "f",
+            "ctrl-f",
+            "cmd-f",
+            "ctrl-cmd-f",
+            "ctrl-f11",
+            "alt-f11",
+            "shift-f11",
+        ] {
+            assert!(
+                !is_fullscreen_shortcut(&gpui::Keystroke::parse(key).unwrap(), false),
+                "{key}"
+            );
+        }
+        for key in [
+            "f11",
+            "ctrl-f",
+            "cmd-f",
+            "ctrl-shift-cmd-f",
+            "ctrl-alt-cmd-f",
+        ] {
+            assert!(
+                !is_fullscreen_shortcut(&gpui::Keystroke::parse(key).unwrap(), true),
+                "{key}"
+            );
         }
     }
 }
