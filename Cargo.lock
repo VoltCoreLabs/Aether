@@ -628,6 +628,10 @@ name = "browser-domain"
 version = "0.1.0-dev"
 
 [[package]]
+name = "browser-platform"
+version = "0.1.0-dev"
+
+[[package]]
 name = "browser-storage"
 version = "0.1.0-dev"
 dependencies = [
