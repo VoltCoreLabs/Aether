@@ -42,7 +42,7 @@ fn stream() {
     println!("AE01");
     let _ = io::stdout().flush();
     let address = format!("AETHER_URL=http://127.0.0.1:{port}/");
-    let _ = write_packet(b'E', address.as_bytes());
+    let _ = write_event(address.as_bytes());
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(Some(control)) = Control::read(&mut input) {
@@ -88,8 +88,7 @@ fn stream() {
                 Control::Navigate(value) => {
                     let accepted = url::Url::parse(&value).is_ok_and(|url| engine.navigate(url));
                     if !accepted
-                        && write_packet(
-                            b'E',
+                        && write_event(
                             "AETHER_ERROR=Доступны только страницы локального сервера Aether"
                                 .as_bytes(),
                         )
@@ -111,7 +110,7 @@ fn stream() {
 
         engine.tick();
         for event in engine.events() {
-            if write_packet(b'E', event.wire_message().as_bytes()).is_err() {
+            if write_event(event.wire_message().as_bytes()).is_err() {
                 break 'session;
             }
         }
@@ -127,29 +126,16 @@ fn stream() {
     engine.shutdown();
 }
 
-fn write_packet(tag: u8, payload: &[u8]) -> io::Result<()> {
-    if payload.len() > 4096 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+fn write_event(payload: &[u8]) -> io::Result<()> {
+    let header = render_bridge::event_header(payload.len())?;
     let mut stdout = io::stdout().lock();
-    stdout.write_all(&[tag])?;
-    stdout.write_all(&(payload.len() as u32).to_le_bytes())?;
+    stdout.write_all(&header)?;
     stdout.write_all(payload)?;
     stdout.flush()
 }
 
 fn write_frame(width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
-    if !(1..=4096).contains(&width)
-        || !(1..=4096).contains(&height)
-        || rgba.len() != (width * height * 4) as usize
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut header = [0; 13];
-    header[0] = b'F';
-    header[1..5].copy_from_slice(&(8 + rgba.len() as u32).to_le_bytes());
-    header[5..9].copy_from_slice(&width.to_le_bytes());
-    header[9..].copy_from_slice(&height.to_le_bytes());
+    let header = render_bridge::frame_header(width, height, rgba.len())?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(&header)?;
     stdout.write_all(rgba)?;
