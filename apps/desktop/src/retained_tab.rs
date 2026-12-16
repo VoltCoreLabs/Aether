@@ -8,6 +8,30 @@ pub(super) enum RestoreError {
     ViewBusy,
 }
 
+pub(super) const TAB_CLOSED_STATUS: &str = "Вкладка закрыта";
+const VIEW_UNAVAILABLE_STATUS: &str = "Нет связи с Servo. Вкладка остаётся закрытой.";
+const VIEW_BUSY_STATUS: &str = "Servo занят. Повторите восстановление позже.";
+const RESTORE_ERROR_PREFIX: &str = "Не удалось восстановить вкладку: ";
+
+/// Queue acceptance retires old close/restore feedback but adds no banner.
+/// Actual engine status remains until the engine or another action changes it.
+pub(super) fn restore_status(status: &mut String, result: Result<(), RestoreError>) {
+    match result {
+        Ok(()) => {
+            if matches!(
+                status.as_str(),
+                TAB_CLOSED_STATUS | VIEW_UNAVAILABLE_STATUS | VIEW_BUSY_STATUS
+            ) || status.starts_with(RESTORE_ERROR_PREFIX)
+            {
+                status.clear();
+            }
+        }
+        Err(RestoreError::ViewUnavailable) => *status = VIEW_UNAVAILABLE_STATUS.into(),
+        Err(RestoreError::ViewBusy) => *status = VIEW_BUSY_STATUS.into(),
+        Err(RestoreError::Model(error)) => *status = format!("{RESTORE_ERROR_PREFIX}{error:?}"),
+    }
+}
+
 /// Restore the metadata only after the retained view's queue accepts Show.
 /// Queue acceptance does not confirm that the engine has displayed the view.
 pub(super) fn restore_retained_tab<C>(
@@ -30,7 +54,7 @@ pub(super) fn restore_retained_tab<C>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RestoreError, restore_retained_tab};
+    use super::{RestoreError, restore_retained_tab, restore_status};
     use browser_domain::{
         BrowserCommand::{CloseTab, CreateProfile, CreateWorkspace, OpenTab, OpenWindow},
         BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
@@ -103,6 +127,53 @@ mod tests {
         let window = state.window(window_id).unwrap();
         assert_eq!(window.active_tab(), Some(tab_id));
         assert!(window.recently_closed().is_empty());
+    }
+
+    #[test]
+    fn accepting_restore_clears_only_old_close_or_restore_feedback() {
+        for text in [
+            "Вкладка закрыта",
+            "Нет связи с Servo. Вкладка остаётся закрытой.",
+            "Servo занят. Повторите восстановление позже.",
+            "Не удалось восстановить вкладку: TabNotRecentlyClosed",
+        ] {
+            let mut status = text.to_owned();
+            restore_status(&mut status, Ok(()));
+            assert!(status.is_empty());
+        }
+        for text in [
+            "",
+            "Загрузка страницы…",
+            "Ошибка Servo: test",
+            "Нет связи с Servo",
+        ] {
+            let mut status = text.to_owned();
+            restore_status(&mut status, Ok(()));
+            assert_eq!(status, text);
+        }
+    }
+
+    #[test]
+    fn failed_restore_preserves_its_previous_user_messages() {
+        let cases = [
+            (
+                RestoreError::ViewUnavailable,
+                "Нет связи с Servo. Вкладка остаётся закрытой.",
+            ),
+            (
+                RestoreError::ViewBusy,
+                "Servo занят. Повторите восстановление позже.",
+            ),
+            (
+                RestoreError::Model(BrowserError::TabNotRecentlyClosed),
+                "Не удалось восстановить вкладку: TabNotRecentlyClosed",
+            ),
+        ];
+        for (error, expected) in cases {
+            let mut status = "Вкладка закрыта".to_owned();
+            restore_status(&mut status, Err(error));
+            assert_eq!(status, expected);
+        }
     }
 
     #[test]

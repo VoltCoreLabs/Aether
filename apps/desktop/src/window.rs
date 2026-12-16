@@ -498,7 +498,7 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = true;
-                self.status = "Вкладка закрыта".into();
+                self.status = retained_tab::TAB_CLOSED_STATUS.into();
                 self.send(Control::Hide);
                 cx.notify();
             }
@@ -512,26 +512,12 @@ impl StartPage {
             .as_ref()
             .filter(|_| self.registry.for_tab(self.tab).is_some())
             .map(|sender| (sender, Control::Show));
-        self.status = match retained_tab::restore_retained_tab(
-            &mut self.browser,
-            self.window_id,
-            self.tab,
-            show,
-        ) {
-            Ok(()) => {
-                self.closed = false;
-                "Открытие вкладки запрошено".into()
-            }
-            Err(retained_tab::RestoreError::ViewUnavailable) => {
-                "Нет связи с Servo. Вкладка остаётся закрытой.".into()
-            }
-            Err(retained_tab::RestoreError::ViewBusy) => {
-                "Servo занят. Повторите восстановление позже.".into()
-            }
-            Err(retained_tab::RestoreError::Model(error)) => {
-                format!("Не удалось восстановить вкладку: {error:?}")
-            }
-        };
+        let result =
+            retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
+        if result.is_ok() {
+            self.closed = false;
+        }
+        retained_tab::restore_status(&mut self.status, result);
         cx.notify();
     }
 
