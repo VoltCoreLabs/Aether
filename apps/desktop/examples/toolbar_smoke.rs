@@ -37,18 +37,30 @@ impl KeyboardProbe {
                 self.schedule(window);
                 return;
             }
-            if viewport.origin.x != px(8.)
-                || (viewport.origin.x + viewport.size.width + px(8.) - window_size.width).abs()
+            let inset = if window.is_fullscreen() || window.is_simple_fullscreen() {
+                px(0.)
+            } else {
+                match std::env::var("AETHER_VIEWPORT").as_deref() {
+                    Ok("compact") => px(4.),
+                    Ok("spacious") => px(16.),
+                    Ok("flush") => px(0.),
+                    _ => px(8.),
+                }
+            };
+            if viewport.origin.x != inset
+                || (viewport.origin.x + viewport.size.width + inset - window_size.width).abs()
                     > px(1.)
-                || viewport.origin.y < px(60.)
-                || viewport.origin.y + viewport.size.height > window_size.height
+                || viewport.origin.y != px(52.) + inset
+                || (viewport.origin.y + viewport.size.height + inset - window_size.height).abs()
+                    > px(1.)
             {
                 eprintln!(
-                    "Web content overlaps the toolbar or exceeds its window: {viewport:?}, {window_size:?}"
+                    "Unexpected WebContent bounds: {viewport:?}, window={window_size:?}, inset={inset:?}"
                 );
                 window.remove_window();
                 return;
             }
+            println!("Aether: viewport={viewport:?}, window={window_size:?}, inset={inset:?}");
         }
         if self.close_after_frame {
             self.passed.set(true);
