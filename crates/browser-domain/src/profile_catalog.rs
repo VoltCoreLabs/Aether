@@ -1,5 +1,5 @@
-use super::{normalized_name, profile_storage_id::ProfileStorageId};
-use std::collections::{BTreeMap, btree_map::Entry};
+use super::{BrowserState, ProfileId, normalized_name, profile_storage_id::ProfileStorageId};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 /// Profile metadata keyed by durable storage ID, not display name.
 ///
@@ -43,5 +43,63 @@ impl ProfileCatalog {
     /// List metadata in stable storage ID order.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = (ProfileStorageId, &str)> + '_ {
         self.by_id.iter().map(|(&id, name)| (id, name.as_str()))
+    }
+}
+
+/// An immutable, one-to-one snapshot for one live model. Rebuild when that
+/// model changes. These identifiers do not grant access to profile storage.
+#[derive(Debug)]
+pub struct ProfileBindings {
+    by_storage: HashMap<ProfileStorageId, ProfileId>,
+    by_live: HashMap<ProfileId, ProfileStorageId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileBindingError {
+    UnknownStorage(ProfileStorageId),
+    UnknownLive(ProfileId),
+    DuplicateStorage(ProfileStorageId),
+    DuplicateLive(ProfileId),
+}
+
+impl ProfileCatalog {
+    /// Validate explicit pairs supplied by the owner of the model. Never
+    /// infer an association from display names, numeric values or iteration
+    /// order. Unselected catalog entries and live profiles remain unbound.
+    pub fn bind_profiles(
+        &self,
+        state: &BrowserState,
+        pairs: impl IntoIterator<Item = (ProfileStorageId, ProfileId)>,
+    ) -> Result<ProfileBindings, ProfileBindingError> {
+        let mut by_storage = HashMap::new();
+        let mut by_live = HashMap::new();
+        for (storage, live) in pairs {
+            if !self.by_id.contains_key(&storage) {
+                return Err(ProfileBindingError::UnknownStorage(storage));
+            }
+            if state.profile(live).is_none() {
+                return Err(ProfileBindingError::UnknownLive(live));
+            }
+            if by_storage.insert(storage, live).is_some() {
+                return Err(ProfileBindingError::DuplicateStorage(storage));
+            }
+            if by_live.insert(live, storage).is_some() {
+                return Err(ProfileBindingError::DuplicateLive(live));
+            }
+        }
+        Ok(ProfileBindings {
+            by_storage,
+            by_live,
+        })
+    }
+}
+
+impl ProfileBindings {
+    pub fn live_id(&self, storage: ProfileStorageId) -> Option<ProfileId> {
+        self.by_storage.get(&storage).copied()
+    }
+
+    pub fn storage_id(&self, live: ProfileId) -> Option<ProfileStorageId> {
+        self.by_live.get(&live).copied()
     }
 }
