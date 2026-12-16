@@ -242,6 +242,15 @@ pub enum BrowserCommand {
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
     },
+    /// Order a subtree before a sibling, or last if `before` is None.
+    /// The current parent must still match, even for an append.
+    ReorderFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        before: Option<FolderId>,
+    },
     /// Record native window focus, not a request to bring the window forward.
     ReportWindowFocus {
         window_id: WindowId,
@@ -319,6 +328,13 @@ pub enum BrowserEvent {
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
     },
+    FolderReordered {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        before: Option<FolderId>,
+    },
     /// Repeated reports and late blur notifications are replayable.
     WindowFocusReported {
         window_id: WindowId,
@@ -351,6 +367,7 @@ pub enum BrowserError {
     DuplicateFolderId,
     FolderNotFound,
     FolderWorkspaceMismatch,
+    FolderParentMismatch,
     FolderCycle,
 }
 
@@ -358,6 +375,7 @@ pub enum BrowserError {
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
     folders: HashMap<FolderId, folders::Folder>,
+    folder_order: HashMap<(WorkspaceId, Option<FolderId>), Vec<FolderId>>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
@@ -502,6 +520,19 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
                 parent,
+            },
+            BrowserCommand::ReorderFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
+            } => BrowserEvent::FolderReordered {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
             },
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
@@ -750,6 +781,13 @@ impl BrowserState {
                 workspace_id,
                 parent,
             } => self.move_folder(id, profile_id, workspace_id, parent)?,
+            BrowserEvent::FolderReordered {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                before,
+            } => self.reorder_folder(id, profile_id, workspace_id, parent, before)?,
             BrowserEvent::WindowFocusReported { window_id, focused } => {
                 if !self.windows.contains_key(&window_id) {
                     return Err(BrowserError::WindowNotFound);
