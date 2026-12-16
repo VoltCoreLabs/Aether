@@ -398,3 +398,4 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod registry;
+pub mod session;
