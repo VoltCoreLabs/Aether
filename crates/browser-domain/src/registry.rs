@@ -1,16 +1,36 @@
 //! One registry per supervised engine. Keep it alive across process and view replacements.
 use super::{BrowserState, TabId, WindowId};
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::HashMap,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 id_type!(ViewId);
 id_type!(NavigationId);
 
+// Process-local identity, not a wire ID. Local counters can coincide across
+// registries, including one created after its predecessor was dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegistryId(u64);
+
+impl Default for RegistryId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("registry identity exhausted");
+        Self(id)
+    }
+}
+
 /// Token for routing a supervised child process's lifecycle notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EngineEpoch(u64);
+pub struct EngineEpoch(RegistryId, u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
+    owner: RegistryId,
     tab: TabId,
     view: ViewId,
     generation: u64,
@@ -47,6 +67,7 @@ pub enum RegistryError {
 
 #[derive(Default)]
 pub struct Registry {
+    owner: RegistryId,
     by_tab: HashMap<TabId, Binding>,
     by_view: HashMap<ViewId, Binding>,
     pending: HashMap<TabId, Navigation>,
@@ -63,7 +84,7 @@ impl Registry {
         Ok(self.sequence)
     }
     pub fn engine_epoch(&self) -> EngineEpoch {
-        EngineEpoch(self.epoch)
+        EngineEpoch(self.owner, self.epoch)
     }
 
     /// Retire the mappings and unfinished requests for a stopped child.
@@ -95,6 +116,7 @@ impl Registry {
             return Err(RegistryError::Occupied);
         }
         let binding = Binding {
+            owner: self.owner,
             tab,
             view,
             generation: self.next()?,
@@ -119,12 +141,18 @@ impl Registry {
         self.pending.insert(binding.tab, request);
         Ok(request)
     }
+    /// Check a navigation issued by this registry without consuming it.
+    /// Only the current request for the live binding can still be pending.
+    /// This checks an in-process token, not data received from the engine.
+    pub fn is_pending(&self, request: Navigation) -> bool {
+        self.pending.get(&request.binding.tab) == Some(&request)
+    }
+
     pub fn complete(&mut self, request: Navigation) -> bool {
-        let tab = request.binding.tab;
-        if self.pending.get(&tab) != Some(&request) {
+        if !self.is_pending(request) {
             return false;
         }
-        self.pending.remove(&tab);
+        self.pending.remove(&request.binding.tab);
         true
     }
     pub fn detach(&mut self, binding: Binding) -> bool {

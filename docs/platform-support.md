@@ -1,8 +1,8 @@
 # Поддержка платформ — P00.7
 
-Статус на 14.12.2026: нативная сборка всех четырёх CI targets подтверждена;
-minimum OS/glibc и GPU requirements не определены. Зелёная компиляция не
-означает стабильную поддержку.
+Исторический прогон от 14.12.2026 подтвердил нативную сборку всех четырёх целей.
+Текущий автоматический CI проверяет Linux и Windows. Minimum OS/glibc и GPU
+requirements не определены; успешная сборка не означает стабильную поддержку.
 
 ## Цели и свидетельства
 
@@ -25,9 +25,8 @@ GPU/драйверы и обязательные графические API. Н�
 hardware acceleration или sandbox availability поддержанными без измерений.
 Windows проверялся локально на Windows 11/SDK 10.0.26100 и CI `windows-2025`;
 Linux build smoke проверялся на Arch rolling/glibc 2.44 и CI `ubuntu-24.04`;
-macOS CI использует `macos-15` и `macos-15-intel`. Эти runner/runtime версии
-не являются minimum OS. Linux software Mesa/Xvfb не подтверждает аппаратный
-GPU. macOS CI compile не подтверждает запуск на Metal.
+Исторические образы CI для macOS не определяют minimum OS и не подтверждают
+запуск на Metal. Linux software Mesa/Xvfb не подтверждает аппаратный GPU.
 
 ## Критерии повышения статуса
 

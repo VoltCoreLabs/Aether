@@ -13,6 +13,9 @@
   failure probe проверен в
   [Actions run 49222593892](https://github.com/VoltCoreLabs/Aether/actions/runs/49222593892).
 
+Текущая матрица `native` включает Linux и Windows. Оба результата
+учитываются в `ci-gate` через общий результат `native`.
+
 ## Рекомендуемое правило для `main`
 
 Владелец репозитория должен добавить ruleset для branch `main` в

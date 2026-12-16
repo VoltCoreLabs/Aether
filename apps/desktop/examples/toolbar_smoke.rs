@@ -8,6 +8,9 @@ struct KeyboardProbe {
     page: gpui::Entity<StartPage>,
     stage: usize,
     close_after_frame: bool,
+    disconnect_after_frame: bool,
+    previous_route: Option<StreamRoute>,
+    title_reset_requested: Rc<Cell<bool>>,
     deadline: Instant,
     passed: Rc<Cell<bool>>,
 }
@@ -25,6 +28,86 @@ impl KeyboardProbe {
         }
 
         let page = self.page.read(cx);
+        if self.disconnect_after_frame {
+            if self.previous_route.is_none()
+                && page.frame.is_some()
+                && let Some(origin) = page.local_origin.as_ref()
+                && !page.page_title.is_empty()
+                && !page.loading
+                && page.bounds.get().size.width > px(0.)
+                && page.bounds.get().size.height > px(0.)
+            {
+                let expected_title = window_title(&page.page_title, page.closed);
+                if self.stage == 0 {
+                    // The initial page is titled Aether, so it cannot expose a
+                    // native title left behind by a normal disconnect.
+                    let about = origin.join("/about").expect("local about page");
+                    self.page.update(cx, |page, cx| {
+                        page.address_input = about.to_string();
+                        page.submit_address(cx);
+                    });
+                    self.stage = 1;
+                } else if !page.title_changed && expected_title != "Aether" {
+                    let native_title = window.window_title();
+                    assert!(native_title.is_empty() || native_title == expected_title);
+                    let route = StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("bound live view"),
+                        epoch: page.registry.engine_epoch(),
+                    };
+                    assert!(route.current(&page.registry, page.tab));
+                    self.previous_route = Some(route);
+                    // Close only this example's command pipe. The real host exits on
+                    // EOF; the normal reader must then retire the view on its own.
+                    self.page.update(cx, |page, cx| {
+                        assert!(page.input.take().is_some());
+                        cx.notify();
+                    });
+                }
+            } else if let Some(previous) = self.previous_route
+                && page.registry.engine_epoch() != previous.epoch
+            {
+                if page.title_changed {
+                    // The notification may arrive just before the render that
+                    // applies the title. Check again after that render.
+                    window.refresh();
+                    self.schedule(window);
+                    return;
+                }
+                let native_title = window.window_title();
+                let title_reset = self.title_reset_requested.get()
+                    && (native_title.is_empty() || native_title == "Aether");
+                let retired = title_reset
+                    && !previous.current(&page.registry, page.tab)
+                    && page.registry.for_tab(page.tab).is_none()
+                    && page.registry.lookup(previous.binding.view()).is_none()
+                    && page.frame.is_none()
+                    && page.cursor == gpui::CursorStyle::Arrow
+                    && page.bounds.get() == Bounds::default()
+                    && page.last_size.get() == (0, 0, 0)
+                    && page.scale.get() == 1.
+                    && page.input.is_none()
+                    && page.local_origin.is_none()
+                    && page.page_title.is_empty()
+                    && page.address.is_empty()
+                    && !page.loading
+                    && page.status == "Нет связи с Servo";
+                if !retired {
+                    eprintln!(
+                        "Stale state after EOF: frame={}, origin={}, title={:?}, native_title={native_title:?}, title_reset={title_reset}, loading={}",
+                        page.frame.is_some(),
+                        page.local_origin.is_some(),
+                        page.page_title,
+                        page.loading
+                    );
+                }
+                self.passed.set(retired);
+                window.remove_window();
+                return;
+            }
+            window.refresh();
+            self.schedule(window);
+            return;
+        }
         if page.frame.is_none() {
             self.schedule(window);
             return;
@@ -37,18 +120,30 @@ impl KeyboardProbe {
                 self.schedule(window);
                 return;
             }
-            if viewport.origin.x != px(8.)
-                || (viewport.origin.x + viewport.size.width + px(8.) - window_size.width).abs()
+            let inset = if window.is_fullscreen() || window.is_simple_fullscreen() {
+                px(0.)
+            } else {
+                match std::env::var("AETHER_VIEWPORT").as_deref() {
+                    Ok("compact") => px(4.),
+                    Ok("spacious") => px(16.),
+                    Ok("flush") => px(0.),
+                    _ => px(8.),
+                }
+            };
+            if viewport.origin.x != inset
+                || (viewport.origin.x + viewport.size.width + inset - window_size.width).abs()
                     > px(1.)
-                || viewport.origin.y < px(60.)
-                || viewport.origin.y + viewport.size.height > window_size.height
+                || viewport.origin.y != px(52.) + inset
+                || (viewport.origin.y + viewport.size.height + inset - window_size.height).abs()
+                    > px(1.)
             {
                 eprintln!(
-                    "Web content overlaps the toolbar or exceeds its window: {viewport:?}, {window_size:?}"
+                    "Unexpected WebContent bounds: {viewport:?}, window={window_size:?}, inset={inset:?}"
                 );
                 window.remove_window();
                 return;
             }
+            println!("Aether: viewport={viewport:?}, window={window_size:?}, inset={inset:?}");
         }
         if self.close_after_frame {
             self.passed.set(true);
@@ -109,6 +204,9 @@ fn main() {
     let close_after_frame = std::env::args()
         .skip(1)
         .any(|arg| arg == "--close-after-frame");
+    let disconnect_after_frame = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--disconnect-after-frame");
     let host = std::env::var_os("AETHER_ENGINE_HOST")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -134,10 +232,29 @@ fn main() {
         let open = cx.open_window(WindowOptions::default(), move |window, cx| {
             window.set_window_title("Aether • Keyboard smoke");
             let page = cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx));
+            let title_reset_requested = Rc::new(Cell::new(false));
+            if disconnect_after_frame {
+                let observed = title_reset_requested.clone();
+                // Some GPUI backends do not expose their current native title.
+                // Observe the EOF invalidation before render consumes it there.
+                cx.observe(&page, move |page, cx| {
+                    let page = page.read(cx);
+                    if page.status == "Нет связи с Servo"
+                        && page.registry.for_tab(page.tab).is_none()
+                        && page.title_changed
+                    {
+                        observed.set(true);
+                    }
+                })
+                .detach();
+            }
             KeyboardProbe {
                 page: page.clone(),
                 stage: 0,
                 close_after_frame,
+                disconnect_after_frame,
+                previous_route: None,
+                title_reset_requested,
                 deadline: Instant::now() + Duration::from_secs(10),
                 passed: finished,
             }
@@ -153,8 +270,10 @@ fn main() {
         })
         .detach();
     });
-    assert!(passed.get(), "GPUI focus or activation mismatch");
-    if close_after_frame {
+    assert!(passed.get(), "GPUI smoke failed");
+    if disconnect_after_frame {
+        println!("Aether: disconnected Servo view retired");
+    } else if close_after_frame {
         println!("Aether: live Servo frame displayed; app close requested");
     } else {
         println!("Aether: keyboard focus, close/restore and zoom passed");

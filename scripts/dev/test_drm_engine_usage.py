@@ -1,6 +1,41 @@
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from drm_engine_usage import DrmSample, EngineUsage, parse_fdinfo
+from drm_engine_usage import DrmSample, EngineUsage, ProcessPeaks, parse_fdinfo
+
+
+class ProcessPeaksTest(unittest.TestCase):
+    def test_tracks_each_counter_independently_across_status_reads(self):
+        peaks = ProcessPeaks()
+        peaks.observe("VmRSS:\t4096 kB\nVmHWM: 5120 kB\nThreads: 5\n")
+        peaks.observe("VmRSS: 4608 kB\nVmHWM: 6144 kB\nThreads: 3\n")
+        peaks.observe("VmRSS: 3000 kB\nThreads: 7\n")
+        report = peaks.summary()
+        self.assertIn("3 status samples", report)
+        self.assertIn("sampled VmRSS peak: 4608 kB", report)
+        self.assertIn("highest VmHWM read: 6144 kB", report)
+        self.assertIn("sampled Threads peak: 7", report)
+
+    def test_unknown_units_missing_data_and_zero_are_distinct(self):
+        peaks = ProcessPeaks()
+        peaks.observe("Name: unrelated\nVmSize: 12345 kB\nVmRSS: 1 MB\nVmHWM: -2 kB\nThreads: 4 kB\n")
+        self.assertIn("0 status samples", peaks.summary())
+        self.assertEqual(peaks.summary().count("not measured"), 3)
+        peaks.observe("VmRSS: 0 kB\n")
+        report = peaks.summary()
+        self.assertIn("1 status sample", report)
+        self.assertIn("sampled VmRSS peak: 0 kB", report)
+        self.assertEqual(report.count("not measured"), 2)
+        self.assertNotIn("unrelated", report)
+
+    def test_restricted_or_exited_child_does_not_invent_a_measurement(self):
+        peaks = ProcessPeaks()
+        for error in (PermissionError, FileNotFoundError):
+            with patch.object(Path, "read_text", autospec=True, side_effect=error) as read:
+                peaks.sample(1234)
+                self.assertEqual(read.call_args.args[0], Path("/proc/1234/status"))
+        self.assertIn("0 status samples", peaks.summary())
 
 
 class EngineUsageTest(unittest.TestCase):
