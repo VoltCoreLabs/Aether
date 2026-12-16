@@ -1,9 +1,13 @@
-//! One registry per engine session. Keep it alive across view replacements.
+//! One registry per supervised engine. Keep it alive across process and view replacements.
 use super::{BrowserState, TabId, WindowId};
 use std::{collections::HashMap, num::NonZeroU64};
 
 id_type!(ViewId);
 id_type!(NavigationId);
+
+/// Token for routing a supervised child process's lifecycle notification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EngineEpoch(u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -47,6 +51,7 @@ pub struct Registry {
     by_view: HashMap<ViewId, Binding>,
     pending: HashMap<TabId, Navigation>,
     sequence: u64,
+    epoch: u64,
 }
 
 impl Registry {
@@ -57,6 +62,24 @@ impl Registry {
             .ok_or(RegistryError::Exhausted)?;
         Ok(self.sequence)
     }
+    pub fn engine_epoch(&self) -> EngineEpoch {
+        EngineEpoch(self.epoch)
+    }
+
+    /// Retire the mappings and unfinished requests for a stopped child.
+    /// The caller captures its epoch when launching, so a late exit notification
+    /// cannot remove bindings created for the replacement process.
+    pub fn invalidate_engine(&mut self, exited: EngineEpoch) -> Result<bool, RegistryError> {
+        if exited != self.engine_epoch() {
+            return Ok(false);
+        }
+        self.epoch = self.next()?;
+        self.by_tab.clear();
+        self.by_view.clear();
+        self.pending.clear();
+        Ok(true)
+    }
+
     pub fn bind(
         &mut self,
         state: &BrowserState,
