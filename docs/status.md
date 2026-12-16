@@ -698,6 +698,23 @@ Linux: `python3 -B -m unittest discover -s tests -p test_local_https.py -v` — 
 Это проверка фикстуры, не TLS в Servo: продуктовый запрет HTTPS, IPC/CI и
 системные корни не менялись. SEC-01 end-to-end, Windows и macOS не проверены.
 
+## 2026-12-16 · P03.6 · IN_PROGRESS — завершение читателя команд Servo
+
+При штатном EOF в `--stream` host дожидается потока чтения команд до
+`engine.shutdown()`. То же происходит после отключения канала команд.
+При одной лишь ошибке записи в stdout ожидания нет: stdin может оставаться
+открытым. Протокол AE01 и политика навигации не менялись.
+
+- Windows x64, `apps/engine-host`: `cargo test --locked --bin aether-engine-host control_reader_tests`
+  проверил пустую очередь, команду, EOF и отключение канала. Прошли
+  `cargo test --locked --test lifecycle`, `cargo build --locked`, fmt,
+  Clippy бинарного модуля и `sh scripts/dev/check-deps.sh` (Servo 0.9.0).
+- Три запуска реального `--stream` на встроенной странице завершились
+  с кодом 0: один с немедленным EOF и два с командой Hide и EOF после
+  первого кадра. Таймаут ожидания выхода после EOF — 20 с.
+- Linux и остановка при открытом stdin не проверялись. Это не полная
+  проверка завершения всех фоновых задач P03.6.
+
 ## 2026-12-16 · P03.6 · IN_PROGRESS — примеры API browser-domain
 
 [Руководство по модели и реестру](../crates/browser-domain/README.md)

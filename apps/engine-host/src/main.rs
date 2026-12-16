@@ -32,7 +32,7 @@ fn stream() {
     let _ = io::stdout().flush();
     let address = format!("AETHER_URL=http://127.0.0.1:{port}/");
     let _ = write_event(address.as_bytes());
-    std::thread::spawn(move || {
+    let mut control_reader = Some(std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(Some(control)) = Control::read(&mut input) {
             if control_tx.send(Some(control)).is_err() {
@@ -42,7 +42,7 @@ fn stream() {
         }
         let _ = control_tx.send(None);
         wake();
-    });
+    }));
 
     // Existing --stream callers must never receive this optional field.
     let report_history = std::env::args_os()
@@ -52,7 +52,7 @@ fn stream() {
     let mut size = (320, 180);
     'session: loop {
         for _ in 0..64 {
-            let control = match control_rx.try_recv() {
+            let control = match poll_control(&control_rx, &mut control_reader) {
                 Ok(Some(control)) => control,
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'session,
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -138,6 +138,22 @@ fn stream() {
     }
     engine.shutdown();
     pages.shutdown().expect("stop local page server");
+}
+
+fn poll_control(
+    rx: &mpsc::Receiver<Option<Control>>,
+    reader: &mut Option<std::thread::JoinHandle<()>>,
+) -> Result<Option<Control>, mpsc::TryRecvError> {
+    let next = rx.try_recv();
+    // Only the terminal marker or disconnect means the reader can no longer
+    // block in stdin. A failed stdout write alone does not close the input.
+    if matches!(next, Ok(None) | Err(mpsc::TryRecvError::Disconnected))
+        && let Some(reader) = reader.take()
+        && reader.join().is_err()
+    {
+        eprintln!("Control reader thread panicked");
+    }
+    next
 }
 
 fn write_event(payload: &[u8]) -> io::Result<()> {
@@ -229,6 +245,47 @@ mod display_event_tests {
 
             assert_eq!(message, format!("{prefix}{prefix_body}…"));
             assert!(render_bridge::event_header(message.len()).is_ok());
+        }
+    }
+}
+
+#[cfg(test)]
+mod control_reader_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_terminal_control_result_consumes_the_reader() {
+        let limit = Duration::from_secs(2);
+        for send_eof in [true, false] {
+            let (tx, rx) = mpsc::sync_channel(2);
+            let (go, start) = mpsc::sync_channel(1);
+            let (sent, ready) = mpsc::sync_channel(1);
+            let mut reader = Some(std::thread::spawn(move || {
+                start.recv_timeout(limit).unwrap();
+                tx.send(Some(Control::Hide)).unwrap();
+                if send_eof {
+                    tx.send(None).unwrap();
+                }
+                drop(tx);
+                sent.send(()).unwrap();
+            }));
+
+            assert_eq!(
+                poll_control(&rx, &mut reader),
+                Err(mpsc::TryRecvError::Empty)
+            );
+            assert!(reader.is_some());
+            go.send(()).unwrap();
+            ready.recv_timeout(limit).unwrap();
+            assert_eq!(poll_control(&rx, &mut reader), Ok(Some(Control::Hide)));
+            assert!(reader.is_some());
+            let expected = if send_eof {
+                Ok(None)
+            } else {
+                Err(mpsc::TryRecvError::Disconnected)
+            };
+            assert_eq!(poll_control(&rx, &mut reader), expected);
+            assert!(reader.is_none());
         }
     }
 }
