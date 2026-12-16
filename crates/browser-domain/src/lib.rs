@@ -21,6 +21,7 @@ macro_rules! id_type {
     };
 }
 
+id_type!(FolderId);
 id_type!(TabId);
 id_type!(ProfileId);
 id_type!(WorkspaceId);
@@ -168,6 +169,21 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Create a folder in an existing workspace. None denotes a root folder.
+    CreateFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        name: String,
+    },
+    /// Reparent a subtree without changing its workspace or moving tabs.
+    MoveFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+    },
     /// Record native window focus, not a request to bring the window forward.
     ReportWindowFocus {
         window_id: WindowId,
@@ -213,6 +229,19 @@ pub enum BrowserEvent {
         window_id: WindowId,
         tab_id: TabId,
     },
+    FolderCreated {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        name: String,
+    },
+    FolderMoved {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+    },
     /// Repeated reports and late blur notifications are replayable.
     WindowFocusReported {
         window_id: WindowId,
@@ -236,11 +265,16 @@ pub enum BrowserError {
     TabNotFound,
     TabNotInWindow,
     TabNotRecentlyClosed,
+    DuplicateFolderId,
+    FolderNotFound,
+    FolderWorkspaceMismatch,
+    FolderCycle,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
+    folders: HashMap<FolderId, folders::Folder>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
@@ -323,6 +357,30 @@ impl BrowserState {
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
             }
+            BrowserCommand::CreateFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            } => BrowserEvent::FolderCreated {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            },
+            BrowserCommand::MoveFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            } => BrowserEvent::FolderMoved {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            },
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
             }
@@ -495,6 +553,19 @@ impl BrowserState {
                 window.mru.retain(|t| *t != tab_id);
                 window.mru.push(tab_id);
             }
+            BrowserEvent::FolderCreated {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            } => self.create_folder(id, profile_id, workspace_id, parent, name)?,
+            BrowserEvent::FolderMoved {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            } => self.move_folder(id, profile_id, workspace_id, parent)?,
             BrowserEvent::WindowFocusReported { window_id, focused } => {
                 if !self.windows.contains_key(&window_id) {
                     return Err(BrowserError::WindowNotFound);
@@ -519,6 +590,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
         Ok(name.to_owned())
     }
 }
+pub mod folders;
 pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
