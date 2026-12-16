@@ -1,6 +1,7 @@
 //! In-memory layout of open windows, not a persistent session format.
 //! Capturing a layout does not authorize saving it or open any engine views.
 
+use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use std::collections::HashSet;
 
@@ -157,20 +158,54 @@ impl ProfileLayout {
 
     /// Recheck the snapshot's initial selection against a live model and its
     /// registry. Omit closed, background, reassigned and already bound tabs.
-    /// No views are created or reserved: recheck after any asynchronous work.
+    /// No views are created or reserved. Use [`Self::bind_lazy_candidate`]
+    /// to recheck the selected pair after any asynchronous work.
     pub fn lazy_candidates<'a>(
         &'a self,
         state: &'a BrowserState,
-        registry: &'a super::registry::Registry,
+        registry: &'a Registry,
     ) -> impl Iterator<Item = (WindowId, TabId)> + 'a {
         self.windows.iter().filter_map(move |saved| {
-            let tab = saved.active_tab?;
-            let window = state.window(saved.id)?;
-            (window.profile_id() == self.profile_id
-                && window.workspace_id() == saved.workspace_id
-                && window.active_tab() == Some(tab)
-                && registry.for_tab(tab).is_none())
-            .then_some((saved.id, tab))
+            let tab = self.current_selection(state, saved)?;
+            registry.for_tab(tab).is_none().then_some((saved.id, tab))
         })
+    }
+
+    fn current_selection(&self, state: &BrowserState, saved: &WindowLayout) -> Option<TabId> {
+        let tab = saved.active_tab?;
+        let window = state.window(saved.id)?;
+        (window.profile_id() == self.profile_id
+            && window.workspace_id() == saved.workspace_id
+            && window.active_tab() == Some(tab))
+        .then_some(tab)
+    }
+
+    /// Recheck and register a prepared view in one synchronous operation.
+    /// Pass the original pair from [`Self::lazy_candidates`] and the engine
+    /// epoch captured when starting the work, not the current selection/epoch.
+    ///
+    /// A replaced engine or mismatched selection returns [`RegistryError::Stale`].
+    /// Existing mappings and requests are never replaced. The host still owns
+    /// request cancellation and disposal of a rejected view.
+    pub fn bind_lazy_candidate(
+        &self,
+        state: &BrowserState,
+        registry: &mut Registry,
+        epoch: EngineEpoch,
+        candidate: (WindowId, TabId),
+        view: ViewId,
+    ) -> Result<Binding, RegistryError> {
+        let (window_id, tab_id) = candidate;
+        if registry.engine_epoch() != epoch {
+            return Err(RegistryError::Stale);
+        }
+        let index = self
+            .windows
+            .binary_search_by_key(&window_id, |saved| saved.id)
+            .map_err(|_| RegistryError::Stale)?;
+        if self.current_selection(state, &self.windows[index]) != Some(tab_id) {
+            return Err(RegistryError::Stale);
+        }
+        registry.bind(state, window_id, tab_id, view)
     }
 }
