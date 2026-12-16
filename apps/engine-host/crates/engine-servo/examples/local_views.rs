@@ -1,7 +1,7 @@
 //! Exercise two live local documents through the same Engine, not two Servo processes.
 use browser_engine::BrowserEngine;
 use engine_servo::local_views::{LocalViewPair, Slot};
-use engine_servo::{Action, Event};
+use engine_servo::{Action, Engine, Event};
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -56,7 +56,49 @@ fn wait_for(pair: &mut LocalViewPair, listener: &TcpListener, title: &str, size:
     }
 }
 
+fn verify_remaining(mut engine: Engine, slot: Slot, before: &str, size: (u32, u32)) {
+    assert_eq!(engine.title().as_deref(), Some(before));
+    engine.text("x");
+    let expected = format!("{before}x");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        engine.tick();
+        for event in engine.events() {
+            match event {
+                Event::Error(error) => panic!("remaining Servo view: {error}"),
+                Event::Url(url) => panic!("remaining view navigated after its peer closed: {url}"),
+                _ => {}
+            }
+        }
+        if let Some(frame) = engine.take_frame() {
+            assert_eq!(frame.len(), (size.0 * size.1 * 4) as usize);
+            if engine.title().as_deref() == Some(expected.as_str())
+                && frame.as_chunks::<4>().0.contains(&[18, 24, 39, 255])
+            {
+                println!("kept {slot:?}: {expected}, {}x{}", size.0, size.1);
+                engine.shutdown();
+                return;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "expected continued input on {slot:?}, got {:?}",
+            engine.title()
+        );
+        engine.wait(remaining.min(Duration::from_millis(20)));
+    }
+}
+
 fn main() -> Result<(), &'static str> {
+    let mut args = std::env::args().skip(1);
+    let flag = args.next();
+    let keep = match (flag.as_deref(), args.next()) {
+        (None, None) => None,
+        (Some("--keep-first"), None) => Some(Slot::First),
+        (Some("--keep-second"), None) => Some(Slot::Second),
+        _ => return Err("usage: local_views [--keep-first|--keep-second]"),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
@@ -93,7 +135,19 @@ fn main() -> Result<(), &'static str> {
             size,
         );
     }
-    pair.shutdown();
+    if let Some(slot) = keep {
+        let (_, size, _, value, next) = pages
+            .into_iter()
+            .find(|(candidate, ..)| *candidate == slot)
+            .expect("slot fixture");
+        pair.select(slot)?;
+        assert!(pair.focused(slot));
+        let before = format!("Input: Servo{value}{next}");
+        wait_for(&mut pair, &listener, &before, size);
+        verify_remaining(pair.into_active(), slot, &before, size);
+    } else {
+        pair.shutdown();
+    }
     println!("local view pair shut down");
     Ok(())
 }

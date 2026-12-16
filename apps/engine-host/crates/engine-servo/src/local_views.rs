@@ -205,6 +205,13 @@ impl LocalViewPair {
         Ok(self.parked.probe.events.take())
     }
 
+    /// Drop the parked view and take ownership of the already selected engine.
+    /// Its view, focus, document and rendering context remain in place.
+    pub fn into_active(self) -> Engine {
+        drop(self.parked);
+        self.engine
+    }
+
     pub fn shutdown(self) {
         drop(self.parked);
         self.engine.shutdown();
