@@ -1,0 +1,415 @@
+use render_bridge::control::Control;
+use render_bridge::split::{
+    self, BindingGeneration, Change, Command, Event, Extent, Focus, FocusGate, FocusGeneration,
+    FrameCredits, FrameKey, FrameSequence, FrameTag, HostPacket, Message, PageEvent, PageField,
+    RequestId, RoutedInput, SessionId, SizeGeneration, Slot, Surface, View, Viewport, WebInput,
+};
+use std::io::{Cursor, ErrorKind};
+use std::num::NonZeroUsize;
+use std::sync::mpsc::TrySendError;
+
+fn id(number: u64) -> SessionId {
+    SessionId::new(number).unwrap()
+}
+
+fn view(slot: Slot, generation: u64) -> View {
+    View {
+        slot,
+        generation: BindingGeneration::new(generation).unwrap(),
+    }
+}
+
+fn surface(view: View, size: u64) -> Surface {
+    Surface {
+        view,
+        size: SizeGeneration::new(size).unwrap(),
+    }
+}
+
+fn key(session: SessionId, surface: Surface, seq: u64) -> FrameKey {
+    FrameKey {
+        session,
+        tag: FrameTag {
+            surface,
+            sequence: FrameSequence::new(seq).unwrap(),
+        },
+    }
+}
+
+fn message<T>(session: SessionId, body: T) -> Message<T> {
+    Message { session, body }
+}
+
+fn focus(number: u64, target: Option<View>) -> Focus {
+    Focus {
+        generation: FocusGeneration::new(number).unwrap(),
+        target,
+    }
+}
+
+fn credits(session: SessionId, bytes: usize) -> FrameCredits {
+    FrameCredits::new(session, NonZeroUsize::new(bytes).unwrap())
+}
+
+#[test]
+fn the_opt_in_handshake_cannot_replace_the_legacy_fixture() {
+    // Literal AE01 fixture: its existing marker, event framing and BGRA conversion.
+    let old = b"AE01\nE\x02\0\0\0okF\x0c\0\0\0\x01\0\0\0\x01\0\0\0\x0a\x14\x1e\xff";
+    let mut legacy = &old[..];
+    render_bridge::handshake(&mut legacy).unwrap();
+    assert!(matches!(render_bridge::read_packet(&mut legacy).unwrap(),
+        render_bridge::Packet::Event(text) if text == "ok"));
+    assert!(matches!(render_bridge::read_packet(&mut legacy).unwrap(),
+        render_bridge::Packet::Frame { width: 1, height: 1, rgba } if rgba == [30, 20, 10, 255]));
+    assert!(legacy.is_empty());
+    assert_eq!(
+        split::read_hello(&mut &old[..]).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    let mut wire = Vec::new();
+    split::write_hello(&mut wire, id(7)).unwrap();
+    assert_eq!(&wire, b"AE02\n\x07\0\0\0\0\0\0\0");
+    assert_eq!(split::read_hello(&mut wire.as_slice()).unwrap(), id(7));
+    assert!(render_bridge::handshake(&mut wire.as_slice()).is_err());
+    assert_eq!(
+        split::read_hello(&mut &wire[..wire.len() - 1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn commands_round_trip_with_exact_routes_and_request_ids() {
+    let a = view(Slot::A, 4);
+    let b = view(Slot::B, 8);
+    let target = surface(b, 23);
+    let route = focus(5, Some(b));
+    let viewport = Viewport::new(Extent::new(720, 440).unwrap(), 1.25).unwrap();
+    let mut cases: Vec<Command> = [
+        Change::Open(a),
+        Change::Open(b),
+        Change::SetSplit(true),
+        Change::Select(b),
+        Change::Resize(target, viewport),
+        Change::Close(b),
+        Change::SetSplit(false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, change)| Command::Change(RequestId::new(index as u64 + 1).unwrap(), change))
+    .collect();
+    cases.push(Command::SetFocus(route));
+    cases.push(Command::SetFocus(focus(6, None)));
+    cases.push(Command::FrameAck(key(id(7), target, 11).tag));
+    for action in [
+        Control::Pointer(b'D', 17., 21.5, 0.),
+        Control::Pointer(b'W', 10., 4., -24.),
+        Control::Text('日'),
+        Control::Enter,
+        Control::Backspace,
+        Control::ArrowLeft,
+        Control::ArrowRight,
+        Control::Delete,
+    ] {
+        cases.push(Command::Input(RoutedInput {
+            surface: target,
+            focus: route.generation,
+            input: WebInput::new(action).unwrap(),
+        }));
+    }
+
+    let mut wire = Vec::new();
+    split::write_hello(&mut wire, id(7)).unwrap();
+    for body in &cases {
+        split::write_command(&mut wire, &message(id(7), body.clone())).unwrap();
+    }
+    let mut stream = wire.as_slice();
+    let session = split::read_hello(&mut stream).unwrap();
+    for body in cases {
+        assert_eq!(
+            split::read_command(&mut stream, session).unwrap(),
+            Some(message(id(7), body))
+        );
+    }
+    assert!(split::read_command(&mut stream, session).unwrap().is_none());
+    assert!(WebInput::new(Control::Resize(720, 440, 1.)).is_err());
+    assert!(WebInput::new(Control::Focus(true)).is_err());
+    assert!(Viewport::new(Extent::new(2, 1).unwrap(), 0.25).is_none());
+    assert!(Extent::new(0, 1).is_none());
+    assert!(Extent::new(4097, 1).is_none());
+}
+
+#[test]
+fn host_events_and_packed_rgba_share_the_opt_in_stream() {
+    let sid = id(7);
+    let extent = Extent::new(2, 1).unwrap();
+    let a = view(Slot::A, 4);
+    let frame = key(sid, surface(a, 2), 5);
+    let request = RequestId::new(12).unwrap();
+    let events = [
+        Event::Applied(request),
+        Event::Rejected(request),
+        Event::FocusConfirmed(focus(9, Some(a))),
+        Event::FocusConfirmed(focus(10, None)),
+        Event::FocusRejected(FocusGeneration::new(10).unwrap()),
+        Event::Page(PageEvent::new(a, PageField::Title, "Страница A".into()).unwrap()),
+        Event::Page(PageEvent::new(a, PageField::Url, "http://127.0.0.1:8080/".into()).unwrap()),
+    ];
+    let pixels = [12, 34, 56, 255, 87, 65, 43, 255];
+    let mut wire = Vec::new();
+    let peer = key(sid, surface(view(Slot::B, 8), 3), 1);
+    let peer_extent = Extent::new(1, 1).unwrap();
+    let peer_pixels = [98, 76, 54, 255];
+    let capacity = pixels.len() + peer_pixels.len();
+    let mut sender = credits(sid, capacity);
+    split::write_event(&mut wire, &message(sid, events[0].clone())).unwrap();
+    split::write_frame(&mut wire, &mut sender, frame, extent, &pixels).unwrap();
+    split::write_frame(&mut wire, &mut sender, peer, peer_extent, &peer_pixels).unwrap();
+    assert_eq!(sender.in_flight_bytes(), capacity);
+    for event in &events[1..] {
+        split::write_event(&mut wire, &message(sid, event.clone())).unwrap();
+    }
+
+    let mut stream = wire.as_slice();
+    let mut receiver = credits(sid, capacity);
+    assert!(matches!(
+        split::read_host_packet(&mut stream, &mut receiver).unwrap(),
+        Some(HostPacket::Event(msg)) if msg == message(sid, events[0].clone())
+    ));
+    let Some(HostPacket::Frame(received)) =
+        split::read_host_packet(&mut stream, &mut receiver).unwrap()
+    else {
+        panic!("expected an AE02 frame");
+    };
+    assert_eq!(received.key(), frame);
+    assert_eq!(received.extent(), extent);
+    assert_eq!(received.rgba(), pixels);
+    assert_eq!(receiver.in_flight_bytes(), pixels.len());
+    let Some(HostPacket::Frame(other)) =
+        split::read_host_packet(&mut stream, &mut receiver).unwrap()
+    else {
+        panic!("expected the second slot's AE02 frame");
+    };
+    assert_eq!(other.key(), peer);
+    assert_eq!(other.extent(), peer_extent);
+    assert_eq!(other.rgba(), peer_pixels);
+    assert_eq!(receiver.in_flight_bytes(), capacity);
+    drop(received);
+    let ack = message(sid, Command::FrameAck(frame.tag));
+    assert!(receiver.acknowledge(&ack));
+    assert!(sender.acknowledge(&ack));
+    assert_eq!(receiver.in_flight_bytes(), peer_pixels.len());
+    drop(other);
+    let ack = message(sid, Command::FrameAck(peer.tag));
+    assert!(receiver.acknowledge(&ack));
+    assert!(sender.acknowledge(&ack));
+    assert_eq!(receiver.in_flight_bytes(), 0);
+    for event in &events[1..] {
+        assert!(matches!(
+            split::read_host_packet(&mut stream, &mut receiver).unwrap(),
+            Some(HostPacket::Event(msg)) if msg == message(sid, event.clone())
+        ));
+    }
+    assert!(
+        split::read_host_packet(&mut stream, &mut receiver)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn partial_or_inconsistent_records_fail_without_committing_credit() {
+    let sid = id(12);
+    let frame = key(sid, surface(view(Slot::A, 1), 2), 1);
+    let extent = Extent::new(2, 1).unwrap();
+    let mut sender = credits(sid, 8);
+    let mut wire = Vec::new();
+    assert_eq!(
+        split::write_frame(&mut wire, &mut sender, frame, extent, &[10; 4])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(wire.is_empty());
+    assert_eq!(sender.in_flight_bytes(), 0);
+    split::write_frame(&mut wire, &mut sender, frame, extent, &[10; 8]).unwrap();
+
+    let mut receiver = credits(sid, 8);
+    for end in [2, wire.len() - 1] {
+        assert_eq!(
+            split::read_host_packet(&mut &wire[..end], &mut receiver)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert_eq!(receiver.in_flight_bytes(), 0);
+    }
+
+    // Ordinary 2×1 data whose recorded dimensions indicate 1×1 instead.
+    let mut inconsistent = wire.clone();
+    let metadata_end = inconsistent.len() - 8;
+    inconsistent[metadata_end - 8..metadata_end - 4].copy_from_slice(&1u32.to_le_bytes());
+    let mut mismatch = Cursor::new(inconsistent);
+    assert_eq!(
+        split::read_host_packet(&mut mismatch, &mut receiver)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        mismatch.position(),
+        metadata_end as u64,
+        "did not read RGBA"
+    );
+    assert_eq!(receiver.in_flight_bytes(), 0);
+    assert!(matches!(
+        split::read_host_packet(&mut wire.as_slice(), &mut receiver).unwrap(),
+        Some(HostPacket::Frame(_))
+    ));
+
+    let command = message(
+        sid,
+        Command::Input(RoutedInput {
+            surface: frame.tag.surface,
+            focus: FocusGeneration::new(1).unwrap(),
+            input: WebInput::new(Control::Text('a')).unwrap(),
+        }),
+    );
+    let mut control = Vec::new();
+    split::write_command(&mut control, &command).unwrap();
+    assert_eq!(
+        split::read_command(&mut &control[..control.len() - 1], sid)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        split::read_command(&mut control.as_slice(), id(13))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    assert!(PageEvent::new(view(Slot::A, 1), PageField::Title, "x".repeat(4097)).is_err());
+}
+
+#[test]
+fn two_slot_budget_requires_exact_ack_and_rejects_replayed_sequence() {
+    let sid = id(12);
+    let mut budget = credits(sid, 12);
+    let a = surface(view(Slot::A, 1), 1);
+    let b = surface(view(Slot::B, 1), 1);
+    let a1 = key(sid, a, 1);
+    let b1 = key(sid, b, 1);
+    let width_two = Extent::new(2, 1).unwrap();
+    let one = Extent::new(1, 1).unwrap();
+
+    budget.reserve(a1, width_two).unwrap();
+    assert!(budget.reserve(b1, width_two).is_err()); // 8 + 8 exceeds 12.
+    budget.reserve(b1, one).unwrap();
+    assert_eq!(budget.in_flight_bytes(), 12);
+    assert!(budget.reserve(key(sid, a, 2), one).is_err());
+
+    let resized = key(sid, surface(a.view, 2), 2);
+    let replaced = key(sid, surface(view(Slot::A, 2), 1), 2);
+    for ack in [
+        message(id(13), Command::FrameAck(a1.tag)),
+        message(sid, Command::FrameAck(resized.tag)),
+        message(sid, Command::FrameAck(replaced.tag)),
+    ] {
+        assert!(!budget.acknowledge(&ack));
+    }
+    assert_eq!(budget.in_flight_bytes(), 12);
+    assert!(budget.acknowledge(&message(sid, Command::FrameAck(a1.tag))));
+    assert!(!budget.acknowledge(&message(sid, Command::FrameAck(a1.tag))));
+    assert!(budget.reserve(a1, one).is_err());
+    budget.reserve(resized, width_two).unwrap();
+    assert!(!budget.acknowledge(&message(sid, Command::FrameAck(a1.tag))));
+    assert_eq!(budget.in_flight_bytes(), 12);
+}
+
+#[test]
+fn decoder_checks_the_shared_limit_before_reading_rgba() {
+    let sid = id(12);
+    let extent = Extent::new(2, 1).unwrap();
+    let a = key(sid, surface(view(Slot::A, 1), 1), 1);
+    let b = key(sid, surface(view(Slot::B, 1), 1), 1);
+    let mut bytes = Vec::new();
+    split::write_frame(&mut bytes, &mut credits(sid, 8), b, extent, &[5; 8]).unwrap();
+
+    let mut receiver = credits(sid, 12);
+    receiver.reserve(a, extent).unwrap();
+    let meta_bytes = (bytes.len() - 8) as u64;
+    let mut stream = Cursor::new(bytes);
+    assert!(split::read_host_packet(&mut stream, &mut receiver).is_err());
+    assert_eq!(stream.position(), meta_bytes);
+    assert_eq!(receiver.in_flight_bytes(), 8);
+}
+
+#[test]
+fn only_the_latest_exact_focus_confirmation_permits_input() {
+    let sid = id(12);
+    let a = view(Slot::A, 2);
+    let b = view(Slot::B, 3);
+    let a1 = focus(1, Some(a));
+    let b2 = focus(2, Some(b));
+    let a3 = focus(3, Some(a));
+    let mut gate = FocusGate::new(sid);
+    let input = |confirmed: Focus, view| RoutedInput {
+        surface: surface(view, 8),
+        focus: confirmed.generation,
+        input: WebInput::new(Control::Text('я')).unwrap(),
+    };
+    assert!(gate.request(message(sid, a1)));
+    assert!(!gate.permits(sid, &input(a1, a)));
+    assert!(gate.reply(&message(sid, Event::FocusConfirmed(a1))));
+    assert!(gate.permits(sid, &input(a1, a)));
+    assert!(!gate.permits(id(13), &input(a1, a)));
+    assert!(gate.request(message(sid, b2)));
+    assert!(gate.request(message(sid, a3)));
+    assert!(!gate.reply(&message(sid, Event::FocusConfirmed(b2))));
+    assert!(!gate.reply(&message(id(13), Event::FocusConfirmed(a3))));
+    assert!(!gate.reply(&message(sid, Event::FocusConfirmed(focus(3, Some(b))))));
+    assert!(!gate.permits(sid, &input(a1, a)));
+    assert!(gate.reply(&message(sid, Event::FocusConfirmed(a3))));
+    assert!(!gate.permits(sid, &input(a3, view(Slot::A, 9))));
+    assert!(gate.permits(sid, &input(a3, a)));
+    let defocus = focus(4, None);
+    assert!(gate.request(message(sid, defocus)));
+    assert!(gate.reply(&message(sid, Event::FocusConfirmed(defocus))));
+    assert!(!gate.permits(sid, &input(a3, a)));
+    assert!(!gate.request(message(sid, a1)));
+    let again = focus(5, Some(a));
+    assert!(gate.request(message(sid, again)));
+    assert!(gate.reply(&message(sid, Event::FocusRejected(again.generation))));
+    assert!(!gate.permits(sid, &input(again, a)));
+}
+
+#[test]
+fn control_and_event_queues_backpressure_without_losing_the_rejected_message() {
+    let sid = id(12);
+    let (control, rx) = split::command_channel(NonZeroUsize::MIN);
+    let first = message(sid, Command::SetFocus(focus(1, Some(view(Slot::A, 1)))));
+    let later = message(sid, Command::SetFocus(focus(2, None)));
+    control.try_send(first.clone()).unwrap();
+    let Err(TrySendError::Full(held)) = control.try_send(later.clone()) else {
+        panic!("second command must wait");
+    };
+    assert_eq!(held, later);
+    assert_eq!(rx.recv().unwrap(), first);
+    control.try_send(held).unwrap();
+    assert_eq!(rx.recv().unwrap(), later);
+
+    let (events, rx) = split::event_channel(NonZeroUsize::MIN);
+    let first = message(sid, Event::FocusConfirmed(focus(1, Some(view(Slot::A, 1)))));
+    let later = message(sid, Event::FocusConfirmed(focus(2, None)));
+    events.try_send(first.clone()).unwrap();
+    let Err(TrySendError::Full(held)) = events.try_send(later.clone()) else {
+        panic!("second event must wait");
+    };
+    assert_eq!(held, later);
+    assert_eq!(rx.recv().unwrap(), first);
+    events.try_send(held).unwrap();
+    assert_eq!(rx.recv().unwrap(), later);
+}
