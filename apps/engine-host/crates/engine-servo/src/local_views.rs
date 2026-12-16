@@ -1,5 +1,5 @@
-//! Two local WebViews sharing one Servo, with only the selected surface exposed.
-//! This is an opt-in switching experiment, not split rendering or separate profiles.
+//! Two local WebViews sharing one Servo, with optional simultaneous readback.
+//! Both software surfaces use the same local origin, not separate profiles.
 
 use super::{Engine, Event, Probe};
 use browser_engine::BrowserEngine;
@@ -12,6 +12,14 @@ use std::rc::Rc;
 pub enum Slot {
     First,
     Second,
+}
+
+/// A single owned RGBA frame. Slot identity does not follow input focus.
+pub struct SlotFrame {
+    pub slot: Slot,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Why an existing engine could not acquire an inactive local peer.
@@ -32,13 +40,14 @@ struct Parked {
     size: (u32, u32),
 }
 
-/// Both documents use the same fixed local origin. Only the selected document
-/// accepts input or supplies frames; switching preserves its peer's DOM.
+/// Only the selected document accepts input. In split mode its peer stays
+/// visible but unfocused. Switching selection preserves both documents.
 pub struct LocalViewPair {
     // Drop the parked WebView before its Servo owner, including on early return.
     parked: Parked,
     engine: Engine,
     selected: Slot,
+    split: bool,
 }
 
 impl LocalViewPair {
@@ -72,6 +81,7 @@ impl LocalViewPair {
             parked,
             engine,
             selected: Slot::First,
+            split: false,
         })
     }
 
@@ -87,6 +97,7 @@ impl LocalViewPair {
             parked,
             engine,
             selected: Slot::First,
+            split: false,
         })
     }
 
@@ -168,6 +179,67 @@ impl LocalViewPair {
         &self.engine
     }
 
+    /// Show both surfaces without moving input focus. The default, and the
+    /// state after disabling split, is one visible and one parked WebView.
+    pub fn set_split(&mut self, split: bool) -> Result<(), &'static str> {
+        if split && self.engine.visible_view().is_none() {
+            return Err("split requires a visible selected document");
+        }
+        if self.split == split {
+            return Ok(());
+        }
+        let peer = &self.parked;
+        peer.view.set_focused(false);
+        peer.probe.hidden.set(!split);
+        if split {
+            peer.view.show();
+            // The consumer may have changed its layout, even for static pages.
+            peer.probe.frame.set(true);
+            self.engine.probe.frame.set(true);
+        } else {
+            peer.view.hide();
+            peer.probe
+                .events
+                .borrow_mut()
+                .retain(|event| !matches!(event, Event::Cursor(_)));
+        }
+        self.split = split;
+        Ok(())
+    }
+
+    /// Take at most one current frame for the stable slot, without selecting it.
+    /// Each view has one coalescing ready flag; the pair never queues pixel data.
+    /// As with Engine::take_frame, hidden or unready views return None.
+    pub fn take_slot_frame(&mut self, slot: Slot) -> Result<Option<SlotFrame>, &'static str> {
+        let ((width, height), pixels) = if slot == self.selected {
+            (self.engine.size, self.engine.take_frame())
+        } else {
+            let peer = &self.parked;
+            if !self.split || peer.probe.hidden.get() || !peer.probe.frame.get() {
+                return Ok(None);
+            }
+            let pixels = peer.context.make_current().map(|_| {
+                peer.probe.frame.set(false);
+                super::read_view_frame(&peer.view, peer.context.as_ref(), peer.size)
+            });
+            // Restore the selected surface even if peer activation failed.
+            self.engine
+                .context
+                .make_current()
+                .map_err(|_| "restore selected local surface")?;
+            (
+                peer.size,
+                pixels.map_err(|_| "activate split peer surface")?,
+            )
+        };
+        Ok(pixels.map(|rgba| SlotFrame {
+            slot,
+            width,
+            height,
+            rgba,
+        }))
+    }
+
     pub fn select(&mut self, slot: Slot) -> Result<(), &'static str> {
         if self.selected == slot {
             return Ok(());
@@ -178,7 +250,11 @@ impl LocalViewPair {
             .context
             .make_current()
             .map_err(|_| "activate parked local surface")?;
-        active.hide();
+        if self.split {
+            active.focus(false);
+        } else {
+            active.hide();
+        }
         swap(&mut parked.view, active.view.as_mut().expect("paired view"));
         swap(&mut parked.probe, &mut active.probe);
         swap(&mut parked.context, &mut active.context);
@@ -194,7 +270,7 @@ impl LocalViewPair {
         self.engine.resize(width, height, scale)
     }
 
-    /// Pump both documents. Drain idle notifications separately so they cannot
+    /// Pump both documents. Drain peer notifications separately so they cannot
     /// accumulate between switches or masquerade as active-view events.
     pub fn tick(&mut self) -> Result<Vec<Event>, &'static str> {
         self.engine.tick();

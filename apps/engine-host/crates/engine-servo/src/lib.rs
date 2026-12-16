@@ -262,6 +262,21 @@ pub fn create() -> Engine {
     }
 }
 
+fn read_view_frame(
+    view: &WebView,
+    context: &dyn RenderingContext,
+    size: (u32, u32),
+) -> Option<Vec<u8>> {
+    view.paint();
+    let rect = DeviceIntRect::new(
+        DeviceIntPoint::origin(),
+        DeviceIntPoint::new(size.0 as i32, size.1 as i32),
+    );
+    let image = context.read_to_image(rect)?;
+    context.present();
+    Some(image.into_raw())
+}
+
 impl BrowserEngine for Engine {
     fn open_local(&mut self, port: std::num::NonZeroU16) {
         self.close();
@@ -303,14 +318,7 @@ impl BrowserEngine for Engine {
         if !self.probe.frame.replace(false) {
             return None;
         }
-        view.paint();
-        let rect = DeviceIntRect::new(
-            DeviceIntPoint::origin(),
-            DeviceIntPoint::new(self.size.0 as i32, self.size.1 as i32),
-        );
-        let image = self.context.read_to_image(rect)?;
-        self.context.present();
-        Some(image.into_raw())
+        read_view_frame(view, self.context.as_ref(), self.size)
     }
 
     fn go_back(&self) {
