@@ -141,12 +141,18 @@ impl Registry {
         self.pending.insert(binding.tab, request);
         Ok(request)
     }
+    /// Check a navigation issued by this registry without consuming it.
+    /// Only the current request for the live binding can still be pending.
+    /// This checks an in-process token, not data received from the engine.
+    pub fn is_pending(&self, request: Navigation) -> bool {
+        self.pending.get(&request.binding.tab) == Some(&request)
+    }
+
     pub fn complete(&mut self, request: Navigation) -> bool {
-        let tab = request.binding.tab;
-        if self.pending.get(&tab) != Some(&request) {
+        if !self.is_pending(request) {
             return false;
         }
-        self.pending.remove(&tab);
+        self.pending.remove(&request.binding.tab);
         true
     }
     pub fn detach(&mut self, binding: Binding) -> bool {
