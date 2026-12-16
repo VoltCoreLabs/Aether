@@ -26,6 +26,8 @@ id_type!(ProfileId);
 id_type!(WorkspaceId);
 id_type!(WindowId);
 
+const RECENTLY_CLOSED_LIMIT: usize = 20;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     id: ProfileId,
@@ -459,7 +461,7 @@ impl BrowserState {
                 window.tabs.retain(|t| *t != tab_id);
                 window.mru.retain(|t| *t != tab_id);
                 window.closed.insert(0, tab_id);
-                window.closed.truncate(20);
+                window.closed.truncate(RECENTLY_CLOSED_LIMIT);
             }
             BrowserEvent::TabRestored { window_id, tab_id } => {
                 let window = self

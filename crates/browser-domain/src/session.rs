@@ -11,7 +11,7 @@ pub struct ProfileLayout {
     windows: Vec<WindowLayout>,
 }
 
-/// Only the open tab IDs and selection, without page data or view handles.
+/// Tab IDs and selection, without page data or view handles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowLayout {
     pub id: WindowId,
@@ -21,6 +21,8 @@ pub struct WindowLayout {
     pub active_tab: Option<TabId>,
     /// All open tabs, most recently active first. The first is `active_tab`.
     pub tab_recency: Vec<TabId>,
+    /// Closed tab IDs, most recently closed first, scoped to this window.
+    pub recently_closed: Vec<TabId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +31,7 @@ pub enum RestoreLayoutError {
     ProfileHasWindows(ProfileId),
     InvalidActiveTab(WindowId),
     InvalidTabRecency(WindowId),
+    TooManyClosedTabs(WindowId),
 }
 
 impl WindowLayout {
@@ -60,7 +63,7 @@ impl BrowserState {
     /// The profile must have no windows; workspaces must already be registered.
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
-    /// This does not restore closed tabs or engine views.
+    /// Recently closed IDs stay closed. No engine views are created.
     pub fn restore_profile_layout(
         &mut self,
         profile_id: ProfileId,
@@ -77,6 +80,9 @@ impl BrowserState {
 
         for window in windows {
             window.validate_tab_recency()?;
+            if window.recently_closed.len() > super::RECENTLY_CLOSED_LIMIT {
+                return Err(RestoreLayoutError::TooManyClosedTabs(window.id));
+            }
         }
 
         let mut next = self.clone();
@@ -88,8 +94,14 @@ impl BrowserState {
                 profile_id,
                 workspace_id: window.workspace_id,
             })?;
-            for &id in &window.tabs {
+            // Reserve all IDs before closing any: the reducer rejects duplicates
+            // and advances the allocator even for a window with no open tabs.
+            for &id in window.tabs.iter().chain(&window.recently_closed) {
                 apply(BrowserEvent::TabOpened { id, window_id })?;
+            }
+            // TabClosed prepends to the window's history.
+            for &tab_id in window.recently_closed.iter().rev() {
+                apply(BrowserEvent::TabClosed { window_id, tab_id })?;
             }
             // Activation events move a tab to the most recent end.
             for &tab_id in window.tab_recency.iter().rev() {
@@ -114,6 +126,7 @@ impl BrowserState {
                 tabs: window.tabs().to_vec(),
                 active_tab: window.active_tab(),
                 tab_recency: window.tabs_by_recency().collect(),
+                recently_closed: window.recently_closed().to_vec(),
             })
             .collect();
         windows.sort_unstable_by_key(|window| window.id);
