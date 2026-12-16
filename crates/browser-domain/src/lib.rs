@@ -227,6 +227,13 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Change the display name without moving the folder or its descendants.
+    RenameFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        name: String,
+    },
     /// Create a folder in an existing workspace. None denotes a root folder.
     CreateFolder {
         id: FolderId,
@@ -305,6 +312,12 @@ pub enum BrowserEvent {
     TabActivated {
         window_id: WindowId,
         tab_id: TabId,
+    },
+    FolderRenamed {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        name: String,
     },
     FolderCreated {
         id: FolderId,
@@ -479,6 +492,17 @@ impl BrowserState {
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
             }
+            BrowserCommand::RenameFolder {
+                id,
+                profile_id,
+                workspace_id,
+                name,
+            } => BrowserEvent::FolderRenamed {
+                id,
+                profile_id,
+                workspace_id,
+                name,
+            },
             BrowserCommand::CreateFolder {
                 id,
                 profile_id,
@@ -737,6 +761,12 @@ impl BrowserState {
                 window.mru.retain(|t| *t != tab_id);
                 window.mru.push(tab_id);
             }
+            BrowserEvent::FolderRenamed {
+                id,
+                profile_id,
+                workspace_id,
+                name,
+            } => self.rename_folder(id, profile_id, workspace_id, name)?,
             BrowserEvent::FolderCreated {
                 id,
                 profile_id,
