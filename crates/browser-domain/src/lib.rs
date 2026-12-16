@@ -29,10 +29,16 @@ id_type!(WindowId);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     id: ProfileId,
+    workspace_ids: Vec<WorkspaceId>,
     name: String,
 }
 
 impl Profile {
+    /// Workspace display order within this profile. New workspaces append.
+    pub fn workspace_ids(&self) -> &[WorkspaceId] {
+        &self.workspace_ids
+    }
+
     pub fn id(&self) -> ProfileId {
         self.id
     }
@@ -152,6 +158,13 @@ pub enum BrowserCommand {
         tab_id: TabId,
         before: Option<TabId>,
     },
+    /// Move a workspace before another in its profile or to the end with None.
+    /// This does not switch the workspace of any window.
+    MoveWorkspace {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
+    },
     OpenTab {
         id: TabId,
         window_id: WindowId,
@@ -196,6 +209,11 @@ pub enum BrowserEvent {
         window_id: WindowId,
         tab_id: TabId,
         before: Option<TabId>,
+    },
+    WorkspaceMoved {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
     },
     TabOpened {
         id: TabId,
@@ -313,6 +331,15 @@ impl BrowserState {
                 tab_id,
                 before,
             },
+            BrowserCommand::MoveWorkspace {
+                profile_id,
+                workspace_id,
+                before,
+            } => BrowserEvent::WorkspaceMoved {
+                profile_id,
+                workspace_id,
+                before,
+            },
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
             BrowserCommand::CloseTab { window_id, tab_id } => {
                 BrowserEvent::TabClosed { window_id, tab_id }
@@ -338,7 +365,14 @@ impl BrowserState {
                     return Err(BrowserError::DuplicateProfileId);
                 }
                 let name = normalized_name(name)?;
-                self.profiles.insert(id, Profile { id, name });
+                self.profiles.insert(
+                    id,
+                    Profile {
+                        id,
+                        name,
+                        workspace_ids: Vec::new(),
+                    },
+                );
             }
             BrowserEvent::WorkspaceCreated {
                 id,
@@ -348,10 +382,12 @@ impl BrowserState {
                 if self.workspaces.contains_key(&id) {
                     return Err(BrowserError::DuplicateWorkspaceId);
                 }
-                if !self.profiles.contains_key(&profile_id) {
-                    return Err(BrowserError::ProfileNotFound);
-                }
+                let profile = self
+                    .profiles
+                    .get_mut(&profile_id)
+                    .ok_or(BrowserError::ProfileNotFound)?;
                 let name = normalized_name(name)?;
+                profile.workspace_ids.push(id);
                 self.workspaces.insert(
                     id,
                     Workspace {
@@ -386,13 +422,33 @@ impl BrowserState {
                     None => window.tabs.len(),
                 };
 
-                // Resolve both IDs first. Moving forward excludes the anchor;
-                // moving backward shifts it right to make room for the tab.
-                if from < to {
-                    window.tabs[from..to].rotate_left(1);
-                } else if from > to {
-                    window.tabs[to..=from].rotate_right(1);
-                }
+                move_before(&mut window.tabs, from, to);
+            }
+            BrowserEvent::WorkspaceMoved {
+                profile_id,
+                workspace_id,
+                before,
+            } => {
+                let profile = self
+                    .profiles
+                    .get_mut(&profile_id)
+                    .ok_or(BrowserError::ProfileNotFound)?;
+                let position = |id| {
+                    if !self.workspaces.contains_key(&id) {
+                        return Err(BrowserError::WorkspaceNotFound);
+                    }
+                    profile
+                        .workspace_ids
+                        .iter()
+                        .position(|&candidate| candidate == id)
+                        .ok_or(BrowserError::WorkspaceProfileMismatch)
+                };
+                let from = position(workspace_id)?;
+                let to = match before {
+                    Some(anchor) => position(anchor)?,
+                    None => profile.workspace_ids.len(),
+                };
+                move_before(&mut profile.workspace_ids, from, to);
             }
             BrowserEvent::WindowOpened {
                 id,
@@ -508,6 +564,16 @@ impl BrowserState {
             }
         }
         Ok(())
+    }
+}
+
+// Both positions are resolved before mutation. Moving forward excludes
+// the anchor (which may be order.len()); moving backward shifts it right.
+fn move_before<T>(order: &mut [T], from: usize, to: usize) {
+    if from < to {
+        order[from..to].rotate_left(1);
+    } else if from > to {
+        order[to..=from].rotate_right(1);
     }
 }
 
