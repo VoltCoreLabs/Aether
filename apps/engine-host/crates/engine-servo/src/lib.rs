@@ -25,9 +25,17 @@ impl servo::EventLoopWaker for Wake {
     }
 }
 
+/// Back and forward availability last reported by a visible Servo view.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryAvailability {
+    pub back: bool,
+    pub forward: bool,
+}
+
 #[derive(Default)]
 struct Probe {
     title: RefCell<Option<String>>,
+    history: Cell<Option<HistoryAvailability>>,
     frame: Cell<bool>,
     hidden: Cell<bool>,
     events: RefCell<Vec<Event>>,
@@ -58,6 +66,13 @@ impl Event {
     }
 }
 impl WebViewDelegate for Probe {
+    fn notify_history_changed(&self, view: WebView, _: Vec<url::Url>, _: usize) {
+        self.history.set(Some(HistoryAvailability {
+            back: view.can_go_back(),
+            forward: view.can_go_forward(),
+        }));
+    }
+
     fn notify_url_changed(&self, _: WebView, url: url::Url) {
         self.events.borrow_mut().push(Event::Url(url));
     }
@@ -105,6 +120,11 @@ impl Engine {
     // address bar). Only a hidden view must reject all input and readback.
     fn visible_view(&self) -> Option<&WebView> {
         self.view.as_ref().filter(|_| !self.probe.hidden.get())
+    }
+
+    /// None means there is no visible view with a reported history state yet.
+    pub fn history_availability(&self) -> Option<HistoryAvailability> {
+        self.visible_view().and_then(|_| self.probe.history.get())
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> bool {
