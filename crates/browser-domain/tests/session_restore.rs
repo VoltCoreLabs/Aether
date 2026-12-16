@@ -378,3 +378,67 @@ fn accepts_a_full_history_but_never_silently_truncates_a_snapshot() {
     assert!(restored.tabs().is_empty());
     assert_eq!(restored.recently_closed(), window.recently_closed);
 }
+
+fn mixed_layout(count: u64) -> WindowLayout {
+    let ids = (1..=count).collect::<Vec<_>>();
+    let mut window = layout(1, 1, &ids, Some(1));
+    window.tab_recency = window
+        .tabs
+        .iter()
+        .step_by(2)
+        .chain(window.tabs.iter().skip(1).step_by(2))
+        .copied()
+        .collect();
+    window.recently_closed = (count + 1..=count + 20).map(tab_id).collect();
+    window
+}
+
+#[test]
+fn restores_a_large_mixed_activation_order_and_uses_it_for_successive_closes() {
+    let mut state = profiles();
+    let window = mixed_layout(100);
+    state
+        .restore_profile_layout(profile_id(1), std::slice::from_ref(&window))
+        .unwrap();
+    assert_eq!(
+        state.profile_layout(profile_id(1)).unwrap().windows(),
+        std::slice::from_ref(&window)
+    );
+    for tab_id in window.tab_recency {
+        assert_eq!(state.window(window.id).unwrap().active_tab(), Some(tab_id));
+        state
+            .dispatch(CloseTab {
+                window_id: window.id,
+                tab_id,
+            })
+            .unwrap();
+    }
+    assert_eq!(state.window(window.id).unwrap().active_tab(), None);
+}
+
+#[test]
+#[ignore = "manual release timing; no wall-clock threshold in CI"]
+fn measure_layout_restore() {
+    use std::{hint::black_box, time::Instant};
+
+    let initial = profiles();
+    for count in [100, 1_000, 4_000] {
+        let windows = [mixed_layout(count)];
+        let mut samples = Vec::new();
+        for _ in 0..101 {
+            let mut state = initial.clone();
+            let start = Instant::now();
+            state
+                .restore_profile_layout(profile_id(1), black_box(&windows))
+                .unwrap();
+            samples.push(start.elapsed());
+            black_box(state);
+        }
+        let first = samples.remove(0);
+        samples.sort_unstable();
+        println!(
+            "{count}: first {first:?}; warm p50 {:?} p95 {:?} p99 {:?}",
+            samples[49], samples[94], samples[98]
+        );
+    }
+}

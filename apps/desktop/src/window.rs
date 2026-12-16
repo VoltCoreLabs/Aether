@@ -117,12 +117,19 @@ fn is_fullscreen_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
         && !mods.function
 }
 
-fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
-    let modifiers = key.modifiers;
-    (modifiers.control ^ modifiers.platform)
-        && !modifiers.alt
-        && !modifiers.shift
-        && key.key.eq_ignore_ascii_case("l")
+fn history_shortcut(key: &gpui::Keystroke) -> Option<Control> {
+    if key.modifiers != gpui::Modifiers::alt() {
+        return None;
+    }
+    match key.key.as_str() {
+        "left" => Some(Control::Back),
+        "right" => Some(Control::Forward),
+        _ => None,
+    }
+}
+
+fn is_address_shortcut(key: &gpui::Keystroke, primary: gpui::Modifiers) -> bool {
+    key.modifiers == primary && key.key.eq_ignore_ascii_case("l")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +296,9 @@ impl Render for StartPage {
                         }
                         _ => {}
                     }
-                } else if is_address_shortcut(&event.keystroke) {
+                } else if is_address_shortcut(&event.keystroke, gpui::Modifiers::secondary_key(cx))
+                {
+                    cx.stop_propagation();
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
@@ -514,19 +523,10 @@ impl Render for StartPage {
                             }))
                             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                                 let k = &e.keystroke;
-                                if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
-                                {
-                                    match k.key.as_str() {
-                                        "left" => {
-                                            this.send(Control::Back);
-                                            return;
-                                        }
-                                        "right" => {
-                                            this.send(Control::Forward);
-                                            return;
-                                        }
-                                        _ => {}
-                                    }
+                                if let Some(action) = history_shortcut(k) {
+                                    this.send(action);
+                                    cx.stop_propagation();
+                                    return;
                                 }
                                 if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
                                     return;
@@ -1441,12 +1441,58 @@ mod address_focus_tests {
     use super::*;
 
     #[test]
-    fn address_shortcut_does_not_capture_text_or_altgr() {
-        for key in ["ctrl-l", "cmd-l"] {
-            assert!(is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
+    fn history_shortcuts_require_only_alt() {
+        for (key, action) in [("alt-left", Control::Back), ("alt-right", Control::Forward)] {
+            let mut arrow = gpui::Keystroke::parse(key).unwrap();
+            assert_eq!(history_shortcut(&arrow), Some(action));
+            arrow.modifiers.function = true;
+            assert_eq!(history_shortcut(&arrow), None);
         }
-        for key in ["l", "alt-l", "ctrl-alt-l", "ctrl-shift-l", "ctrl-r"] {
-            assert!(!is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
+        for key in [
+            "left",
+            "right",
+            "ctrl-left",
+            "ctrl-right",
+            "alt-shift-left",
+            "alt-shift-right",
+            "ctrl-alt-left",
+            "ctrl-alt-right",
+            "alt-cmd-left",
+            "alt-cmd-right",
+            "alt-l",
+        ] {
+            assert_eq!(
+                history_shortcut(&gpui::Keystroke::parse(key).unwrap()),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_shortcut_requires_only_the_host_modifier() {
+        for (primary, key, wrong) in [
+            (gpui::Modifiers::control(), "ctrl-l", "cmd-l"),
+            (gpui::Modifiers::command(), "cmd-l", "ctrl-l"),
+        ] {
+            let mut valid = gpui::Keystroke::parse(key).unwrap();
+            assert!(is_address_shortcut(&valid, primary));
+            valid.modifiers.function = true;
+            assert!(!is_address_shortcut(&valid, primary));
+            for other in [
+                wrong,
+                "l",
+                "alt-l",
+                "ctrl-alt-l",
+                "ctrl-shift-l",
+                "ctrl-cmd-l",
+                "ctrl-r",
+            ] {
+                assert!(
+                    !is_address_shortcut(&gpui::Keystroke::parse(other).unwrap(), primary),
+                    "{other}"
+                );
+            }
         }
     }
 }
