@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -21,6 +24,7 @@ macro_rules! id_type {
     };
 }
 
+id_type!(FolderId);
 id_type!(TabId);
 id_type!(ProfileId);
 id_type!(WorkspaceId);
@@ -31,10 +35,16 @@ const RECENTLY_CLOSED_LIMIT: usize = 20;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     id: ProfileId,
+    workspace_ids: Vec<WorkspaceId>,
     name: String,
 }
 
 impl Profile {
+    /// Workspace display order within this profile. New workspaces append.
+    pub fn workspace_ids(&self) -> &[WorkspaceId] {
+        &self.workspace_ids
+    }
+
     pub fn id(&self) -> ProfileId {
         self.id
     }
@@ -137,15 +147,27 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         name: String,
     },
+    /// Rename an existing workspace of the supplied profile, preserving its ID.
+    RenameWorkspace {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
     /// Open with an ID greater than any previously opened in this state.
     /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
     CreateTab {
         window_id: WindowId,
     },
+    /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    /// Remove window-local metadata. The host owns view teardown and must
+    /// detach any retained bindings separately; this does not close OS windows.
+    CloseWindow {
+        window_id: WindowId,
     },
     /// Move a tab before another in its window, or to the end with `None`.
     /// Moving a tab before itself leaves the order unchanged.
@@ -153,6 +175,13 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
         before: Option<TabId>,
+    },
+    /// Move a workspace before another in its profile or to the end with None.
+    /// This does not switch the workspace of any window.
+    MoveWorkspace {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
     },
     OpenTab {
         id: TabId,
@@ -169,6 +198,21 @@ pub enum BrowserCommand {
     ActivateTab {
         window_id: WindowId,
         tab_id: TabId,
+    },
+    /// Create a folder in an existing workspace. None denotes a root folder.
+    CreateFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        name: String,
+    },
+    /// Reparent a subtree without changing its workspace or moving tabs.
+    MoveFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
     },
     /// Record native window focus, not a request to bring the window forward.
     ReportWindowFocus {
@@ -188,16 +232,29 @@ pub enum BrowserEvent {
         profile_id: ProfileId,
         name: String,
     },
+    WorkspaceRenamed {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+    },
     WindowOpened {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    WindowClosed {
+        window_id: WindowId,
     },
     /// A strip-order change, independent of activation history.
     TabMoved {
         window_id: WindowId,
         tab_id: TabId,
         before: Option<TabId>,
+    },
+    WorkspaceMoved {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
     },
     TabOpened {
         id: TabId,
@@ -214,6 +271,19 @@ pub enum BrowserEvent {
     TabActivated {
         window_id: WindowId,
         tab_id: TabId,
+    },
+    FolderCreated {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        name: String,
+    },
+    FolderMoved {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
     },
     /// Repeated reports and late blur notifications are replayable.
     WindowFocusReported {
@@ -238,14 +308,22 @@ pub enum BrowserError {
     TabNotFound,
     TabNotInWindow,
     TabNotRecentlyClosed,
+    DuplicateFolderId,
+    FolderNotFound,
+    FolderWorkspaceMismatch,
+    FolderCycle,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
+    folders: HashMap<FolderId, folders::Folder>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
+    // Host callbacks carry only WindowId. Retire closed IDs, but allow
+    // previously unseen IDs in any order during session restoration.
+    retired_windows: HashSet<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -288,6 +366,15 @@ impl BrowserState {
                 profile_id,
                 name,
             },
+            BrowserCommand::RenameWorkspace {
+                id,
+                profile_id,
+                name,
+            } => BrowserEvent::WorkspaceRenamed {
+                id,
+                profile_id,
+                name,
+            },
             BrowserCommand::CreateTab { window_id } => {
                 let id = self
                     .highest_tab_id
@@ -306,6 +393,7 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             },
+            BrowserCommand::CloseWindow { window_id } => BrowserEvent::WindowClosed { window_id },
             BrowserCommand::MoveTab {
                 window_id,
                 tab_id,
@@ -313,6 +401,15 @@ impl BrowserState {
             } => BrowserEvent::TabMoved {
                 window_id,
                 tab_id,
+                before,
+            },
+            BrowserCommand::MoveWorkspace {
+                profile_id,
+                workspace_id,
+                before,
+            } => BrowserEvent::WorkspaceMoved {
+                profile_id,
+                workspace_id,
                 before,
             },
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
@@ -325,6 +422,30 @@ impl BrowserState {
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
             }
+            BrowserCommand::CreateFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            } => BrowserEvent::FolderCreated {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            },
+            BrowserCommand::MoveFolder {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            } => BrowserEvent::FolderMoved {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            },
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
             }
@@ -340,7 +461,14 @@ impl BrowserState {
                     return Err(BrowserError::DuplicateProfileId);
                 }
                 let name = normalized_name(name)?;
-                self.profiles.insert(id, Profile { id, name });
+                self.profiles.insert(
+                    id,
+                    Profile {
+                        id,
+                        name,
+                        workspace_ids: Vec::new(),
+                    },
+                );
             }
             BrowserEvent::WorkspaceCreated {
                 id,
@@ -350,10 +478,12 @@ impl BrowserState {
                 if self.workspaces.contains_key(&id) {
                     return Err(BrowserError::DuplicateWorkspaceId);
                 }
-                if !self.profiles.contains_key(&profile_id) {
-                    return Err(BrowserError::ProfileNotFound);
-                }
+                let profile = self
+                    .profiles
+                    .get_mut(&profile_id)
+                    .ok_or(BrowserError::ProfileNotFound)?;
                 let name = normalized_name(name)?;
+                profile.workspace_ids.push(id);
                 self.workspaces.insert(
                     id,
                     Workspace {
@@ -362,6 +492,23 @@ impl BrowserState {
                         name,
                     },
                 );
+            }
+            BrowserEvent::WorkspaceRenamed {
+                id,
+                profile_id,
+                name,
+            } => {
+                if !self.profiles.contains_key(&profile_id) {
+                    return Err(BrowserError::ProfileNotFound);
+                }
+                let workspace = self
+                    .workspaces
+                    .get_mut(&id)
+                    .ok_or(BrowserError::WorkspaceNotFound)?;
+                if workspace.profile_id != profile_id {
+                    return Err(BrowserError::WorkspaceProfileMismatch);
+                }
+                workspace.name = normalized_name(name)?;
             }
             BrowserEvent::TabMoved {
                 window_id,
@@ -388,20 +535,40 @@ impl BrowserState {
                     None => window.tabs.len(),
                 };
 
-                // Resolve both IDs first. Moving forward excludes the anchor;
-                // moving backward shifts it right to make room for the tab.
-                if from < to {
-                    window.tabs[from..to].rotate_left(1);
-                } else if from > to {
-                    window.tabs[to..=from].rotate_right(1);
-                }
+                move_before(&mut window.tabs, from, to);
+            }
+            BrowserEvent::WorkspaceMoved {
+                profile_id,
+                workspace_id,
+                before,
+            } => {
+                let profile = self
+                    .profiles
+                    .get_mut(&profile_id)
+                    .ok_or(BrowserError::ProfileNotFound)?;
+                let position = |id| {
+                    if !self.workspaces.contains_key(&id) {
+                        return Err(BrowserError::WorkspaceNotFound);
+                    }
+                    profile
+                        .workspace_ids
+                        .iter()
+                        .position(|&candidate| candidate == id)
+                        .ok_or(BrowserError::WorkspaceProfileMismatch)
+                };
+                let from = position(workspace_id)?;
+                let to = match before {
+                    Some(anchor) => position(anchor)?,
+                    None => profile.workspace_ids.len(),
+                };
+                move_before(&mut profile.workspace_ids, from, to);
             }
             BrowserEvent::WindowOpened {
                 id,
                 profile_id,
                 workspace_id,
             } => {
-                if self.windows.contains_key(&id) {
+                if self.windows.contains_key(&id) || self.retired_windows.contains(&id) {
                     return Err(BrowserError::DuplicateWindowId);
                 }
                 if !self.profiles.contains_key(&profile_id) {
@@ -425,6 +592,20 @@ impl BrowserState {
                         closed: vec![],
                     },
                 );
+            }
+            BrowserEvent::WindowClosed { window_id } => {
+                let window = self
+                    .windows
+                    .remove(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                self.retired_windows.insert(window_id);
+                for id in window.tabs {
+                    self.tabs.remove(&id);
+                }
+                // Do not guess which remaining window, if any, now has focus.
+                if self.focused_window == Some(window_id) {
+                    self.focused_window = None;
+                }
             }
             BrowserEvent::TabOpened { id, window_id } => {
                 // A closed tab keeps its ID in its window until restored or
@@ -497,6 +678,19 @@ impl BrowserState {
                 window.mru.retain(|t| *t != tab_id);
                 window.mru.push(tab_id);
             }
+            BrowserEvent::FolderCreated {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+                name,
+            } => self.create_folder(id, profile_id, workspace_id, parent, name)?,
+            BrowserEvent::FolderMoved {
+                id,
+                profile_id,
+                workspace_id,
+                parent,
+            } => self.move_folder(id, profile_id, workspace_id, parent)?,
             BrowserEvent::WindowFocusReported { window_id, focused } => {
                 if !self.windows.contains_key(&window_id) {
                     return Err(BrowserError::WindowNotFound);
@@ -513,6 +707,16 @@ impl BrowserState {
     }
 }
 
+// Both positions are resolved before mutation. Moving forward excludes
+// the anchor (which may be order.len()); moving backward shifts it right.
+fn move_before<T>(order: &mut [T], from: usize, to: usize) {
+    if from < to {
+        order[from..to].rotate_left(1);
+    } else if from > to {
+        order[to..=from].rotate_right(1);
+    }
+}
+
 fn normalized_name(name: String) -> Result<String, BrowserError> {
     let name = name.trim();
     if name.is_empty() {
@@ -521,6 +725,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
         Ok(name.to_owned())
     }
 }
+pub mod folders;
 pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
