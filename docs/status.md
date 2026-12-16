@@ -1919,6 +1919,20 @@ cargo clippy --all-targets --locked -- -D warnings и cargo test --locked
 
 Windows x64, RTX 5070: tools/gpu-probe/test.ps1 и три повтора interop.exe прошли. Проверены два процесса, смена цветов и размеров. Реальные Servo и GPUI ещё не подключены. Оба Rust workspace прошли fmt, clippy, build, test.
 
+## 2026-12-16 · P05.1 · IN_PROGRESS — чтение канонического ID профиля
+
+В `browser-domain` реализация `FromStr` для `ProfileStorageId` принимает
+только форму, которую выдаёт `Display`: ненулевой идентификатор из строчных
+шестнадцатеричных групп 8-4-4-4-12. Ошибка `ParseProfileStorageIdError` не
+хранит и не выводит входную строку. Это чтение одного компонента, а не
+проверка пути, создание UUID или проверка его версии.
+
+Windows x64: прошли 6 тестов `profile_storage_id` (включая все 128 позиций
+битов, граничные значения и 11 недопустимых форм), 5 тестов `profile_catalog`,
+остальной обычный набор `browser-domain`, fmt, строгие Clippy и rustdoc, сборка,
+`git diff --check` и `check-deps.sh` (Servo 0.9.0). Использованы синтетические
+данные. Файловые операции и загрузка реального каталога профилей не добавлены.
+
 ## 2026-12-16 · P05.1 · IN_PROGRESS — постоянный идентификатор каталога профиля
 
 `ProfileStorageId` отличается от `ProfileId` работающего приложения. Он
