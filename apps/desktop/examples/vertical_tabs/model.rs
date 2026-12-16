@@ -14,6 +14,7 @@ pub(super) struct Sidebar {
 impl Sidebar {
     // The local Servo document is 320 px wide with 8 px of padding on each side.
     pub const CONTENT_WIDTH: u16 = 336;
+    pub const STEP: u16 = 8;
     pub const MIN: u16 = 180;
     const MAX: u16 = 420;
 
@@ -35,7 +36,7 @@ impl Sidebar {
         if self.collapsed { 56 } else { self.expanded }
     }
 
-    fn limit(window_width: f32) -> u16 {
+    pub fn limit(window_width: f32) -> u16 {
         (window_width as u16)
             .saturating_sub(Self::CONTENT_WIDTH)
             .clamp(Self::MIN, Self::MAX)

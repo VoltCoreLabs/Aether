@@ -38,6 +38,7 @@ struct Panel {
     grab_offset: Option<gpui::Pixels>,
     focus: [FocusHandle; 2],
     toggle: FocusHandle,
+    splitter: FocusHandle,
     requests: async_channel::Sender<Activation>,
     image: Option<Arc<RenderImage>>,
     disconnected: bool,
@@ -91,6 +92,7 @@ impl Panel {
             grab_offset: None,
             focus,
             toggle: cx.focus_handle().tab_stop(true),
+            splitter: cx.focus_handle().tab_stop(true),
             requests,
             image: None,
             disconnected,
@@ -119,7 +121,11 @@ impl Panel {
         cx.notify();
     }
 
-    fn toggle(&mut self, cx: &mut Context<Self>) {
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.splitter.is_focused(window) {
+            let selected = usize::from(self.tabs.selected() == self.tabs.order()[1]);
+            window.focus(&self.focus[selected], cx);
+        }
         self.grab_offset = None;
         self.sidebar.collapsed = !self.sidebar.collapsed;
         cx.notify();
@@ -210,6 +216,7 @@ impl Panel {
     fn resize_handle(
         &self,
         width: u16,
+        max_width: u16,
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -225,6 +232,34 @@ impl Panel {
             .aria_orientation(Orientation::Vertical)
             .aria_label("Ширина панели вкладок")
             .aria_value(format!("{width} px"))
+            .aria_numeric_value(f64::from(width))
+            .aria_numeric_value_step(f64::from(Sidebar::STEP))
+            .aria_min_numeric_value(f64::from(Sidebar::MIN))
+            .aria_max_numeric_value(f64::from(max_width))
+            .aria_keyshortcuts("ArrowLeft ArrowRight")
+            .track_focus(&self.splitter)
+            .rounded(px(4.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if !panel.splitter.is_focused(window)
+                    || event.keystroke.modifiers.modified()
+                    || panel.grab_offset.is_some()
+                {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => -f32::from(Sidebar::STEP),
+                    "right" => f32::from(Sidebar::STEP),
+                    _ => return,
+                };
+                let limit = f32::from(window.viewport_size().width);
+                let current = f32::from(panel.sidebar.visible_width(limit));
+                panel.sidebar.resize(current + delta, limit);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .absolute()
             .right_0()
             .top_0()
@@ -315,7 +350,7 @@ impl Panel {
             )
             .on_click(cx.listener(|panel, _, window, cx| {
                 window.focus(&panel.toggle, cx);
-                panel.toggle(cx);
+                panel.toggle(window, cx);
             }))
     }
 }
@@ -327,9 +362,8 @@ impl Render for Panel {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ));
         let order = self.tabs.order();
-        let width = self
-            .sidebar
-            .visible_width(f32::from(window.viewport_size().width));
+        let window_width = f32::from(window.viewport_size().width);
+        let width = self.sidebar.visible_width(window_width);
         div()
             .when(self.smoke, |root| smoke::check_columns(root, width))
             .on_mouse_move(cx.listener(Self::resize_move))
@@ -345,7 +379,7 @@ impl Render for Panel {
             .when(self.inter, |root| root.font_family(theme::UI_FONT))
             .on_action(cx.listener(|_, _: &Forward, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &Backward, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|panel, _: &ToggleRail, _, cx| panel.toggle(cx)))
+            .on_action(cx.listener(|panel, _: &ToggleRail, window, cx| panel.toggle(window, cx)))
             .on_action(cx.listener(|panel, _: &SwitchTab, window, cx| {
                 let index = usize::from(panel.tabs.selected() == panel.tabs.order()[0]);
                 panel.select(index, window, cx);
@@ -396,7 +430,12 @@ impl Render for Panel {
                             ),
                     )
                     .when(!self.sidebar.collapsed, |panel| {
-                        panel.child(self.resize_handle(width, colors, cx))
+                        panel.child(self.resize_handle(
+                            width,
+                            Sidebar::limit(window_width),
+                            colors,
+                            cx,
+                        ))
                     }),
             )
             .child(

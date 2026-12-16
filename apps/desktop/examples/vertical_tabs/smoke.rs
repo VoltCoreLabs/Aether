@@ -38,6 +38,8 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                 drag(window, cx, &entity, 360., 56);
             } else if stage == 4 {
                 assert_eq!(entity.read(cx).sidebar.width(), 304);
+            } else if stage == 5 {
+                check_resize_keys(window, cx, &entity);
             }
             let panel = entity.read(cx);
             assert!(std::sync::Arc::ptr_eq(&image, panel.image.as_ref()?));
@@ -66,13 +68,11 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
             }
             if key.is_empty() {
                 println!(
-                    "GPUI: sidebar drag, frames, active tab, keyboard focus and rail verified"
+                    "GPUI: sidebar drag and keys, frames, active tab, keyboard focus and rail verified"
                 );
                 return Some(true);
             }
-            let keystroke = Keystroke::parse(key).unwrap();
-            window.dispatch_keystroke(keystroke.clone(), cx);
-            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            press(window, cx, key);
             stage += 1;
             None
         });
@@ -87,6 +87,43 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     }
     eprintln!("Timed out at stage {stage}");
     false
+}
+
+fn press(window: &mut gpui::Window, cx: &mut gpui::App, key: &'static str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    window.dispatch_keystroke(keystroke.clone(), cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    window.draw(cx).clear(cx);
+}
+
+fn check_resize_keys(window: &mut gpui::Window, cx: &mut gpui::App, entity: &gpui::Entity<Panel>) {
+    // The second row currently has focus: its arrows must not resize anything.
+    press(window, cx, "right");
+    assert_eq!(entity.read(cx).sidebar.width(), 304);
+    press(window, cx, "tab");
+    assert!(entity.read(cx).splitter.is_focused(window));
+    press(window, cx, "right");
+    assert_eq!(entity.read(cx).sidebar.width(), 312);
+    press(window, cx, "ctrl-left");
+    assert_eq!(entity.read(cx).sidebar.width(), 312);
+    press(window, cx, "left");
+    assert_eq!(entity.read(cx).sidebar.width(), 304);
+    drag(window, cx, entity, 700., 420);
+    press(window, cx, "right");
+    assert_eq!(entity.read(cx).sidebar.width(), 420);
+    drag(window, cx, entity, 60., 180);
+    press(window, cx, "left");
+    assert_eq!(entity.read(cx).sidebar.width(), 180);
+    drag(window, cx, entity, 300., 304);
+    press(window, cx, "shift-tab");
+    assert!(entity.read(cx).focus[1].is_focused(window));
+    press(window, cx, "tab");
+    press(window, cx, "ctrl-b");
+    assert_eq!(entity.read(cx).sidebar.width(), 56);
+    assert!(entity.read(cx).focus[0].is_focused(window));
+    press(window, cx, "ctrl-b");
+    assert_eq!(entity.read(cx).sidebar.width(), 304);
+    press(window, cx, "tab");
 }
 
 fn drag(
