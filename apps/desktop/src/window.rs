@@ -17,11 +17,14 @@ use toolbar::Action;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
+const VIEWPORT_SIDE_INSET: f32 = 8.;
+const VIEWPORT_RADIUS: f32 = 14.;
+
 #[derive(IntoElement)]
 struct WebContent(Arc<gpui::RenderImage>);
 impl RenderOnce for WebContent {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        gpui::img(self.0).size_full()
+        gpui::img(self.0).size_full().rounded(px(VIEWPORT_RADIUS))
     }
 }
 struct StartPage {
@@ -45,6 +48,24 @@ struct StartPage {
     closed: bool,
     use_inter: bool,
     theme: Theme,
+}
+
+fn viewport_pointer(bounds: Bounds<Pixels>, pos: Point<Pixels>, scale: f32) -> Option<(f32, f32)> {
+    if !bounds.contains(&pos) {
+        return None;
+    }
+    let offset = pos - bounds.origin;
+    let x = f32::from(offset.x);
+    let y = f32::from(offset.y);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let radius = VIEWPORT_RADIUS.min(width.min(height) / 2.);
+    let dx = x - x.clamp(radius, width - radius);
+    let dy = y - y.clamp(radius, height - radius);
+    if dx * dx + dy * dy > radius * radius {
+        return None;
+    }
+    Some((x * scale, y * scale))
 }
 
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
@@ -205,7 +226,9 @@ impl Render for StartPage {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .w_full()
+                            .mx(px(VIEWPORT_SIDE_INSET))
+                            .bg(rgb(colors.surface))
+                            .rounded(px(VIEWPORT_RADIUS))
                             .track_focus(&self.focus)
                             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
                                 this.pointer(e.position, b'M', 0.)
@@ -213,8 +236,16 @@ impl Render for StartPage {
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                    w.focus(&this.focus, cx);
-                                    this.pointer(e.position, b'D', 0.);
+                                    if viewport_pointer(
+                                        this.bounds.get(),
+                                        e.position,
+                                        this.scale.get(),
+                                    )
+                                    .is_some()
+                                    {
+                                        w.focus(&this.focus, cx);
+                                        this.pointer(e.position, b'D', 0.);
+                                    }
                                 }),
                             )
                             .on_mouse_up(
@@ -399,15 +430,9 @@ impl StartPage {
         cx.notify();
     }
     fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
-        let bounds = self.bounds.get();
-        if bounds.contains(&pos) {
-            let offset = pos - bounds.origin;
-            self.send(Control::Pointer(
-                tag,
-                f32::from(offset.x) * self.scale.get(),
-                f32::from(offset.y) * self.scale.get(),
-                delta * self.scale.get(),
-            ));
+        let scale = self.scale.get();
+        if let Some((x, y)) = viewport_pointer(self.bounds.get(), pos, scale) {
+            self.send(Control::Pointer(tag, x, y, delta * scale));
         }
     }
     fn close_tab(&mut self, cx: &mut Context<Self>) {
@@ -730,5 +755,55 @@ mod address_focus_tests {
         for key in ["l", "alt-l", "ctrl-alt-l", "ctrl-shift-l", "ctrl-r"] {
             assert!(!is_address_shortcut(&gpui::Keystroke::parse(key).unwrap()));
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_input_tests {
+    use super::*;
+    use gpui::point;
+
+    fn viewport() -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(8.), px(60.)),
+            size: size(px(120.), px(100.)),
+        }
+    }
+
+    #[test]
+    fn pointer_offsets_from_the_inset_viewport_and_scales_once() {
+        let bounds = viewport();
+        let pos = point(px(48.), px(90.));
+        assert_eq!(viewport_pointer(bounds, pos, 1.), Some((40., 30.)));
+        assert_eq!(viewport_pointer(bounds, pos, 2.), Some((80., 60.)));
+    }
+
+    #[test]
+    fn pointer_rejects_gutters_and_rounded_cutouts() {
+        let bounds = viewport();
+        for pos in [
+            (7., 100.),
+            (50., 59.),
+            (8., 60.),
+            (127., 159.),
+            (128., 110.),
+        ] {
+            assert_eq!(
+                viewport_pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
+                None
+            );
+        }
+        assert_eq!(
+            viewport_pointer(bounds, point(px(8.), px(82.)), 1.),
+            Some((0., 22.))
+        );
+        let tiny = Bounds {
+            size: size(px(6.), px(6.)),
+            ..bounds
+        };
+        assert_eq!(
+            viewport_pointer(tiny, point(px(11.), px(63.)), 1.),
+            Some((3., 3.))
+        );
     }
 }
