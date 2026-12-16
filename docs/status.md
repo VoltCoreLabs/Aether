@@ -1329,6 +1329,36 @@ build.rs создаёт ICO из исходного PNG. В EXE проверен
 Windows: форма вызвала JS-обработчик, заголовок изменился, проверены цвет фона CSS и неоднородность кадра. После close заголовок и кадр отсутствуют. Вывод: Aether: Servo DOM ready; 320x180 non-uniform frame; shutdown complete (код 0). Предупреждение surfman о выборе GPU; аппаратный GPU не проверен. Оба workspace: fmt, clippy, build, test прошли; cargo deny движка прошёл. Временный polling только для примера; вывод кадра в окно GPUI ещё не реализован.
 
 
+## 2026-12-16 · P02.5 · IN_PROGRESS — попадание в ссылку после resize
+
+```powershell
+py -3 -B scripts/dev/host_resize_hit_test.py --binary apps/engine-host/target/debug/aether-engine-host.exe
+```
+
+На Linux для повтора: `xvfb-run -a python3 -B scripts/dev/host_resize_hit_test.py
+--binary apps/engine-host/target/debug/aether-engine-host`. Используется
+готовый штатный host, программный рендер и встроенная светлая страница.
+Скрипт ждёт завершения загрузки и кадра 320×180, затем запрашивает 768×640
+при 1×. В полном кадре проверяет фон и край карточки и ищет единственное
+длинное подчёркивание ссылки «О проекте». Место клика вычисляется из его
+пикселей, а не задаётся фиксированными координатами; оно ниже прежних 180 px.
+
+После одного обычного Move/Down/Up ожидаются `/about` на том же loopback-origin,
+заголовок «О проекте — Aether», затем состояние Complete и штатный EOF.
+Проверка не посылает команду Navigate. Таймауты 20/10/10 с для трёх фаз
+и 10 с для завершения. Сырые кадры, URL и логи не выводятся.
+
+- Windows x64 10.0.26300, Python 3.14.0, ранее собранный dev-host `6e76d6a`
+  (Servo 0.9.0), SHA-256 `51d78332a3d1657559e4b312dc7236118574fa36ed89eb72defca7963175dfcf`
+  совпал до и после. 5/5 запусков: вычислена точка (182, 394), открылась
+  локальная страница и процесс завершился с кодом 0.
+- `py -3 -B scripts/dev/test_host_resize_hit_test.py` — 8/8. Проверены
+  неоднозначное и обрезанное подчёркивание, недостающие данные кадра,
+  порядок и число команд, другие адрес и заголовок, преждевременный
+  Complete, дедлайны и ненулевой выход. `check-deps.sh` прошёл, Servo 0.9.0.
+- Это hit-test в Servo host, не сквозной ввод GPUI. Linux, HiDPI, split
+  и другие страницы не проверялись. G2 остаётся открытым.
+
 ## 2026-12-16 · P02.5 · IN_PROGRESS — ввод при HiDPI в Servo
 
 В `apps/engine-host`: `cargo run --locked --example hidpi_input`.
