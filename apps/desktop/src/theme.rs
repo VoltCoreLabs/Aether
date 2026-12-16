@@ -172,38 +172,104 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    // The bundled page styles use flat rules with one selector each. Read their
+    // actual color assignments so a component using the wrong token fails too.
+    fn declaration<'a>(css: &'a str, selector: &str, property: &str) -> Option<&'a str> {
+        css.rsplit('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .filter(|(key, _)| key.trim() == selector)
+            .flat_map(|(_, block)| block.rsplit(';'))
+            .filter_map(|entry| entry.split_once(':'))
+            .find_map(|(key, value)| (key.trim() == property).then_some(value.trim()))
+    }
+
+    fn page_token(css: &str, name: &str) -> u32 {
+        let hex = declaration(css, ":root", name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .strip_prefix('#')
+            .expect("expected an RGB literal");
+        let rgb = match hex.len() {
+            3 => hex.chars().flat_map(|c| [c, c]).collect(),
+            6 => hex.to_owned(),
+            _ => panic!("unsupported page color {name}: #{hex}"),
+        };
+        u32::from_str_radix(&rgb, 16).unwrap()
+    }
+
     #[test]
-    fn built_in_lavender_pages_match_the_shell_and_keep_links_readable() {
-        for (palette, css) in [
+    fn built_in_pages_match_the_shell_and_keep_components_readable() {
+        const BASE: &str = include_str!("../../engine-host/src/pages/local.css");
+        for (theme, palette, css) in [
+            ("light", LIGHT, BASE),
             (
+                "graphite",
+                GRAPHITE,
+                include_str!("../../engine-host/src/pages/graphite.css"),
+            ),
+            (
+                "light-lavender",
                 LIGHT_LAVENDER,
                 include_str!("../../engine-host/src/pages/light-lavender.css"),
             ),
             (
+                "dark-lavender",
                 DARK_LAVENDER,
                 include_str!("../../engine-host/src/pages/dark-lavender.css"),
             ),
         ] {
-            let token = |name: &str| {
-                let hex = css
-                    .lines()
-                    .find_map(|line| {
-                        let (key, value) = line.trim().split_once(':')?;
-                        (key == name).then_some(value.trim().trim_end_matches(';'))
-                    })
-                    .expect("missing page token");
-                u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap()
+            for (token, expected) in [
+                ("--canvas", palette.window),
+                ("--surface", palette.surface),
+                ("--primary", palette.text),
+                ("--secondary", palette.secondary),
+                ("--focus", palette.accent),
+                ("--border", palette.border),
+                ("--tint", palette.active),
+            ] {
+                assert_eq!(page_token(css, token), expected, "{theme} {token}");
+            }
+
+            // local.css supplies the shared rules. Other sheets override :root.
+            let color = |selectors: &[&str], property: &str| {
+                let name = selectors
+                    .iter()
+                    .find_map(|selector| declaration(BASE, selector, property))
+                    .and_then(|value| value.split_once("var("))
+                    .and_then(|(_, token)| token.strip_suffix(')'))
+                    .unwrap_or_else(|| {
+                        panic!("expected a color token for {selectors:?} {property}")
+                    });
+                page_token(css, name)
             };
-            assert_eq!(token("--canvas"), palette.window);
-            assert_eq!(token("--surface"), palette.surface);
-            assert_eq!(token("--primary"), palette.text);
-            assert_eq!(token("--secondary"), palette.secondary);
-            assert_eq!(token("--focus"), palette.accent);
-            assert_eq!(token("--border"), palette.border);
-            assert_eq!(token("--tint"), palette.active);
-            // The focus ring only needs 3:1. Link and badge text need 4.5:1.
-            for background in [palette.surface, palette.active] {
-                assert!(contrast(token("--accent"), background) >= 4.5);
+            let surface = color(&["main"], "background-color");
+            for (component, foreground, background, minimum) in [
+                ("heading", color(&["h1", "body"], "color"), surface, 3.),
+                ("paragraph", color(&["p"], "color"), surface, 4.5),
+                ("link", color(&["a"], "color"), surface, 4.5),
+                (
+                    "hovered link",
+                    color(&["a:hover", "a"], "color"),
+                    color(&["a:hover"], "background-color"),
+                    4.5,
+                ),
+                (
+                    "badge",
+                    color(&[".eyebrow"], "color"),
+                    color(&[".eyebrow"], "background-color"),
+                    4.5,
+                ),
+                (
+                    "focus ring",
+                    color(&["a:focus-visible"], "outline"),
+                    surface,
+                    3.,
+                ),
+            ] {
+                let ratio = contrast(foreground, background);
+                assert!(
+                    ratio >= minimum,
+                    "{theme} {component}: {ratio:.3}:1, expected at least {minimum}:1"
+                );
             }
         }
     }
