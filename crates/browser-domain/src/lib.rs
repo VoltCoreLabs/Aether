@@ -323,7 +323,14 @@ impl BrowserState {
                 );
             }
             BrowserEvent::TabOpened { id, window_id } => {
-                if self.tabs.contains_key(&id) {
+                // A closed tab keeps its ID in its window until restored or
+                // evicted from that window's bounded history.
+                if self.tabs.contains_key(&id)
+                    || self
+                        .windows
+                        .values()
+                        .any(|window| window.id != window_id && window.closed.contains(&id))
+                {
                     return Err(BrowserError::DuplicateTabId);
                 }
                 let window = self
