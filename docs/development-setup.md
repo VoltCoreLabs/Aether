@@ -45,11 +45,11 @@ bash scripts/dev/native-build.sh x86_64-pc-windows-msvc
 
 ## macOS
 
-CI targets — `aarch64-apple-darwin` на `macos-15` и исследовательский
-`x86_64-apple-darwin` на `macos-15-intel`. Используйте Xcode/Command Line Tools,
+Автоматический CI не запускает сборки macOS. Для локальной проверки
+используйте Xcode/Command Line Tools,
 rustup с соответствующей архитектурой и shell из Terminal. Проверить выбранный
 SDK и compiler можно командами `xcode-select -p`, `xcodebuild -version` и
-`rustc -vV`. Текущие runner images не задают minimum deployment target.
+`rustc -vV`. Минимальный deployment target пока не определён.
 
 ## Локальные проверки
 

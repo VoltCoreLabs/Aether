@@ -1,6 +1,8 @@
 #[cfg(any(windows, target_os = "linux"))]
 mod gpu;
 mod input;
+#[cfg(feature = "local-views")]
+pub mod local_views;
 use browser_engine::BrowserEngine;
 pub use input::Action;
 use servo::{
