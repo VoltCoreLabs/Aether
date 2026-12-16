@@ -2,6 +2,7 @@
 //! Capturing a layout does not authorize saving it or open any engine views.
 
 use super::{BrowserError, BrowserEvent, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
+use std::collections::HashSet;
 
 /// An owned snapshot of one profile's open windows.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +19,8 @@ pub struct WindowLayout {
     /// Strip order, not activation order.
     pub tabs: Vec<TabId>,
     pub active_tab: Option<TabId>,
+    /// All open tabs, most recently active first. The first is `active_tab`.
+    pub tab_recency: Vec<TabId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,13 +28,39 @@ pub enum RestoreLayoutError {
     Domain(BrowserError),
     ProfileHasWindows(ProfileId),
     InvalidActiveTab(WindowId),
+    InvalidTabRecency(WindowId),
+}
+
+impl WindowLayout {
+    fn validate_tab_recency(&self) -> Result<(), RestoreLayoutError> {
+        let valid_active = match self.active_tab {
+            Some(tab_id) => self.tabs.contains(&tab_id),
+            None => self.tabs.is_empty(),
+        };
+        if !valid_active {
+            return Err(RestoreLayoutError::InvalidActiveTab(self.id));
+        }
+
+        let mut remaining: HashSet<_> = self.tabs.iter().copied().collect();
+        if remaining.len() != self.tabs.len() {
+            return Err(RestoreLayoutError::Domain(BrowserError::DuplicateTabId));
+        }
+        let valid_recency = self.tab_recency.first().copied() == self.active_tab
+            && self.tab_recency.iter().all(|tab| remaining.remove(tab))
+            && remaining.is_empty();
+        if !valid_recency {
+            return Err(RestoreLayoutError::InvalidTabRecency(self.id));
+        }
+        Ok(())
+    }
 }
 
 impl BrowserState {
     /// Restore open window metadata into an app-selected, registered profile.
     /// The profile must have no windows; workspaces must already be registered.
     /// On error, the entire state (including the tab ID allocator) is unchanged.
-    /// This does not restore closed tabs, previous activation history, or views.
+    /// Strip and activation order are restored independently for open tabs.
+    /// This does not restore closed tabs or engine views.
     pub fn restore_profile_layout(
         &mut self,
         profile_id: ProfileId,
@@ -46,18 +75,14 @@ impl BrowserState {
             return Ok(());
         }
 
+        for window in windows {
+            window.validate_tab_recency()?;
+        }
+
         let mut next = self.clone();
         let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
         for window in windows {
             let window_id = window.id;
-            let valid_active = match window.active_tab {
-                Some(tab_id) => window.tabs.contains(&tab_id),
-                None => window.tabs.is_empty(),
-            };
-            if !valid_active {
-                return Err(RestoreLayoutError::InvalidActiveTab(window_id));
-            }
-
             apply(BrowserEvent::WindowOpened {
                 id: window_id,
                 profile_id,
@@ -66,7 +91,8 @@ impl BrowserState {
             for &id in &window.tabs {
                 apply(BrowserEvent::TabOpened { id, window_id })?;
             }
-            if let Some(tab_id) = window.active_tab {
+            // Activation events move a tab to the most recent end.
+            for &tab_id in window.tab_recency.iter().rev() {
                 apply(BrowserEvent::TabActivated { window_id, tab_id })?;
             }
         }
@@ -87,6 +113,7 @@ impl BrowserState {
                 workspace_id: window.workspace_id(),
                 tabs: window.tabs().to_vec(),
                 active_tab: window.active_tab(),
+                tab_recency: window.tabs_by_recency().collect(),
             })
             .collect();
         windows.sort_unstable_by_key(|window| window.id);

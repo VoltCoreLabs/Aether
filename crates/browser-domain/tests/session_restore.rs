@@ -1,5 +1,7 @@
 use browser_domain::{
-    BrowserCommand::{CloseTab, CreateProfile, CreateTab, CreateWorkspace, OpenTab, OpenWindow},
+    BrowserCommand::{
+        ActivateTab, CloseTab, CreateProfile, CreateTab, CreateWorkspace, OpenTab, OpenWindow,
+    },
     BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
     session::{RestoreLayoutError, WindowLayout},
 };
@@ -21,11 +23,18 @@ fn tab_id(id: u64) -> TabId {
 }
 
 fn layout(id: u64, workspace: u64, tabs: &[u64], active_tab: Option<u64>) -> WindowLayout {
+    let mut tab_recency: Vec<_> = tabs.iter().rev().copied().map(tab_id).collect();
+    let active_tab = active_tab.map(tab_id);
+    if let Some(active) = active_tab {
+        tab_recency.retain(|&id| id != active);
+        tab_recency.insert(0, active);
+    }
     WindowLayout {
         id: window_id(id),
         workspace_id: workspace_id(workspace),
         tabs: tabs.iter().copied().map(tab_id).collect(),
-        active_tab: active_tab.map(tab_id),
+        active_tab,
+        tab_recency,
     }
 }
 
@@ -195,4 +204,72 @@ fn later_conflicts_roll_back_all_windows_tabs_and_allocator_progress() {
         state.window(window_id(9)).unwrap().active_tab(),
         Some(tab_id(7))
     );
+}
+
+#[test]
+fn restored_window_falls_back_to_the_most_recent_tab_not_the_neighbor() {
+    let mut source = profiles();
+    let mut replay = source.clone();
+    let profile_id = profile_id(1);
+    let window_id = window_id(1);
+    let strip = [11, 12, 13, 14].map(tab_id);
+    let [a, b, c, d] = strip;
+    source
+        .dispatch(OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id: workspace_id(1),
+        })
+        .unwrap();
+    for id in strip {
+        source.dispatch(OpenTab { id, window_id }).unwrap();
+    }
+    for tab_id in [b, c, a] {
+        source.dispatch(ActivateTab { window_id, tab_id }).unwrap();
+    }
+
+    let snapshot = source.profile_layout(profile_id).unwrap();
+    replay
+        .restore_profile_layout(profile_id, snapshot.windows())
+        .unwrap();
+    assert_eq!(snapshot.windows()[0].tab_recency, [a, c, b, d]);
+    assert_eq!(replay.profile_layout(profile_id).unwrap(), snapshot);
+    assert_eq!(source.window(window_id).unwrap().tabs(), strip);
+    assert_eq!(replay.window(window_id).unwrap().tabs(), strip);
+
+    for (tab_id, next) in [(a, Some(c)), (c, Some(b)), (b, Some(d)), (d, None)] {
+        for state in [&mut source, &mut replay] {
+            state.dispatch(CloseTab { window_id, tab_id }).unwrap();
+            assert_eq!(state.window(window_id).unwrap().active_tab(), next);
+        }
+    }
+}
+
+#[test]
+fn rejects_malformed_recency_without_applying_any_windows() {
+    let mut state = profiles();
+    let initial = state.clone();
+    let first = layout(1, 1, &[10], Some(10));
+    for raw_recency in [
+        vec![11],
+        vec![11, 11],
+        vec![11, 10],
+        vec![12, 11],
+        vec![11, 12, 77],
+    ] {
+        let mut malformed = layout(2, 1, &[11, 12], Some(11));
+        malformed.tab_recency = raw_recency.into_iter().map(tab_id).collect();
+        assert_eq!(
+            state.restore_profile_layout(profile_id(1), &[first.clone(), malformed]),
+            Err(RestoreLayoutError::InvalidTabRecency(window_id(2)))
+        );
+        assert_eq!(state, initial);
+    }
+    let mut empty = layout(2, 1, &[], None);
+    empty.tab_recency = vec![tab_id(10)];
+    assert_eq!(
+        state.restore_profile_layout(profile_id(1), &[first, empty]),
+        Err(RestoreLayoutError::InvalidTabRecency(window_id(2)))
+    );
+    assert_eq!(state, initial);
 }
