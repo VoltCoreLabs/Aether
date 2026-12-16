@@ -168,11 +168,7 @@ impl Render for StartPage {
                             .id("address")
                             .role(gpui::Role::TextInput)
                             .aria_label("Адресная строка")
-                            .aria_value(if self.address_input.is_empty() {
-                                self.address.clone()
-                            } else {
-                                self.address_input.clone()
-                            })
+                            .aria_value(self.address_value().to_owned())
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -233,12 +229,9 @@ impl Render for StartPage {
                                 field.child(toolbar::loading_indicator(colors))
                             })
                             .child(div().flex_1().min_w_0().truncate().child(
-                                if !self.address_input.is_empty() {
-                                    self.address_input.clone()
-                                } else if self.address.is_empty() {
-                                    "Введите адрес или поисковый запрос".into()
-                                } else {
-                                    self.address.clone()
+                                match self.address_value() {
+                                    "" => "Введите адрес".to_owned(),
+                                    value => value.to_owned(),
                                 },
                             )),
                     )
@@ -453,13 +446,22 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
 }
 
 impl StartPage {
+    fn address_value(&self) -> &str {
+        omnibox::field_value(&self.address, &self.address_input)
+    }
+
     fn send(&self, c: Control) {
         if let Some(tx) = &self.input {
             let _ = tx.try_send(c);
         }
     }
     fn submit_address(&mut self, cx: &mut Context<Self>) {
-        match omnibox::parse(&self.address_input) {
+        if self.closed {
+            self.status = "Сначала восстановите закрытую вкладку".into();
+            cx.notify();
+            return;
+        }
+        match omnibox::parse(self.address_value()) {
             Ok(Intent::Navigate(url)) => {
                 let same_origin = self
                     .local_origin
@@ -477,7 +479,14 @@ impl StartPage {
             Ok(Intent::Search(_)) => {
                 self.status = "Поиск отключён до проверки изоляции".into();
             }
-            Err(error) => self.status = format!("Некорректный адрес: {error:?}"),
+            Err(error) => {
+                self.status = match error {
+                    omnibox::Error::Empty => "Введите адрес страницы",
+                    omnibox::Error::Invalid => "Проверьте адрес и повторите попытку",
+                    omnibox::Error::Unsupported => "Этот тип адреса не поддерживается",
+                }
+                .into();
+            }
         }
         cx.notify();
     }
