@@ -314,7 +314,7 @@ impl BrowserEngine for Engine {
     }
 
     fn go_back(&self) {
-        if let Some(view) = &self.view
+        if let Some(view) = self.visible_view()
             && view.can_go_back()
         {
             view.go_back(1);
@@ -322,7 +322,7 @@ impl BrowserEngine for Engine {
     }
 
     fn go_forward(&self) {
-        if let Some(view) = &self.view
+        if let Some(view) = self.visible_view()
             && view.can_go_forward()
         {
             view.go_forward(1);
@@ -330,7 +330,7 @@ impl BrowserEngine for Engine {
     }
 
     fn reload(&self) {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.visible_view() {
             view.reload();
         }
     }

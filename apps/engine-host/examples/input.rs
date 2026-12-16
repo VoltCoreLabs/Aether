@@ -44,8 +44,30 @@ fn until_url(engine: &mut Engine, expected: &str) {
     }
     panic!("expected URL {expected}");
 }
+fn check_hidden_navigation(engine: &mut Engine, command: &str) {
+    // Listen to the normal waker while the retained view is hidden.
+    let deadline = Instant::now() + Duration::from_millis(350);
+    loop {
+        engine.tick();
+        assert!(
+            engine
+                .events()
+                .iter()
+                .all(|event| !matches!(event, Event::Url(_) | Event::Load(_))),
+            "hidden {command} emitted a navigation event"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        engine.wait(remaining);
+    }
+}
 fn main() {
     use std::io::{Read, Write};
+    let hidden_history_only = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--hidden-history");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
     let base_url = format!("http://127.0.0.1:{port}/");
@@ -107,11 +129,25 @@ if(location.pathname==="/navigation"){
     until(&mut engine, "typed a");
     engine.pointer(20., 100., 1., Action::Wheel(-50.));
     until(&mut engine, "scrolled");
+    if hidden_history_only {
+        until_history(
+            &mut engine,
+            Engine::can_go_back,
+            "back available before hide",
+        );
+        let _ = engine.events();
+    }
     engine.hide();
     // Stale input queued behind Hide must not reach the retained DOM.
     engine.focus(true);
     engine.text("x");
     engine.pointer(20., 100., 1., Action::Wheel(-50.));
+    if hidden_history_only {
+        engine.go_back();
+        check_hidden_navigation(&mut engine, "Back");
+        engine.reload();
+        check_hidden_navigation(&mut engine, "Reload");
+    }
     engine.show();
     engine.text("b");
     until(&mut engine, "typed ab");
@@ -120,11 +156,26 @@ if(location.pathname==="/navigation"){
     engine.go_back();
     until_url(&mut engine, &base_url);
     until_history(&mut engine, Engine::can_go_forward, "forward available");
+    if hidden_history_only {
+        let _ = engine.events();
+        engine.hide();
+        engine.go_forward();
+        check_hidden_navigation(&mut engine, "Forward");
+        engine.show();
+        engine.tick();
+        assert!(engine.can_go_forward(), "hidden Forward changed history");
+        println!("hidden Back, Forward and Reload left the retained view unchanged");
+    }
     engine.go_forward();
     until_url(&mut engine, &format!("{base_url}#here"));
     engine.reload();
     until(&mut engine, "ready");
     println!("reload completed");
+    if hidden_history_only {
+        engine.focus(false);
+        engine.shutdown();
+        return;
+    }
     assert!(!engine.navigate(url::Url::parse("https://example.com/").unwrap()));
     let target = format!("{base_url}navigation");
     assert!(engine.navigate(url::Url::parse(&target).unwrap()));
