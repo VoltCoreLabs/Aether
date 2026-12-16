@@ -16,7 +16,56 @@ if sys.platform == "win32":
         binary = binary.with_suffix(".exe")
 
 
-def check(edit_keys=False):
+def check_error_history(address, stream, packets):
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    origin = urlsplit(address)
+    port = origin.port
+    if (origin.scheme != "http" or port is None
+            or origin.netloc != f"127.0.0.1:{port}"
+            or origin.path != "/" or origin.query or origin.fragment):
+        raise RuntimeError("--error-history requires the engine-host's loopback origin")
+
+    missing_path = "/missing"
+    # Direct connection to our fixture only: no proxy and no redirects.
+    conn = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", missing_path, headers={"Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 404:
+            raise RuntimeError(f"Expected local HTTP 404, received {response.status}")
+        response.read(64 * 1024)
+    finally:
+        conn.close()
+    print("Local /missing HTTP 404")
+
+    def send(frame):
+        stream.write(frame)
+        stream.flush()
+
+    def wait_page(url, title):
+        expected = {f"AETHER_URL={url}".encode(), f"AETHER_TITLE={title}".encode()}
+        for value in packets:
+            if isinstance(value, bytes) and value in expected:
+                print(value.decode())
+                expected.remove(value)
+                if not expected:
+                    return
+
+    base = address.rstrip("/")
+    missing = base + missing_path
+    about = base + "/about"
+    target = missing.encode()
+    send(b"N" + struct.pack("<I", len(target)) + target)
+    wait_page(missing, "Страница не найдена")
+    send(b"b" + bytes(12))
+    wait_page(about, "О проекте — Aether")
+    send(b"f" + bytes(12))
+    wait_page(missing, "Страница не найдена")
+
+
+def check(edit_keys=False, error_history=False):
     with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
         def packet():
@@ -84,6 +133,8 @@ def check(edit_keys=False):
                 host.stdin.flush()
                 wait_for(b"AETHER_URL=" + target.encode())
                 wait_for("AETHER_TITLE=О проекте".encode())
+                if error_history:
+                    check_error_history(address, host.stdin, packets)
                 host.communicate(timeout=5)
                 if host.returncode != 0:
                     raise RuntimeError(f"Shutdown failed: {host.returncode}")
@@ -142,7 +193,11 @@ def check(edit_keys=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--edit-keys", action="store_true", help="check caret movement and Delete in the fixture")
+    parser.add_argument("--error-history", action="store_true",
+                        help="check the built-in 404 page and back/forward in engine-host")
     args = parser.parse_args()
     if args.edit_keys and binary.name not in ("fixture", "fixture.exe"):
         parser.error("--edit-keys requires the fixture example")
-    check(edit_keys=args.edit_keys)
+    if args.error_history and not binary.name.startswith("aether-engine-host"):
+        parser.error("--error-history requires the engine-host binary")
+    check(edit_keys=args.edit_keys, error_history=args.error_history)
