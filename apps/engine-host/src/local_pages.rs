@@ -6,6 +6,8 @@ use std::io::{self, Write};
 const ICON: &[u8] = include_bytes!("../../desktop/data/icons/hicolor/128x128/apps/Aether.png");
 const STYLE: &str = include_str!("pages/local.css");
 const GRAPHITE: &str = include_str!("pages/graphite.css");
+const LIGHT_LAVENDER: &str = include_str!("pages/light-lavender.css");
+const DARK_LAVENDER: &str = include_str!("pages/dark-lavender.css");
 
 struct Page {
     status: &'static str,
@@ -17,17 +19,19 @@ impl Page {
     fn html(&self, theme: Option<&str>) -> String {
         // Only built-in documents follow Aether's explicit startup preference.
         // Match the desktop fallback without reflecting arbitrary environment text.
-        let graphite_media = match theme {
-            Some("dark") => "all",
-            Some("light") => "not all",
-            _ => "(prefers-color-scheme: dark)",
+        let (media, palette) = match theme {
+            Some("dark") => ("all", GRAPHITE),
+            Some("light") => ("not all", GRAPHITE),
+            Some("light-lavender") => ("all", LIGHT_LAVENDER),
+            Some("dark-lavender") => ("all", DARK_LAVENDER),
+            _ => ("(prefers-color-scheme: dark)", GRAPHITE),
         };
         let Self { title, body, .. } = self;
         format!(
             "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
              <title>{title}</title><style>{STYLE}</style>\
-             <style media=\"{graphite_media}\">{GRAPHITE}</style></head><body>{body}</body></html>"
+             <style media=\"{media}\">{palette}</style></head><body>{body}</body></html>"
         )
     }
 }
@@ -113,6 +117,24 @@ mod tests {
             let html = start.html(theme);
             assert!(html.contains(&format!(r#"<style media="{expected}">"#)));
             assert!(!html.contains("unexpected-theme-value"));
+        }
+    }
+
+    #[test]
+    fn lavender_overrides_are_explicit_and_cover_every_built_in_page() {
+        for path in ["/", "/about", "/missing"] {
+            let page = page_for(path);
+            for (name, scheme, canvas) in [
+                ("light-lavender", "light", "#f1edf9"),
+                ("dark-lavender", "dark", "#1d1a24"),
+            ] {
+                let html = page.html(Some(name));
+                let (_, active) = html.split_once(r#"<style media="all">"#).unwrap();
+                assert!(active.contains(&format!("color-scheme: {scheme};")));
+                assert!(active.contains(&format!("--canvas: {canvas};")));
+                assert!(!html.contains(name));
+            }
+            assert_eq!(page.html(Some("dark-lavender?")), page.html(None));
         }
     }
 
