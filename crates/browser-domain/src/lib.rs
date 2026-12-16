@@ -134,6 +134,11 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         name: String,
     },
+    /// Open with an ID greater than any previously opened in this state.
+    /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
+    CreateTab {
+        window_id: WindowId,
+    },
     OpenWindow {
         id: WindowId,
         profile_id: ProfileId,
@@ -197,6 +202,8 @@ pub enum BrowserError {
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
+    /// Automatic allocation cannot advance past the highest representable ID.
+    TabIdExhausted,
     EmptyName,
     ProfileNotFound,
     WorkspaceNotFound,
@@ -209,6 +216,7 @@ pub enum BrowserError {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
+    highest_tab_id: Option<TabId>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
@@ -248,6 +256,15 @@ impl BrowserState {
                 profile_id,
                 name,
             },
+            BrowserCommand::CreateTab { window_id } => {
+                let id = self
+                    .highest_tab_id
+                    .map_or(0, TabId::get)
+                    .checked_add(1)
+                    .and_then(TabId::new)
+                    .ok_or(BrowserError::TabIdExhausted)?;
+                BrowserEvent::TabOpened { id, window_id }
+            }
             BrowserCommand::OpenWindow {
                 id,
                 profile_id,
@@ -351,6 +368,8 @@ impl BrowserState {
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
                 self.tabs.insert(id, Tab { id, window_id });
+                // Advance only after validation, including explicit opens and replay.
+                self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
             BrowserEvent::TabClosed { window_id, tab_id } => {
                 let window = self
