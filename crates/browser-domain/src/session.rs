@@ -135,10 +135,29 @@ impl ProfileLayout {
     }
 
     /// Initial candidates for lazy loading: one tab per nonempty window.
-    /// Recheck live ownership before binding a view if the model has changed.
+    /// Use [`Self::lazy_candidates`] to check against live state before binding.
     pub fn active_tabs(&self) -> impl Iterator<Item = (WindowId, TabId)> + '_ {
         self.windows
             .iter()
             .filter_map(|window| window.active_tab.map(|tab_id| (window.id, tab_id)))
+    }
+
+    /// Recheck the snapshot's initial selection against a live model and its
+    /// registry. Omit closed, background, reassigned and already bound tabs.
+    /// No views are created or reserved: recheck after any asynchronous work.
+    pub fn lazy_candidates<'a>(
+        &'a self,
+        state: &'a BrowserState,
+        registry: &'a super::registry::Registry,
+    ) -> impl Iterator<Item = (WindowId, TabId)> + 'a {
+        self.windows.iter().filter_map(move |saved| {
+            let tab = saved.active_tab?;
+            let window = state.window(saved.id)?;
+            (window.profile_id() == self.profile_id
+                && window.workspace_id() == saved.workspace_id
+                && window.active_tab() == Some(tab)
+                && registry.for_tab(tab).is_none())
+            .then_some((saved.id, tab))
+        })
     }
 }
