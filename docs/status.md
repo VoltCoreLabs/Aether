@@ -585,6 +585,25 @@ cargo clippy --all-targets --locked -- -D warnings и cargo test --locked
 4. Linux, macOS и нативная CI-матрица NOT RUN. Нет подтверждения передачи кадров
    между процессами. P00.3 не публиковать до завершения проверок.
 
+## 2026-12-16 · P07.3 · IN_PROGRESS — стрелки и Delete в веб-странице
+
+Немодифицированные ←, → и Delete передаются в Servo через существующий
+фиксированный AE01 только при видимом WebView под фокусом. Сочетания
+с модификаторами, Alt+стрелки для истории и редактор адреса не изменены.
+
+- Linux x64: в обоих workspace прошли fmt, Clippy с `-D warnings`, build и test
+  с `--locked` для Cargo; прошли `--engine-smoke`, окно `window_smoke` и обычный
+  запуск локального `webview-smoke.py` с engine-host и примером `fixture`.
+- Опция `python3 scripts/dev/webview-smoke.py --edit-keys` с локальным примером
+  `fixture` подтверждает позицию курсора по результату ввода и удаления:
+  `Servoab → Servoaxb → Servoaxby → Servoaxb`. Затем прошли скролл и переход
+  на `/about`, завершение с кодом 0.
+- В отдельном GPUI-окне на изолированном Xwayland клик по полю страницы и
+  синтетические системные события клавиатуры дали
+  `Servo12 → Servo132 → Servo1324 → Servo132`; адрес не изменился, окно
+  завершилось штатно. Windows/macOS локально не проверены. IME, clipboard
+  и расширенные сочетания клавиш не входят в этот срез P07.3.
+
 ## P02.3 · IN_PROGRESS · DXGI
 
 Windows x64, RTX 5070: tools/gpu-probe/test.ps1 и три повтора interop.exe прошли. Проверены два процесса, смена цветов и размеров. Реальные Servo и GPUI ещё не подключены. Оба Rust workspace прошли fmt, clippy, build, test.

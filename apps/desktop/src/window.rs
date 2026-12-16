@@ -75,6 +75,18 @@ fn viewport_pointer(bounds: Bounds<Pixels>, pos: Point<Pixels>, scale: f32) -> O
     Some((x * scale, y * scale))
 }
 
+fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<Control> {
+    if !visible || !focused || key.modifiers != gpui::Modifiers::default() {
+        return None;
+    }
+    match key.key.as_str() {
+        "left" => Some(Control::ArrowLeft),
+        "right" => Some(Control::ArrowRight),
+        "delete" => Some(Control::Delete),
+        _ => None,
+    }
+}
+
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
     let modifiers = key.modifiers;
     (modifiers.control ^ modifiers.platform)
@@ -315,7 +327,7 @@ impl Render for StartPage {
                                     servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
                                 )
                             }))
-                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                                 let k = &e.keystroke;
                                 if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
                                 {
@@ -347,6 +359,16 @@ impl Render for StartPage {
                                 match k.key.as_str() {
                                     "enter" => this.send(Control::Enter),
                                     "backspace" => this.send(Control::Backspace),
+                                    "left" | "right" | "delete" => {
+                                        if let Some(command) = web_edit_key(
+                                            k,
+                                            !this.closed && this.frame.is_some(),
+                                            this.focus.is_focused(window),
+                                        ) {
+                                            this.send(command);
+                                            cx.stop_propagation();
+                                        }
+                                    }
                                     "space" => this.send(Control::Text(' ')),
                                     _ => {
                                         if let Some(chars) = &k.key_char {
@@ -969,6 +991,29 @@ mod address_focus_tests {
 mod viewport_input_tests {
     use super::*;
     use gpui::point;
+
+    #[test]
+    fn page_edit_keys_require_visible_focused_content_and_no_modifiers() {
+        for (name, action) in [
+            ("left", Control::ArrowLeft),
+            ("right", Control::ArrowRight),
+            ("delete", Control::Delete),
+        ] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_edit_key(&key, true, true), Some(action));
+            assert_eq!(web_edit_key(&key, false, true), None);
+            assert_eq!(web_edit_key(&key, true, false), None);
+            for shortcut in ["ctrl-a", "cmd-a", "alt-a", "shift-a", "ctrl-alt-a"] {
+                let mut modified = key.clone();
+                modified.modifiers = gpui::Keystroke::parse(shortcut).unwrap().modifiers;
+                assert_eq!(web_edit_key(&modified, true, true), None);
+            }
+        }
+        for name in ["enter", "backspace", "a", "f5"] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_edit_key(&key, true, true), None);
+        }
+    }
 
     fn viewport() -> Bounds<Pixels> {
         Bounds {

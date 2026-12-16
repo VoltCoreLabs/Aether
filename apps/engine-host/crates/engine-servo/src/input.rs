@@ -65,11 +65,23 @@ impl Engine {
         }
     }
     pub fn edit_key(&self, enter: bool) {
-        let key = Key::Named(if enter {
+        self.tap_named(if enter {
             servo::NamedKey::Enter
         } else {
             servo::NamedKey::Backspace
         });
+    }
+    pub fn arrow_left(&self) {
+        self.tap_named(servo::NamedKey::ArrowLeft);
+    }
+    pub fn arrow_right(&self) {
+        self.tap_named(servo::NamedKey::ArrowRight);
+    }
+    pub fn delete_forward(&self) {
+        self.tap_named(servo::NamedKey::Delete);
+    }
+    fn tap_named(&self, name: servo::NamedKey) {
+        let key = Key::Named(name);
         self.key(key.clone(), true);
         self.key(key, false);
     }
