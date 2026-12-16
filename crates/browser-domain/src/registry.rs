@@ -214,7 +214,8 @@ impl Registry {
     }
 
     /// After closing a window in the same model passed to [`Self::bind`],
-    /// retire its bindings and pending navigations in this registry only.
+    /// retire its bindings, pending navigations and pending lazy opening in
+    /// this registry only, even when no view has been attached yet.
     /// The host must call this for each affected registry and dispose of the
     /// returned views itself. Results are ordered by tab ID.
     ///
@@ -228,6 +229,8 @@ impl Registry {
         if !state.retired_windows.contains(&window) {
             return Err(RegistryError::Stale);
         }
+
+        self.lazy.remove(&window);
 
         // Retained views may outlive the window's bounded closed-tab history.
         // Use the owner captured at bind time, never a later tab-ID lookup.
