@@ -8,6 +8,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from frame_trace_summary import summarize
+
 MODES = (
     ("--close-after-frame", b"Aether: live Servo frame displayed; app close requested"),
     ("--disconnect-after-frame", b"Aether: disconnected Servo view retired"),
@@ -74,9 +76,10 @@ def check_toolbar(code, stdout, stderr, marker):
         raise RuntimeError("Fatal diagnostic from the GPUI/Servo smoke; stopping")
     if code != 0 or marker not in out.splitlines():
         raise RuntimeError(f"Toolbar smoke did not report success (exit={code})")
+    return err
 
 
-def run_once(toolbar, engine, target, flag, expected):
+def run_once(toolbar, engine, target, flag, expected, *, with_frame_trace=False):
     with tempfile.TemporaryDirectory(prefix="desktop-lifecycle-", dir=target) as path:
         root = Path(path)
         marker = root / "engine"
@@ -89,7 +92,10 @@ def run_once(toolbar, engine, target, flag, expected):
         wrapper.chmod(0o700)
         env = os.environ.copy()
         env["AETHER_ENGINE_HOST"] = str(wrapper)
-        env.pop("AETHER_FRAME_TRACE", None)
+        if with_frame_trace:
+            env["AETHER_FRAME_TRACE"] = "1"
+        else:
+            env.pop("AETHER_FRAME_TRACE", None)
         with tempfile.TemporaryFile(dir=root) as stdout, tempfile.TemporaryFile(dir=root) as stderr:
             # The toolbar smoke itself has a 10 s deadline. If it hangs,
             # report our own process, do not signal it or any other process.
@@ -98,8 +104,9 @@ def run_once(toolbar, engine, target, flag, expected):
                 code = app.wait(timeout=15)
             except subprocess.TimeoutExpired as error:
                 raise RuntimeError(f"Toolbar smoke timed out (PID {app.pid}); no signal sent") from error
-            check_toolbar(code, stdout, stderr, expected)
+            trace_log = check_toolbar(code, stdout, stderr, expected)
         check_engine_exit(*read_engine(marker))
+        return summarize(trace_log) if with_frame_trace else None
 
 
 def executable(value):
@@ -114,6 +121,8 @@ def main():
     parser.add_argument("--toolbar", type=executable, required=True, help="built toolbar_smoke")
     parser.add_argument("--engine", type=executable, required=True, help="built aether-engine-host")
     parser.add_argument("--cycles", type=int, choices=range(1, 4), default=1)
+    parser.add_argument("--frame-trace-summary", action="store_true",
+                        help="report GPUI next-frame callback timings for each smoke process")
     args = parser.parse_args()
     if not sys.platform.startswith("linux") or not Path("/proc/self/stat").is_file():
         parser.exit(1, "desktop_lifecycle requires Linux /proc\n")
@@ -122,10 +131,13 @@ def main():
     for cycle in range(1, args.cycles + 1):
         for flag, expected in MODES:
             try:
-                run_once(args.toolbar, args.engine, target, flag, expected)
+                trace = run_once(args.toolbar, args.engine, target, flag, expected,
+                                 with_frame_trace=args.frame_trace_summary)
             except (OSError, RuntimeError, ValueError) as error:
                 parser.exit(1, f"cycle {cycle}: {flag}: {error}\n")
             print(f"cycle {cycle}: {flag}: GPUI exited, own Servo process gone", flush=True)
+            if trace is not None:
+                print(f"cycle {cycle}: {flag}: {trace.format()}", flush=True)
 
 
 if __name__ == "__main__":
