@@ -52,6 +52,10 @@ fn inspection_is_repeatable_and_local_to_the_current_request() {
     assert_eq!(foreign.id(), original.id());
     assert!(!registry.is_pending(foreign));
     assert!(another_registry.is_pending(foreign));
+    assert_eq!(registry.pending_for(another_binding), None);
+    assert!(!registry.cancel(another_binding, foreign));
+    assert!(!registry.cancel(binding, foreign));
+    assert_eq!(registry.pending_for(binding), Some(original));
 
     let other_binding = registry
         .bind(&state, window, other, ViewId::new(2).unwrap())
@@ -98,4 +102,52 @@ fn detached_and_retired_requests_are_not_pending_after_binding_again() {
     assert!(!registry.complete(retired));
     assert!(registry.is_pending(current));
     assert!(registry.complete(current));
+}
+
+#[test]
+fn cancel_matches_both_the_target_view_and_the_captured_request() {
+    let (state, window, [tab, other]) = open_tabs();
+    let mut registry = Registry::default();
+    let a = registry
+        .bind(&state, window, tab, ViewId::new(1).unwrap())
+        .unwrap();
+    let b = registry
+        .bind(&state, window, other, ViewId::new(2).unwrap())
+        .unwrap();
+    assert_eq!(registry.pending_for(a), None);
+    let load = registry.navigate(a).unwrap();
+    let parallel = registry.navigate(b).unwrap();
+    let stop = registry.pending_for(a).unwrap();
+    assert_eq!(stop, load);
+    assert!(!registry.cancel(b, stop));
+    assert!(registry.is_pending(load));
+    assert!(registry.cancel(a, stop));
+    assert!(!registry.cancel(a, stop));
+    assert!(!registry.complete(load));
+    assert_eq!(registry.pending_for(a), None);
+    assert_eq!(registry.lookup(a.view()), Some(a));
+    assert!(registry.complete(parallel));
+    let next = registry.navigate(a).unwrap();
+    assert!(registry.complete(next));
+}
+
+#[test]
+fn delayed_stop_cannot_cancel_a_new_load_or_a_reused_view() {
+    let (state, window, [tab, _]) = open_tabs();
+    let view = ViewId::new(1).unwrap();
+    let mut registry = Registry::default();
+    let binding = registry.bind(&state, window, tab, view).unwrap();
+    let old = registry.navigate(binding).unwrap();
+    let newer = registry.navigate(binding).unwrap();
+    assert!(!registry.cancel(binding, old));
+    assert_eq!(registry.pending_for(binding), Some(newer));
+
+    assert!(registry.detach(binding));
+    let replacement = registry.bind(&state, window, tab, view).unwrap();
+    let live = registry.navigate(replacement).unwrap();
+    assert_eq!(registry.pending_for(binding), None);
+    assert!(!registry.cancel(binding, newer));
+    assert!(!registry.cancel(replacement, newer));
+    assert!(registry.complete(live));
+    assert!(!registry.cancel(replacement, live));
 }
