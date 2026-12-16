@@ -245,17 +245,21 @@ impl LocalViewPair {
         }))
     }
 
+    /// Change the selected view only after activating its rendering context.
+    /// On activation failure keep the old selection and try to restore its
+    /// context. A restore failure is reported separately.
     pub fn select(&mut self, slot: Slot) -> Result<(), &'static str> {
-        self.sync_peer_visibility();
         if self.selected == slot {
+            self.sync_peer_visibility();
             return Ok(());
         }
+        activate_surface_with_rollback(
+            || self.parked.context.make_current(),
+            || self.engine.context.make_current(),
+        )?;
+        self.sync_peer_visibility();
         let parked = &mut self.parked;
         let active = &mut self.engine;
-        parked
-            .context
-            .make_current()
-            .map_err(|_| "activate parked local surface")?;
         if self.split {
             active.focus(false);
         } else {
@@ -300,5 +304,66 @@ impl LocalViewPair {
     pub fn shutdown(self) {
         drop(self.parked);
         self.engine.shutdown();
+    }
+}
+
+fn activate_surface_with_rollback<E>(
+    activate: impl FnOnce() -> Result<(), E>,
+    restore: impl FnOnce() -> Result<(), E>,
+) -> Result<(), &'static str> {
+    if activate().is_ok() {
+        return Ok(());
+    }
+
+    // A failed activation need not leave the previous GL context current.
+    restore().map_err(|_| "restore selected local surface after failed switch")?;
+    Err("activate parked local surface")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::activate_surface_with_rollback;
+    use std::cell::RefCell;
+
+    fn attempt(activate: bool, restore: bool) -> (Result<(), &'static str>, Vec<&'static str>) {
+        let calls = RefCell::new(Vec::new());
+        let result = activate_surface_with_rollback(
+            || {
+                calls.borrow_mut().push("activate");
+                activate.then_some(()).ok_or(())
+            },
+            || {
+                calls.borrow_mut().push("restore");
+                restore.then_some(()).ok_or(())
+            },
+        );
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn successful_activation_does_not_restore_previous_context() {
+        assert_eq!(attempt(true, false), (Ok(()), vec!["activate"]));
+    }
+
+    #[test]
+    fn failed_activation_restores_the_previous_context_and_reports_failure() {
+        assert_eq!(
+            attempt(false, true),
+            (
+                Err("activate parked local surface"),
+                vec!["activate", "restore"]
+            )
+        );
+    }
+
+    #[test]
+    fn failed_restore_is_distinct_from_a_failed_activation_with_rollback() {
+        assert_eq!(
+            attempt(false, false),
+            (
+                Err("restore selected local surface after failed switch"),
+                vec!["activate", "restore"]
+            )
+        );
     }
 }

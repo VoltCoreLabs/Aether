@@ -106,5 +106,5 @@ jobs:
         run: |
           git rev-parse HEAD
           xvfb-run -a cargo test --locked -p engine-servo --features local-views \
-            --test local_view_split --test local_view_history --test local_view_open_peer \
+            --lib --test local_view_split --test local_view_history --test local_view_open_peer \
             -- --test-threads=1
