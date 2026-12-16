@@ -10,15 +10,36 @@ struct KeyboardProbe {
     close_after_frame: bool,
     disconnect_after_frame: bool,
     restart_after_disconnect: bool,
+    hidden_restart: bool,
     previous_route: Option<StreamRoute>,
+    restart_tabs: usize,
     title_reset_requested: Rc<Cell<bool>>,
     deadline: Instant,
     passed: Rc<Cell<bool>>,
 }
 
 impl KeyboardProbe {
-    fn schedule(self, window: &Window) {
-        window.on_next_frame(move |window, cx| self.advance(window, cx));
+    fn schedule(self, window: &Window, cx: &mut App) {
+        if !self.hidden_restart {
+            window.on_next_frame(move |window, cx| self.advance(window, cx));
+            return;
+        }
+        // Hidden windows need a draw to build the focus tree even when the
+        // platform skips normal presentation callbacks.
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            if let Err(error) = handle.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                self.advance(window, cx);
+            }) {
+                eprintln!("Hidden restart probe could not update its own window: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     }
 
     fn advance(mut self, window: &mut Window, cx: &mut App) {
@@ -43,6 +64,7 @@ impl KeyboardProbe {
                 && page.bounds.get().size.width > px(0.)
                 && page.bounds.get().size.height > px(0.)
             {
+                assert_eq!(page.content_surface(), ContentSurface::Live);
                 let expected_title = window_title(&page.page_title, page.closed);
                 let about = origin.join("/about").expect("local about page");
                 if self.stage == 0 {
@@ -83,13 +105,14 @@ impl KeyboardProbe {
                     // The notification may arrive just before the render that
                     // applies the title. Check again after that render.
                     window.refresh();
-                    self.schedule(window);
+                    self.schedule(window, cx);
                     return;
                 }
                 let native_title = window.window_title();
                 let title_reset = self.title_reset_requested.get()
                     && (native_title.is_empty() || native_title == "Aether");
                 let retired = title_reset
+                    && page.content_surface() == ContentSurface::Unavailable
                     && !previous.current(&page.registry, page.tab)
                     && page.registry.for_tab(page.tab).is_none()
                     && page.registry.lookup(previous.binding.view()).is_none()
@@ -106,12 +129,10 @@ impl KeyboardProbe {
                     && page.status == "Нет связи с Servo";
                 if self.restart_after_disconnect && retired {
                     if page.can_restart_engine() {
-                        let focus = page.restart_focus.clone();
-                        window.focus(&focus, cx);
                         self.stage = 2;
                     }
                     window.refresh();
-                    self.schedule(window);
+                    self.schedule(window, cx);
                     return;
                 }
                 if !retired {
@@ -128,11 +149,11 @@ impl KeyboardProbe {
                 return;
             }
             window.refresh();
-            self.schedule(window);
+            self.schedule(window, cx);
             return;
         }
         if page.frame.is_none() {
-            self.schedule(window);
+            self.schedule(window, cx);
             return;
         }
         if self.stage == 0 {
@@ -140,7 +161,7 @@ impl KeyboardProbe {
             let window_size = window.viewport_size();
             // Receiving the first Servo frame can precede the next GPUI layout.
             if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) {
-                self.schedule(window);
+                self.schedule(window, cx);
                 return;
             }
             let inset = if window.is_fullscreen() || window.is_simple_fullscreen() {
@@ -196,18 +217,18 @@ impl KeyboardProbe {
             8 => ("ctrl-l", !closed && web),
             9 => ("ctrl-=", address && !closed && page.page_zoom == 100),
             10 if page.page_zoom != 110 => {
-                self.schedule(window);
+                self.schedule(window, cx);
                 return;
             }
             10 => ("ctrl-0", address && !closed),
             11 | 14 | 18 if page.page_zoom != 100 && !closed => {
-                self.schedule(window);
+                self.schedule(window, cx);
                 return;
             }
             // The zoom reset must be the next tab stop after the address.
             11 => ("ctrl-=", address && !closed),
             12 if page.page_zoom != 110 => {
-                self.schedule(window);
+                self.schedule(window, cx);
                 return;
             }
             12 => ("tab", address && !closed),
@@ -215,7 +236,7 @@ impl KeyboardProbe {
             14 => ("ctrl-l", web && !closed),
             15 => ("ctrl--", address && !closed),
             16 if page.page_zoom != 90 => {
-                self.schedule(window);
+                self.schedule(window, cx);
                 return;
             }
             16 => ("tab", address && !closed),
@@ -242,14 +263,32 @@ impl KeyboardProbe {
             cx,
         );
         self.stage += 1;
-        self.schedule(window);
+        self.schedule(window, cx);
     }
 
     fn advance_restart(mut self, window: &mut Window, cx: &mut App) {
         let page = self.page.read(cx);
         if self.stage == 2 {
             assert!(page.can_restart_engine(), "owned Servo has not been reaped");
-            assert!(page.restart_focus.is_focused(window));
+            assert_eq!(page.content_surface(), ContentSurface::Unavailable);
+            if !page.restart_focus.is_focused(window) {
+                // Reach the real button through the existing keyboard focus path.
+                assert!(
+                    self.restart_tabs < 8,
+                    "restart button is not reachable by Tab"
+                );
+                self.restart_tabs += 1;
+                let tab = gpui::Keystroke::parse("tab").unwrap();
+                window.dispatch_keystroke(tab.clone(), cx);
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: tab }),
+                    cx,
+                );
+                window.refresh();
+                self.schedule(window, cx);
+                return;
+            }
+            assert!(self.restart_tabs > 0);
             let enter = gpui::Keystroke::parse("enter").unwrap();
             window.dispatch_keystroke(enter.clone(), cx);
             window.dispatch_event(
@@ -260,6 +299,10 @@ impl KeyboardProbe {
                 self.page.read(cx).input.is_some(),
                 "activating the actual restart button did not launch a stream"
             );
+            assert_eq!(
+                self.page.read(cx).content_surface(),
+                ContentSurface::AwaitingFrame
+            );
             self.stage = 3;
         } else {
             let previous = self.previous_route.expect("retired original stream");
@@ -268,7 +311,8 @@ impl KeyboardProbe {
                     && url.path() == "/"
                     && page.address == url.as_str()
             });
-            let restarted = page.tab == previous.binding.tab()
+            let restarted = page.content_surface() == ContentSurface::Live
+                && page.tab == previous.binding.tab()
                 && page.registry.engine_epoch() != previous.epoch
                 && page
                     .registry
@@ -290,7 +334,7 @@ impl KeyboardProbe {
             }
         }
         window.refresh();
-        self.schedule(window);
+        self.schedule(window, cx);
     }
 }
 
@@ -409,6 +453,9 @@ fn main() {
     let restart_after_disconnect = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--restart-after-disconnect");
+    let hidden_restart = !edit_address
+        && restart_after_disconnect
+        && std::env::args_os().skip(1).any(|arg| arg == "--hidden");
     let disconnect_after_frame = restart_after_disconnect
         || std::env::args()
             .skip(1)
@@ -436,12 +483,19 @@ fn main() {
             }
         })
         .detach();
-        let options = WindowOptions {
-            focus: !edit_address,
-            show: !edit_address,
-            ..WindowOptions::default()
+        let options = if edit_address || hidden_restart {
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..WindowOptions::default()
+            }
+        } else {
+            WindowOptions::default()
         };
         let open = cx.open_window(options, move |window, cx| {
+            if hidden_restart {
+                window.resize(size(px(840.), px(480.)));
+            }
             window.set_window_title("Aether • Keyboard smoke");
             let page = cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx));
             let title_reset_requested = Rc::new(Cell::new(false));
@@ -467,12 +521,14 @@ fn main() {
                     close_after_frame,
                     disconnect_after_frame,
                     restart_after_disconnect,
+                    hidden_restart,
                     previous_route: None,
+                    restart_tabs: 0,
                     title_reset_requested,
                     deadline: Instant::now() + Duration::from_secs(10),
                     passed: finished,
                 }
-                .schedule(window);
+                .schedule(window, cx);
             }
             page
         });
@@ -481,6 +537,7 @@ fn main() {
                 address_passed.set(check_address_editor(handle.into(), cx).await);
                 cx.update(|cx| cx.quit());
             }
+            Ok(_) if hidden_restart => {}
             Ok(_) => cx.update(|cx| cx.activate(true)),
             Err(error) => {
                 eprintln!("Opening GPUI window failed: {error}");
@@ -493,7 +550,9 @@ fn main() {
     if edit_address {
         println!("Aether: address editing, empty draft, local navigation and focus passed");
     } else if restart_after_disconnect {
-        println!("Aether: reaped Servo and opened the local start page with a new binding");
+        println!(
+            "Aether: retired page, restart reached by Tab, local start re-opened with a new binding"
+        );
     } else if disconnect_after_frame {
         println!("Aether: disconnected Servo view retired");
     } else if close_after_frame {

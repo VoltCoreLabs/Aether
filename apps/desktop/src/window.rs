@@ -44,6 +44,26 @@ impl RenderOnce for WebContent {
         gpui::img(self.image).size_full().rounded(px(self.radius))
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContentSurface {
+    Closed,
+    AwaitingFrame,
+    Live,
+    Unavailable,
+}
+
+fn content_surface(closed: bool, connected: bool, bound: bool, has_frame: bool) -> ContentSurface {
+    if closed {
+        ContentSurface::Closed
+    } else if !bound && !connected {
+        ContentSurface::Unavailable
+    } else if connected && bound && has_frame {
+        ContentSurface::Live
+    } else {
+        ContentSurface::AwaitingFrame
+    }
+}
+
 struct StartPage {
     frame: Option<Arc<gpui::RenderImage>>,
     frame_trace: std::rc::Weak<frame_trace::Trace>,
@@ -264,6 +284,7 @@ impl Render for StartPage {
             });
         }
         let toolbar = self.toolbar_density.metrics();
+        let content = self.content_surface();
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
         div()
             .id("browser")
@@ -397,48 +418,30 @@ impl Render for StartPage {
             .when(self.appearance.expanded, |root| {
                 root.child(self.appearance.panel(self.toolbar_density, colors, cx))
             })
-            .when(!self.status.is_empty(), |root| {
-                root.child(
-                    div()
-                        .id("browser-notice")
-                        .role(gpui::Role::Status)
-                        .flex_none()
-                        .px(px(12.))
-                        .py(px(4.))
-                        .text_size(px(12.))
-                        .line_height(px(16.))
-                        .text_color(rgb(colors.secondary))
-                        .child(self.status.clone()),
-                )
-            })
-            .when(self.can_restart_engine(), |root| {
-                root.child(
-                    div().flex_none().px(px(12.)).py(px(4.)).child(
+            .when(
+                content != ContentSurface::Unavailable && !self.status.is_empty(),
+                |root| {
+                    root.child(
                         div()
-                            .id("restart-servo")
-                            .role(gpui::Role::Button)
-                            .aria_label("Открыть стартовую заново")
-                            .track_focus(&self.restart_focus)
-                            .cursor_pointer()
-                            .rounded(px(12.))
-                            .border_2()
-                            .border_color(gpui::transparent_black())
-                            .px(px(10.))
+                            .id("browser-notice")
+                            .role(gpui::Role::Status)
+                            .flex_none()
+                            .px(px(12.))
                             .py(px(4.))
                             .text_size(px(12.))
-                            .text_color(rgb(colors.text))
-                            .bg(rgb(colors.surface))
-                            .hover(|style| style.bg(rgb(colors.hover)))
-                            .focus_visible(|style| style.border_color(rgb(colors.accent)))
-                            .on_click(cx.listener(|page, _, window, cx| {
-                                page.restart_engine(window, cx);
-                            }))
-                            .child("Открыть стартовую заново"),
-                    ),
-                )
+                            .line_height(px(16.))
+                            .text_color(rgb(colors.secondary))
+                            .child(self.status.clone()),
+                    )
+                },
+            )
+            .when(content == ContentSurface::Unavailable, |root| {
+                root.child(self.engine_unavailable(colors, cx))
             })
             .when_some(
-                (!self.closed).then(|| self.frame.clone()).flatten(),
+                (content == ContentSurface::Live)
+                    .then(|| self.frame.clone())
+                    .flatten(),
                 |root, image| {
                     let bounds = self.bounds.clone();
                     let last_size = self.last_size.clone();
@@ -838,6 +841,95 @@ impl StartPage {
         cx.notify();
     }
 
+    fn content_surface(&self) -> ContentSurface {
+        content_surface(
+            self.closed,
+            self.input.is_some(),
+            self.registry.for_tab(self.tab).is_some(),
+            self.frame.is_some(),
+        )
+    }
+
+    fn engine_unavailable(
+        &self,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("engine-unavailable")
+            .role(gpui::Role::Group)
+            .aria_label("Ошибка отображения страницы")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .min_h_full()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p(px(16.))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(560.))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(8.))
+                            .rounded(px(18.))
+                            .border_1()
+                            .border_color(rgb(colors.border))
+                            .bg(rgb(colors.surface))
+                            .p(px(24.))
+                            .child(
+                                div()
+                                    .id("engine-error-heading")
+                                    .role(gpui::Role::Heading)
+                                    .aria_level(1)
+                                    .text_size(px(24.))
+                                    .line_height(px(32.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Страница недоступна"),
+                            )
+                            .child(
+                                div()
+                                    .id("engine-error-detail")
+                                    .role(gpui::Role::Status)
+                                    .text_color(rgb(colors.secondary))
+                                    .child(self.status.clone()),
+                            )
+                            .when(self.can_restart_engine(), |card| {
+                                card.child(
+                                    div()
+                                        .id("restart-servo")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Открыть стартовую заново")
+                                        .track_focus(&self.restart_focus)
+                                        .cursor_pointer()
+                                        .rounded(px(12.))
+                                        .border_2()
+                                        .border_color(gpui::transparent_black())
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .mt(px(8.))
+                                        .bg(rgb(colors.active))
+                                        .hover(|style| style.bg(rgb(colors.hover)))
+                                        .focus_visible(|style| {
+                                            style.border_color(rgb(colors.accent))
+                                        })
+                                        .on_click(cx.listener(|page, _, window, cx| {
+                                            page.restart_engine(window, cx);
+                                        }))
+                                        .child("Открыть стартовую заново"),
+                                )
+                            }),
+                    ),
+            )
+    }
+
     fn can_restart_engine(&self) -> bool {
         self.restart_ready
             && !self.closed
@@ -1182,6 +1274,27 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
         "RowResize" => G::ResizeRow,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod content_surface_tests {
+    use super::{ContentSurface, content_surface};
+
+    #[test]
+    fn only_a_retired_open_surface_uses_the_error_screen() {
+        use ContentSurface::*;
+
+        // No frame yet, but an owned engine and binding are already present.
+        assert_eq!(content_surface(false, true, true, false), AwaitingFrame);
+        assert_eq!(content_surface(false, true, true, true), Live);
+        // Losing the input channel alone is not a confirmed retirement.
+        assert_eq!(content_surface(false, false, true, false), AwaitingFrame);
+        assert_eq!(content_surface(false, false, false, false), Unavailable);
+        // A stale snapshot cannot mask the disconnected state.
+        assert_eq!(content_surface(false, false, false, true), Unavailable);
+        assert_eq!(content_surface(true, false, false, false), Closed);
+        assert_eq!(content_surface(true, true, true, true), Closed);
+    }
 }
 
 #[cfg(test)]
