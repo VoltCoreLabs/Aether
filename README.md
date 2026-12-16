@@ -25,7 +25,8 @@ cargo run --locked
 ### Оформление и клавиатура
 
 По умолчанию Aether следует системной теме. Переменная окружения `AETHER_THEME`
-при запуске принимает `system`, `light` или `dark` (графитовая палитра).
+при запуске принимает `system`, `light`, `light-lavender`, `dark` (графитовая
+палитра) или `dark-lavender`. Неизвестное значение равнозначно `system`.
 В Linux Aether при запуске учитывает Reduced Motion, если настройка доступна
 через XDG Settings Portal. Для неподвижного индикатора загрузки на любой ОС
 можно задать `AETHER_REDUCE_MOTION=1`.
@@ -36,6 +37,8 @@ cargo run --locked
 
 ```sh
 AETHER_THEME=dark AETHER_REDUCE_MOTION=1 cargo run --locked
+AETHER_THEME=light-lavender cargo run --locked
+AETHER_THEME=dark-lavender cargo run --locked
 ```
 
 `Tab` и `Shift+Tab` перемещают фокус между элементами оболочки и областью
