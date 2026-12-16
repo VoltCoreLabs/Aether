@@ -12,17 +12,17 @@ const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_RECHECK: Duration = Duration::from_millis(25);
 
 pub(super) struct PageServer {
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl PageServer {
     pub(super) fn start(theme: Option<String>) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0")?);
         // Keep the address bound until the owned worker has been joined.
         listener.set_nonblocking(true)?;
-        let requests = listener.try_clone()?;
+        let requests = Arc::clone(&listener);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let worker = thread::Builder::new()
