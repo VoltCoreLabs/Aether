@@ -15,6 +15,7 @@ pub struct Ticket {
 
 pub struct Pool {
     id: u64,
+    stopped: bool,
     pending: [Option<Ticket>; 2],
     sequence: u64,
     generation: u64,
@@ -27,6 +28,7 @@ impl Default for Pool {
             .expect("frame pool identity exhausted");
         Self {
             id,
+            stopped: false,
             pending: [None; 2],
             sequence: 0,
             generation: 0,
@@ -37,6 +39,9 @@ impl Default for Pool {
 impl Pool {
     /// Skip production rather than overwrite a frame still owned by the consumer.
     pub fn acquire(&mut self) -> Option<Ticket> {
+        if self.stopped {
+            return None;
+        }
         let slot = self.pending.iter().position(Option::is_none)?;
         self.sequence = self.sequence.checked_add(1)?;
         let ticket = Ticket {
@@ -49,7 +54,9 @@ impl Pool {
         Some(ticket)
     }
     pub fn current(&self, ticket: Ticket) -> bool {
-        self.pending[ticket.slot] == Some(ticket) && ticket.generation == self.generation
+        !self.stopped
+            && self.pending[ticket.slot] == Some(ticket)
+            && ticket.generation == self.generation
     }
     pub fn release(&mut self, ticket: Ticket) -> bool {
         let slot = &mut self.pending[ticket.slot];
@@ -59,7 +66,23 @@ impl Pool {
         *slot = None;
         true
     }
+
+    /// Permanently stop issuing and presenting frames. Keep outstanding tickets
+    /// until the consumer releases them after completion, including across resize.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    /// True only when stopped and no in-flight ticket remains. This does not
+    /// wait on the GPU; the caller must keep processing completion events.
+    pub fn is_drained(&self) -> bool {
+        self.stopped && self.pending.iter().all(Option::is_none)
+    }
+
     pub fn resize(&mut self) {
+        if self.stopped {
+            return;
+        }
         self.generation = self
             .generation
             .checked_add(1)
