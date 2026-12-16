@@ -518,6 +518,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
         Ok(name.to_owned())
     }
 }
+pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
 pub mod session;
