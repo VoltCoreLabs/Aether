@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_RECHECK: Duration = Duration::from_millis(25);
 
 pub(super) struct PageServer {
     listener: TcpListener,
@@ -19,21 +20,26 @@ pub(super) struct PageServer {
 impl PageServer {
     pub(super) fn start(theme: Option<String>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
-        // Keep the address bound until join, even if a final pending request
-        // lets the worker observe the stop flag before we wake accept.
+        // Keep the address bound until the owned worker has been joined.
+        listener.set_nonblocking(true)?;
         let requests = listener.try_clone()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
         let worker = thread::Builder::new()
             .name("aether-pages".into())
             .spawn(move || {
-                for connection in requests.incoming() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // One disconnected client must not stop subsequent local pages.
-                    if let Ok(stream) = connection {
-                        let _ = respond(stream, theme.as_deref());
+                while !stop.load(Ordering::Acquire) {
+                    match requests.accept() {
+                        Ok(_) if stop.load(Ordering::Acquire) => break,
+                        Ok((stream, _)) => {
+                            // One disconnected client must not stop subsequent local pages.
+                            let _ = respond(stream, theme.as_deref());
+                        }
+                        Err(_) => {
+                            // Also recheck the flag if no wake arrives. Do not rely on
+                            // opening a second socket while trying to close this one.
+                            thread::park_timeout(ACCEPT_RECHECK);
+                        }
                     }
                 }
             })?;
@@ -54,17 +60,16 @@ impl PageServer {
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        let Some(worker) = &self.worker else {
+        self.stop_with_wake(thread::Thread::unpark)
+    }
+
+    fn stop_with_wake(&mut self, wake: impl FnOnce(&thread::Thread)) -> io::Result<()> {
+        let Some(worker) = self.worker.take() else {
             return Ok(());
         };
         self.stopping.store(true, Ordering::Release);
-        if !worker.is_finished() {
-            // Wake the blocking accept without polling or reserving an HTTP route.
-            TcpStream::connect_timeout(&self.listener.local_addr()?, IO_TIMEOUT)?;
-        }
-        self.worker
-            .take()
-            .expect("server worker")
+        wake(worker.thread());
+        worker
             .join()
             .map_err(|_| io::Error::other("page server thread panicked"))
     }
@@ -79,6 +84,8 @@ impl Drop for PageServer {
 }
 
 fn respond(mut stream: TcpStream, theme: Option<&str>) -> io::Result<()> {
+    // The blocking mode of an accepted socket can differ by platform.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut request = [0; 8192];
@@ -104,6 +111,37 @@ mod tests {
         assert!(address.ip().is_loopback());
         assert_eq!(address.port(), server.port().get());
         drop(server);
+        assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
+    }
+
+    #[test]
+    fn stopping_joins_worker_even_without_a_wake() {
+        let mut server = PageServer::start(None).unwrap();
+        let address = server.listener.local_addr().unwrap();
+
+        // Establish that the worker has served a normal local request before
+        // exercising the idle shutdown path with no signal to unpark it.
+        let mut socket = TcpStream::connect_timeout(&address, LIMIT).unwrap();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        socket.set_write_timeout(Some(LIMIT)).unwrap();
+        let request = format!("GET /about HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        socket.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        drop(socket);
+
+        let (done, stopped) = std::sync::mpsc::sync_channel(1);
+        let cleanup = thread::spawn(move || {
+            let result = server.stop_with_wake(|_| {});
+            drop(server);
+            done.send(result).unwrap();
+        });
+        stopped
+            .recv_timeout(LIMIT)
+            .expect("idle worker did not stop without a wake")
+            .unwrap();
+        cleanup.join().unwrap();
         assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
     }
 
