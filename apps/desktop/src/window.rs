@@ -8,7 +8,10 @@ use gpui::{
 };
 
 use gpui::{FocusHandle, Pixels, Point};
-use render_bridge::{Packet, control::Control};
+use render_bridge::{
+    Packet,
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+};
 use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
@@ -42,6 +45,8 @@ struct StartPage {
     local_origin: Option<url::Url>,
     page_title: String,
     loading: bool,
+    requested_zoom: u16,
+    page_zoom: u16,
     tab: TabId,
     browser: BrowserState,
     window_id: WindowId,
@@ -76,6 +81,29 @@ fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
         && key.key.eq_ignore_ascii_case("l")
 }
 
+fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
+    let mods = key.modifiers;
+    if !(mods.control ^ mods.platform) || mods.alt {
+        return None;
+    }
+    match key.key.as_str() {
+        "=" | "+" | "equal" | "plus" => Some(10),
+        "-" | "minus" if !mods.shift => Some(-10),
+        "0" if !mods.shift => Some(0),
+        _ => None,
+    }
+}
+
+fn next_zoom_percent(current: u16, step: i16) -> u16 {
+    if step == 0 {
+        100
+    } else {
+        current
+            .saturating_add_signed(step)
+            .clamp(MIN_PAGE_ZOOM, MAX_PAGE_ZOOM)
+    }
+}
+
 impl Render for StartPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.theme.palette(matches!(
@@ -94,6 +122,19 @@ impl Render for StartPage {
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
+                } else if let Some(step) = page_zoom_step(&event.keystroke) {
+                    if !this.closed && this.frame.is_some() {
+                        let percent = next_zoom_percent(this.requested_zoom, step);
+                        if percent != this.requested_zoom
+                            && this
+                                .input
+                                .as_ref()
+                                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
+                        {
+                            this.requested_zoom = percent;
+                        }
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -201,6 +242,17 @@ impl Render for StartPage {
                                 },
                             )),
                     )
+                    .when(!self.closed && self.page_zoom != 100, |row| {
+                        row.child(
+                            div()
+                                .id("page-zoom")
+                                .role(gpui::Role::Status)
+                                .aria_label(format!("Масштаб страницы {}%", self.page_zoom))
+                                .text_color(rgb(colors.secondary))
+                                .text_size(px(12.))
+                                .child(format!("{}%", self.page_zoom)),
+                        )
+                    })
                     .child(
                         if self.closed {
                             Action::Restore
@@ -516,6 +568,8 @@ impl StartPage {
             local_origin: None,
             page_title: String::new(),
             loading: false,
+            requested_zoom: 100,
+            page_zoom: 100,
             browser,
             window_id,
             closed: false,
@@ -595,6 +649,12 @@ impl StartPage {
                                         this.status = "Загрузка страницы…".into();
                                     } else if this.status.starts_with("Загрузка") {
                                         this.status.clear();
+                                    }
+                                } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
+                                    if let Ok(percent) = value.parse::<u16>()
+                                        && (MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent)
+                                    {
+                                        this.page_zoom = percent;
                                     }
                                 } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
                                     this.loading = false;
@@ -709,6 +769,51 @@ mod navigation_tests {
                 "accepted {denied}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod page_zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_shortcuts_require_control_or_command_without_altgr() {
+        for (key, step) in [
+            ("ctrl-=", 10),
+            ("ctrl-shift-=", 10),
+            ("cmd-=", 10),
+            ("ctrl--", -10),
+            ("cmd--", -10),
+            ("ctrl-0", 0),
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                Some(step),
+                "{key}"
+            );
+        }
+        for key in [
+            "=",
+            "alt-=",
+            "ctrl-alt-=",
+            "ctrl-shift-0",
+            "ctrl-l",
+            "ctrl-r",
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_zoom_has_safe_bounds_and_a_reset() {
+        assert_eq!(next_zoom_percent(50, -10), 50);
+        assert_eq!(next_zoom_percent(100, 10), 110);
+        assert_eq!(next_zoom_percent(300, 10), 300);
+        assert_eq!(next_zoom_percent(170, 0), 100);
     }
 }
 

@@ -97,6 +97,9 @@ fn main() {
                 Some(Control::Back) => engine.go_back(),
                 Some(Control::Forward) => engine.go_forward(),
                 Some(Control::Reload) => engine.reload(),
+                Some(Control::PageZoom(percent)) => {
+                    let _ = engine.set_page_zoom(percent);
+                }
                 Some(Control::Navigate(url)) => {
                     if let Ok(url) = url::Url::parse(&url)
                         && !engine.navigate(url)
