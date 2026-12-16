@@ -1,5 +1,7 @@
 #[path = "frame_trace.rs"]
 mod frame_trace;
+#[path = "retained_tab.rs"]
+mod retained_tab;
 #[path = "toolbar.rs"]
 mod toolbar;
 #[path = "viewport.rs"]
@@ -661,7 +663,7 @@ impl StartPage {
             Ok(_) => {
                 self.closed = true;
                 self.title_changed = true;
-                self.status = "Вкладка закрыта".into();
+                self.status = retained_tab::TAB_CLOSED_STATUS.into();
                 self.send(Control::Hide);
                 cx.notify();
             }
@@ -670,19 +672,19 @@ impl StartPage {
     }
 
     fn restore_tab(&mut self, cx: &mut Context<Self>) {
-        match self.browser.dispatch(BrowserCommand::RestoreClosedTab {
-            window_id: self.window_id,
-            tab_id: self.tab,
-        }) {
-            Ok(_) => {
-                self.closed = false;
-                self.title_changed = true;
-                self.status.clear();
-                self.send(Control::Show);
-                cx.notify();
-            }
-            Err(error) => self.status = format!("Не удалось восстановить вкладку: {error:?}"),
+        let show = self
+            .input
+            .as_ref()
+            .filter(|_| self.registry.for_tab(self.tab).is_some())
+            .map(|sender| (sender, Control::Show));
+        let result =
+            retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
+        if result.is_ok() {
+            self.closed = false;
+            self.title_changed = true;
         }
+        retained_tab::restore_status(&mut self.status, result);
+        cx.notify();
     }
 
     fn initial_browser(tab: TabId) -> (BrowserState, WindowId) {
