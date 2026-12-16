@@ -230,6 +230,17 @@ IPC и передача кадров отсутствуют.
   Windows сохраняет WGL; на Linux и обеих архитектурах macOS граф без ANGLE.
   На Linux прошли все 7 тестов движка и пример `input`; исполнение на Windows
   требует новой проверки CI.
+- На `7babbad` в Windows CI срабатывал STL1000: LLVM 20.1.8 из образа
+  не может разобрать заголовки MSVC 14.52 при генерации привязок mozangle.
+  Для примеров и тестов движка на Windows x64 `native-build.sh` теперь
+  выбирает установленный v143 14.44 через vswhere и vcvarsall. Несовпадение
+  версии, отсутствие x64 или ошибка Cargo прерывают сборку. Установки ПО,
+  изменений workflow и отключения проверок нет.
+- `bash scripts/dev/test-native-build.sh` проверил команды для четырёх
+  платформ и передачу ошибок. На Linux x86_64 прошли настоящий native-build,
+  fmt, Clippy, сборка обоих workspace, 40 тестов корня с all-features и все
+  7 тестов движка, включая visibility. `check-deps.sh` подтвердил Servo 0.9.0.
+  Вызов Windows CMD и работу ANGLE/WARP на Windows должен подтвердить CI.
 
 ## P02.5 · IN_PROGRESS · Windows x64
 
