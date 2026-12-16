@@ -274,9 +274,9 @@ impl Render for StartPage {
                     .items_center()
                     .gap(px(4.))
                     .px(px(8.))
-                    .child(Action::Back.button(colors, cx))
-                    .child(Action::Forward.button(colors, cx))
-                    .child(Action::Reload.button(colors, cx))
+                    .child(Action::Back.navigation_button(self.closed, colors, cx))
+                    .child(Action::Forward.navigation_button(self.closed, colors, cx))
+                    .child(Action::Reload.navigation_button(self.closed, colors, cx))
                     .child(
                         div()
                             .id("address")

@@ -46,13 +46,18 @@ impl Action {
         }
     }
 
-    pub(super) fn button(self, colors: Palette, cx: &mut Context<StartPage>) -> impl IntoElement {
+    fn inactive_hint(self, closed: bool) -> Option<&'static str> {
+        match (self, closed) {
+            (Self::Back, true) => Some("Назад: вкладка закрыта"),
+            (Self::Forward, true) => Some("Вперёд: вкладка закрыта"),
+            (Self::Reload, true) => Some("Обновить страницу нельзя: вкладка закрыта"),
+            _ => None,
+        }
+    }
+
+    fn icon(self, color: u32) -> gpui::Stateful<gpui::Div> {
         div()
             .id(self.id())
-            .role(Role::Button)
-            .aria_label(self.label())
-            .focusable()
-            .tab_stop(true)
             .flex()
             .flex_none()
             .items_center()
@@ -61,12 +66,50 @@ impl Action {
             .rounded(px(10.))
             .border_2()
             .border_color(gpui::transparent_black())
+            .child(
+                svg()
+                    .data(self.bytes())
+                    .size(px(18.))
+                    .text_color(rgb(color)),
+            )
+    }
+
+    pub(super) fn navigation_button(
+        self,
+        closed: bool,
+        colors: Palette,
+        cx: &mut Context<StartPage>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if let Some(hint) = self.inactive_hint(closed) {
+            // Keep the toolbar layout stable without exposing a focusable action.
+            return self
+                .icon(colors.secondary)
+                .role(Role::Image)
+                .aria_label(hint)
+                .cursor_not_allowed()
+                .tooltip(move |_, cx| cx.new(|_| Hint(hint, colors)).into());
+        }
+        self.button(colors, cx)
+    }
+
+    pub(super) fn button(
+        self,
+        colors: Palette,
+        cx: &mut Context<StartPage>,
+    ) -> gpui::Stateful<gpui::Div> {
+        self.icon(colors.text)
+            .role(Role::Button)
+            .aria_label(self.label())
+            .focusable()
+            .tab_stop(true)
             .cursor_pointer()
             .hover(|style| style.bg(rgb(colors.hover)))
             .active(|style| style.bg(rgb(colors.active)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .tooltip(move |_, cx| cx.new(|_| Hint(self.label(), colors)).into())
             .on_click(cx.listener(move |page, _, window, cx| match self {
+                // An event from the previous frame may arrive after closing.
+                _ if self.inactive_hint(page.closed).is_some() => {}
                 Self::Back => page.send(Control::Back),
                 Self::Forward => page.send(Control::Forward),
                 Self::Reload => page.send(Control::Reload),
@@ -83,12 +126,6 @@ impl Action {
                     }
                 }
             }))
-            .child(
-                svg()
-                    .data(self.bytes())
-                    .size(px(18.))
-                    .text_color(rgb(colors.text)),
-            )
     }
 }
 
@@ -162,6 +199,20 @@ pub(super) fn loading_indicator(colors: Palette) -> impl IntoElement {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn only_navigation_loses_its_actions_when_the_tab_closes() {
+        for action in [Action::Back, Action::Forward, Action::Reload] {
+            assert_eq!(action.inactive_hint(false), None);
+            let reason = action
+                .inactive_hint(true)
+                .expect("explain the inactive icon");
+            assert!(reason.contains(action.label()));
+            assert!(reason.contains("вкладка закрыта"));
+        }
+        assert_eq!(Action::Close.inactive_hint(false), None);
+        assert_eq!(Action::Restore.inactive_hint(true), None);
+    }
 
     #[test]
     fn embedded_icons_rasterize_at_standard_and_double_scale() {
