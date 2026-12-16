@@ -19,6 +19,12 @@ pub(super) struct PageServer {
 
 impl PageServer {
     pub(super) fn start(theme: Option<String>) -> io::Result<Self> {
+        Self::start_with_handler(move |stream| respond(stream, theme.as_deref()))
+    }
+
+    fn start_with_handler(
+        handle: impl Fn(TcpStream) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0")?);
         // Keep the address bound until the owned worker has been joined.
         listener.set_nonblocking(true)?;
@@ -33,7 +39,7 @@ impl PageServer {
                         Ok(_) if stop.load(Ordering::Acquire) => break,
                         Ok((stream, _)) => {
                             // One disconnected client must not stop subsequent local pages.
-                            let _ = respond(stream, theme.as_deref());
+                            let _ = handle(stream);
                         }
                         Err(_) => {
                             // Also recheck the flag if no wake arrives. Do not rely on
@@ -141,6 +147,39 @@ mod tests {
             .recv_timeout(LIMIT)
             .expect("idle worker did not stop without a wake")
             .unwrap();
+        cleanup.join().unwrap();
+        assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
+    }
+
+    #[test]
+    fn shutdown_joins_worker_while_client_sends_no_request() {
+        use std::sync::mpsc::{TryRecvError, sync_channel};
+
+        let (accepted, ready) = sync_channel(1);
+        let server = PageServer::start_with_handler(move |stream| {
+            accepted.send(()).unwrap();
+            respond(stream, None)
+        })
+        .unwrap();
+
+        // connect() alone can finish while the connection is still queued.
+        let address = server.listener.local_addr().unwrap();
+        assert!(address.ip().is_loopback());
+        let client = TcpStream::connect_timeout(&address, LIMIT).unwrap();
+        ready.recv_timeout(LIMIT).expect("client was not accepted");
+
+        let (done, stopped) = sync_channel(1);
+        let cleanup = thread::spawn(move || {
+            let _ = done.send(server.shutdown());
+        });
+        // Keep the peer open until shutdown returns; EOF must not unblock the read.
+        stopped
+            .recv_timeout(LIMIT)
+            .expect("shutdown waited for the idle client")
+            .unwrap();
+        // The worker owns the only sender for the lifetime of the handler.
+        assert_eq!(ready.try_recv(), Err(TryRecvError::Disconnected));
+        drop(client);
         cleanup.join().unwrap();
         assert!(TcpStream::connect_timeout(&address, LIMIT).is_err());
     }
