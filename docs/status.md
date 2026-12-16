@@ -806,6 +806,24 @@ Linux: `python3 -B -m unittest discover -s tests -p test_local_https.py -v` — 
 - Примеры не запускают GPUI или Servo. Проверка завершения работы приложения
   и фоновых процессов на обязательных ОС остаётся отдельной задачей P03.6.
 
+## 2026-12-16 · P03.6 · IN_PROGRESS — контракт BrowserEngine в rustdoc
+
+В `apps/engine-host/crates/browser-engine` описаны интерфейс и все 14 методов.
+Приведено поведение текущего адаптера Servo: принятие запроса не означает
+завершения навигации, скрытие не равно закрытию, а после `close` можно снова
+открыть WebView. `shutdown` принимает движок во владение. Потоки ввода-вывода
+и локальный сервер остаются ответственностью хоста.
+
+- Windows x64, `apps/engine-host`: до изменения rustdoc с `-D missing-docs`
+  сообщил об отсутствии описания пакета, интерфейса и методов. После изменения
+  `cargo doc --locked --no-deps -p browser-engine` с
+  `RUSTDOCFLAGS="-D warnings -D missing-docs"` прошёл.
+- `cargo test --locked -p browser-engine --doc` — 2/2: пример шага цикла и
+  `compile_fail` при обращении к движку после передачи владения. Прошли
+  fmt, Clippy и сборка пакета, `sh scripts/dev/check-deps.sh` (Servo 0.9.0).
+- Проверялась документация и типизация примеров, без запуска Servo или GPUI.
+  Сигнатуры и реализации не менялись.
+
 ## P03.2 · IN_PROGRESS · Windows x64
 
 Реестр TabId ↔ ViewId проверяет владельца и поколение. cargo test --locked -p browser-domain подтвердил отклонение повторных, устаревших и отменённых ответов. Подключение к реальным событиям Servo ещё не проверено. fmt, clippy, build, test обоих workspace прошли.
