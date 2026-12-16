@@ -40,6 +40,7 @@ struct StartPage {
     scale: Rc<Cell<f32>>,
     focus: FocusHandle,
     address_focus: FocusHandle,
+    zoom_focus: FocusHandle,
     address: String,
     address_input: String,
     local_origin: Option<url::Url>,
@@ -123,17 +124,7 @@ impl Render for StartPage {
                     window.focus(&this.address_focus, cx);
                     cx.notify();
                 } else if let Some(step) = page_zoom_step(&event.keystroke) {
-                    if !this.closed && this.frame.is_some() {
-                        let percent = next_zoom_percent(this.requested_zoom, step);
-                        if percent != this.requested_zoom
-                            && this
-                                .input
-                                .as_ref()
-                                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
-                        {
-                            this.requested_zoom = percent;
-                        }
-                    }
+                    this.change_zoom(step, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -243,15 +234,12 @@ impl Render for StartPage {
                             )),
                     )
                     .when(!self.closed && self.page_zoom != 100, |row| {
-                        row.child(
-                            div()
-                                .id("page-zoom")
-                                .role(gpui::Role::Status)
-                                .aria_label(format!("Масштаб страницы {}%", self.page_zoom))
-                                .text_color(rgb(colors.secondary))
-                                .text_size(px(12.))
-                                .child(format!("{}%", self.page_zoom)),
-                        )
+                        row.child(toolbar::zoom_reset(
+                            self.page_zoom,
+                            &self.zoom_focus,
+                            colors,
+                            cx,
+                        ))
                     })
                     .child(
                         if self.closed {
@@ -458,6 +446,25 @@ impl StartPage {
             let _ = tx.try_send(c);
         }
     }
+    fn change_zoom(&mut self, step: i16, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed || self.frame.is_none() {
+            return;
+        }
+        let percent = next_zoom_percent(self.requested_zoom, step);
+        if percent != self.requested_zoom
+            && self
+                .input
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
+        {
+            self.requested_zoom = percent;
+            // Keep keyboard focus when the reset button disappears on confirmation.
+            if percent == 100 && self.zoom_focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+        }
+    }
+
     fn submit_address(&mut self, cx: &mut Context<Self>) {
         match omnibox::parse(&self.address_input) {
             Ok(Intent::Navigate(url)) => {
@@ -563,6 +570,7 @@ impl StartPage {
             scale: Rc::new(Cell::new(1.0)),
             focus: cx.focus_handle().tab_stop(true),
             address_focus: cx.focus_handle().tab_stop(true),
+            zoom_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
             address_input: String::new(),
             local_origin: None,

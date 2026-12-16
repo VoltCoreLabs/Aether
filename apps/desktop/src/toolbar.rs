@@ -92,6 +92,44 @@ impl Action {
     }
 }
 
+pub(super) fn zoom_reset(
+    percent: u16,
+    focus: &gpui::FocusHandle,
+    colors: Palette,
+    cx: &mut Context<StartPage>,
+) -> impl IntoElement + use<> {
+    let hint = if cfg!(target_os = "macos") {
+        "Сбросить масштаб до 100% (⌘0)"
+    } else {
+        "Сбросить масштаб до 100% (Ctrl+0)"
+    };
+    div()
+        .id("page-zoom")
+        .role(Role::Button)
+        .aria_label(format!("Масштаб страницы {percent}%. Сбросить до 100%"))
+        .track_focus(focus)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(32.))
+        .px(px(8.))
+        .rounded(px(10.))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(rgb(colors.text))
+        .bg(rgb(colors.surface))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(colors.hover)))
+        .active(|style| style.bg(rgb(colors.active)))
+        .focus_visible(|style| style.border_color(rgb(colors.accent)))
+        .tooltip(move |_, cx| cx.new(|_| Hint(hint, colors)).into())
+        .on_click(cx.listener(|page, _, window, cx| page.change_zoom(0, window, cx)))
+        .child(format!("{percent}%"))
+}
+
 struct Hint(&'static str, Palette);
 
 impl Render for Hint {

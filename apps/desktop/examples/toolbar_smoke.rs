@@ -75,12 +75,28 @@ impl KeyboardProbe {
                 return;
             }
             10 => ("ctrl-0", address && !closed),
-            _ if page.page_zoom != 100 => {
+            11 | 14 | 18 if page.page_zoom != 100 && !closed => {
                 self.schedule(window);
                 return;
             }
+            // The zoom reset must be the next tab stop after the address.
+            11 => ("ctrl-=", address && !closed),
+            12 if page.page_zoom != 110 => {
+                self.schedule(window);
+                return;
+            }
+            12 => ("tab", address && !closed),
+            13 => ("enter", page.zoom_focus.is_focused(window) && !closed),
+            14 => ("ctrl-l", web && !closed),
+            15 => ("ctrl--", address && !closed),
+            16 if page.page_zoom != 90 => {
+                self.schedule(window);
+                return;
+            }
+            16 => ("tab", address && !closed),
+            17 => ("space", page.zoom_focus.is_focused(window) && !closed),
             _ => {
-                self.passed.set(address && !closed);
+                self.passed.set(web && !closed && page.page_zoom == 100);
                 window.remove_window();
                 return;
             }
