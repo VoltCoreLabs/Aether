@@ -25,6 +25,9 @@ pub struct ProfileLayout {
     profile_id: ProfileId,
     windows: Vec<WindowLayout>,
     workspace_ids: Vec<WorkspaceId>,
+    // Only the full snapshot owns this metadata. WindowLayout remains a
+    // windows-only input and cannot supply a pair from a different profile.
+    splits: std::collections::BTreeMap<WindowId, super::split::Split>,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -90,7 +93,8 @@ impl BrowserState {
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
     /// Recently closed IDs stay closed. No engine views are created.
-    /// Existing workspace order is unchanged. For a full [`ProfileLayout`]
+    /// Existing workspace order is unchanged and no pane pairs are inferred.
+    /// For a full [`ProfileLayout`]
     /// use [`Self::restore_profile_snapshot`] instead.
     pub fn restore_profile_layout(
         &mut self,
@@ -103,6 +107,8 @@ impl BrowserState {
     /// Atomically restore windows and workspace display order for the selected
     /// regular profile. It must have no windows and exactly the same registered
     /// workspace IDs. This never creates, removes or renames a workspace.
+    /// Configured splits (including hidden pairs) are restored with their tabs
+    /// without changing activation history or loading another view.
     pub fn restore_profile_snapshot(
         &mut self,
         profile_id: ProfileId,
@@ -111,18 +117,14 @@ impl BrowserState {
         if profile_id != snapshot.profile_id {
             return Err(RestoreLayoutError::ProfileMismatch);
         }
-        self.restore_layout(
-            profile_id,
-            snapshot.windows(),
-            Some(snapshot.workspace_ids()),
-        )
+        self.restore_layout(profile_id, snapshot.windows(), Some(snapshot))
     }
 
     fn restore_layout(
         &mut self,
         profile_id: ProfileId,
         windows: &[WindowLayout],
-        order: Option<&[WorkspaceId]>,
+        snapshot: Option<&ProfileLayout>,
     ) -> Result<(), RestoreLayoutError> {
         let profile = self
             .snapshot_profile(profile_id)
@@ -130,7 +132,9 @@ impl BrowserState {
         if self.windows.values().any(|w| w.profile_id() == profile_id) {
             return Err(RestoreLayoutError::ProfileHasWindows(profile_id));
         }
-        let reorder = order.filter(|ids| *ids != profile.workspace_ids());
+        let reorder = snapshot
+            .map(ProfileLayout::workspace_ids)
+            .filter(|ids| *ids != profile.workspace_ids());
         if windows.is_empty() && reorder.is_none() {
             return Ok(());
         }
@@ -173,6 +177,12 @@ impl BrowserState {
             for &tab_id in window.recently_closed.iter().rev() {
                 apply(BrowserEvent::TabClosed { window_id, tab_id })?;
             }
+            if let Some(&pair) = snapshot.and_then(|layout| layout.splits.get(&window_id)) {
+                apply(BrowserEvent::SplitSet {
+                    window_id,
+                    split: Some(pair),
+                })?;
+            }
             // Validation proved that recency is a permutation of the open IDs.
             // Reuse the staged window's buffer in oldest-first order instead
             // of scanning it once per activation. The live state is untouched.
@@ -207,8 +217,13 @@ impl BrowserState {
             })
             .collect();
         windows.sort_unstable_by_key(|window| window.id);
+        let splits = windows
+            .iter()
+            .filter_map(|window| Some((window.id, self.window(window.id)?.split()?)))
+            .collect();
         Ok(ProfileLayout {
             profile_id,
+            splits,
             workspace_ids: profile.workspace_ids().to_vec(),
             windows,
         })
