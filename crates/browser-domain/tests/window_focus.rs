@@ -214,3 +214,76 @@ fn closing_the_focused_window_clears_focus_and_rejects_late_reports() {
     state.dispatch(CloseWindow { window_id: other }).unwrap();
     assert!(state.window(other).is_none());
 }
+
+#[test]
+fn closed_ids_stay_retired_across_profiles_replay_and_layout_restore() {
+    use BrowserCommand::{CloseWindow, OpenWindow, ReportWindowFocus};
+    use browser_domain::session::RestoreLayoutError;
+
+    let mut state = BrowserState::default();
+    let window_id = open_profile_window(&mut state, 9);
+    let first = state.window(window_id).unwrap().profile_id();
+    let saved = state.profile_layout(first).unwrap();
+    let other = open_profile_window(&mut state, 7);
+    let profile_id = state.window(other).unwrap().profile_id();
+    let workspace_id = state.window(other).unwrap().workspace_id();
+    state
+        .dispatch(BrowserCommand::CreateTab { window_id: other })
+        .unwrap();
+    state
+        .dispatch(ReportWindowFocus {
+            window_id: other,
+            focused: true,
+        })
+        .unwrap();
+    let mut replay = state.clone();
+    for event in state.dispatch(CloseWindow { window_id }).unwrap() {
+        replay.reduce(event).unwrap();
+    }
+    let before = state.clone();
+    assert_eq!(
+        state.dispatch(OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id
+        }),
+        Err(BrowserError::DuplicateWindowId)
+    );
+    assert_eq!(
+        replay.reduce(BrowserEvent::WindowOpened {
+            id: window_id,
+            profile_id,
+            workspace_id
+        }),
+        Err(BrowserError::DuplicateWindowId)
+    );
+    assert_eq!(
+        state.restore_profile_layout(first, saved.windows()),
+        Err(RestoreLayoutError::Domain(BrowserError::DuplicateWindowId))
+    );
+    for event in [
+        BrowserEvent::WindowFocusReported {
+            window_id,
+            focused: true,
+        },
+        BrowserEvent::WindowFocusReported {
+            window_id,
+            focused: false,
+        },
+        BrowserEvent::WindowClosed { window_id },
+    ] {
+        assert_eq!(replay.reduce(event), Err(BrowserError::WindowNotFound));
+        assert_eq!(replay, before);
+    }
+    assert_eq!(state, before);
+    assert_eq!(state.focused_window(), Some(other));
+
+    // An unused ID below both previously opened IDs is still valid.
+    state
+        .dispatch(OpenWindow {
+            id: WindowId::new(1).unwrap(),
+            profile_id,
+            workspace_id,
+        })
+        .unwrap();
+}

@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -140,6 +143,7 @@ pub enum BrowserCommand {
     CreateTab {
         window_id: WindowId,
     },
+    /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
         id: WindowId,
         profile_id: ProfileId,
@@ -252,6 +256,9 @@ pub struct BrowserState {
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
+    // Host callbacks carry only WindowId. Retire closed IDs, but allow
+    // previously unseen IDs in any order during session restoration.
+    retired_windows: HashSet<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -408,7 +415,7 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             } => {
-                if self.windows.contains_key(&id) {
+                if self.windows.contains_key(&id) || self.retired_windows.contains(&id) {
                     return Err(BrowserError::DuplicateWindowId);
                 }
                 if !self.profiles.contains_key(&profile_id) {
@@ -438,6 +445,7 @@ impl BrowserState {
                     .windows
                     .remove(&window_id)
                     .ok_or(BrowserError::WindowNotFound)?;
+                self.retired_windows.insert(window_id);
                 for id in window.tabs {
                     self.tabs.remove(&id);
                 }
