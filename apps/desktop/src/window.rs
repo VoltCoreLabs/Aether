@@ -162,6 +162,30 @@ fn confirm_address(current: &mut String, draft: &mut String, url: &url::Url) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AddressQueueError {
+    Busy,
+    Disconnected,
+}
+
+fn enqueue_address(
+    input: Option<&std::sync::mpsc::SyncSender<Control>>,
+    url: &url::Url,
+    draft: &mut String,
+) -> Result<(), AddressQueueError> {
+    use std::sync::mpsc::TrySendError;
+
+    let input = input.ok_or(AddressQueueError::Disconnected)?;
+    match input.try_send(Control::Navigate(url.to_string())) {
+        Ok(()) => {
+            draft.clear();
+            Ok(())
+        }
+        Err(TrySendError::Full(_)) => Err(AddressQueueError::Busy),
+        Err(TrySendError::Disconnected(_)) => Err(AddressQueueError::Disconnected),
+    }
+}
+
 fn next_zoom_percent(current: u16, step: i16) -> u16 {
     if step == 0 {
         100
@@ -580,10 +604,16 @@ impl StartPage {
                     .as_ref()
                     .is_some_and(|current| allows_local_navigation(current, &url));
                 if same_origin {
-                    self.address = url.to_string();
-                    self.address_input.clear();
-                    self.status.clear();
-                    self.send(Control::Navigate(url.to_string()));
+                    // Only the engine's URL event confirms a new page address.
+                    match enqueue_address(self.input.as_ref(), &url, &mut self.address_input) {
+                        Ok(()) => self.status.clear(),
+                        Err(AddressQueueError::Busy) => {
+                            self.status = "Браузер занят. Попробуйте ещё раз.".into();
+                        }
+                        Err(AddressQueueError::Disconnected) => {
+                            self.status = "Нет связи с Servo".into();
+                        }
+                    }
                 } else {
                     self.status = "Внешняя навигация отключена до проверки изоляции".into();
                 }
@@ -983,6 +1013,50 @@ mod stream_route_tests {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn address_submission_waits_for_the_engine_url() {
+        let start = url::Url::parse("http://127.0.0.1:8080/").unwrap();
+        let about = start.join("about").unwrap();
+        let mut current = start.to_string();
+        let mut draft = about.to_string();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+
+        assert_eq!(enqueue_address(Some(&sender), &about, &mut draft), Ok(()));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Control::Navigate(about.to_string())
+        );
+        assert!(draft.is_empty());
+        assert_eq!(current, start.as_str());
+
+        confirm_address(&mut current, &mut draft, &about);
+        assert_eq!(current, about.as_str());
+    }
+
+    #[test]
+    fn address_submission_retains_a_draft_if_the_queue_rejects_it() {
+        let about = url::Url::parse("http://127.0.0.1:8080/about").unwrap();
+        let mut draft = about.to_string();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender.try_send(Control::Reload).unwrap();
+
+        assert_eq!(
+            enqueue_address(Some(&sender), &about, &mut draft),
+            Err(AddressQueueError::Busy)
+        );
+        assert_eq!(draft, about.as_str());
+        assert_eq!(receiver.try_recv().unwrap(), Control::Reload);
+
+        drop(receiver);
+        for sender in [Some(&sender), None] {
+            assert_eq!(
+                enqueue_address(sender, &about, &mut draft),
+                Err(AddressQueueError::Disconnected)
+            );
+            assert_eq!(draft, about.as_str());
+        }
+    }
 
     #[test]
     fn address_bar_allows_only_the_current_local_origin() {

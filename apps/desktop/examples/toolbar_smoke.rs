@@ -38,16 +38,22 @@ impl KeyboardProbe {
                 && page.bounds.get().size.height > px(0.)
             {
                 let expected_title = window_title(&page.page_title, page.closed);
+                let about = origin.join("/about").expect("local about page");
                 if self.stage == 0 {
                     // The initial page is titled Aether, so it cannot expose a
                     // native title left behind by a normal disconnect.
-                    let about = origin.join("/about").expect("local about page");
+                    let before = page.address.clone();
                     self.page.update(cx, |page, cx| {
                         page.address_input = about.to_string();
                         page.submit_address(cx);
+                        assert_eq!(page.address, before, "queued URL is not yet committed");
+                        assert!(page.address_input.is_empty(), "navigation was not queued");
                     });
                     self.stage = 1;
-                } else if !page.title_changed && expected_title != "Aether" {
+                } else if page.address == about.as_str()
+                    && !page.title_changed
+                    && expected_title != "Aether"
+                {
                     let native_title = window.window_title();
                     assert!(native_title.is_empty() || native_title == expected_title);
                     let route = StreamRoute {
