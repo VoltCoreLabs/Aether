@@ -330,3 +330,59 @@ fn view_registry_rejects_stale_navigation_and_reused_view_ids() {
     assert_eq!(registry.lookup(view), Some(second));
     assert_eq!(second.tab(), other);
 }
+
+#[test]
+fn engine_loss_invalidates_all_bindings_and_pending_requests() {
+    use browser_domain::registry::{Registry, RegistryError, ViewId};
+
+    let mut state = BrowserState::default();
+    let profile_id = profile(&mut state);
+    let workspace_id = workspace(&mut state, profile_id);
+    let window_id = WindowId::new(1).unwrap();
+    state
+        .dispatch(BrowserCommand::OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id,
+        })
+        .unwrap();
+    let [first_tab, second_tab] = [TabId::new(1).unwrap(), TabId::new(2).unwrap()];
+    for tab in [first_tab, second_tab] {
+        state
+            .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
+            .unwrap();
+    }
+    let [first_view, second_view] = [ViewId::new(1).unwrap(), ViewId::new(2).unwrap()];
+    let mut registry = Registry::default();
+    let first = registry
+        .bind(&state, window_id, first_tab, first_view)
+        .unwrap();
+    let second = registry
+        .bind(&state, window_id, second_tab, second_view)
+        .unwrap();
+    let first_request = registry.navigate(first).unwrap();
+    let second_request = registry.navigate(second).unwrap();
+
+    let failed_epoch = registry.engine_epoch();
+    assert_eq!(registry.invalidate_engine(failed_epoch), Ok(true));
+    assert_eq!(registry.invalidate_engine(failed_epoch), Ok(false));
+    assert_eq!(registry.for_tab(first_tab), None);
+    assert_eq!(registry.for_tab(second_tab), None);
+    assert_eq!(registry.lookup(first_view), None);
+    assert_eq!(registry.lookup(second_view), None);
+    assert!(!registry.complete(first_request));
+    assert!(!registry.complete(second_request));
+
+    let replacement = registry
+        .bind(&state, window_id, first_tab, first_view)
+        .unwrap();
+    let new_request = registry.navigate(replacement).unwrap();
+    assert_eq!(registry.invalidate_engine(failed_epoch), Ok(false));
+    assert_eq!(registry.lookup(first_view), Some(replacement));
+    assert_ne!(replacement, first);
+    assert_ne!(new_request, first_request);
+    assert_eq!(registry.navigate(first), Err(RegistryError::Stale));
+    assert!(!registry.detach(first));
+    assert!(!registry.complete(first_request));
+    assert!(registry.complete(new_request));
+}
