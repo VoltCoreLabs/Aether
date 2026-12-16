@@ -1018,6 +1018,18 @@ control — 0 (1052 пакета, только разрешение графа �
 - `cargo run --locked -p aether` — PASS: `Aether 0.1.0-dev | domain smoke: TabId(1)`.
 - Linux и macOS, GPU, sandbox, упаковка, CI — NOT RUN. GPUI и Servo ещё не подключены; результат не подтверждает совместимость стека.
 
+## 2026-12-16 · P08.2 · IN_PROGRESS — единые границы кадра и события AE01
+
+Чтение и запись потока host используют одну проверку размера RGBA и
+один предел для события. Заголовки валидных пакетов и порядок записи
+stdout/flush сохранены; `Control`, handshake и политика страниц не изменены.
+
+- Linux x86_64: положительный round-trip события и кадра, весь
+  `render-bridge` 13/13, fmt и строгий Clippy прошли.
+- Штатный `webview-smoke.py` с собранным host подтвердил кадры 640×360 и
+  320×180, zoom 150→100, переход на встроенную `/about` и чистый выход.
+  Это совместимость прототипа, не подтверждение аутентификации или sandbox.
+
 ## P00.4 · Повторяемость smoke на Windows
 
 До исправления scripts/dev/test-pair-smoke.ps1 завершался с Changed engine host environment. После: два запуска из scripts/dev с заданным и отсутствующим AETHER_ENGINE_HOST сохранили окружение и каталог; окно GPUI оставалось открыто 2 с, Servo завершился с кодом 0. fmt, clippy, build, test обоих workspace прошли.
