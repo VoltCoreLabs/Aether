@@ -1,3 +1,5 @@
+#[path = "retained_tab.rs"]
+mod retained_tab;
 #[path = "toolbar.rs"]
 mod toolbar;
 use aether::omnibox::{self, Intent};
@@ -505,18 +507,32 @@ impl StartPage {
     }
 
     fn restore_tab(&mut self, cx: &mut Context<Self>) {
-        match self.browser.dispatch(BrowserCommand::RestoreClosedTab {
-            window_id: self.window_id,
-            tab_id: self.tab,
-        }) {
-            Ok(_) => {
+        let show = self
+            .input
+            .as_ref()
+            .filter(|_| self.registry.for_tab(self.tab).is_some())
+            .map(|sender| (sender, Control::Show));
+        self.status = match retained_tab::restore_retained_tab(
+            &mut self.browser,
+            self.window_id,
+            self.tab,
+            show,
+        ) {
+            Ok(()) => {
                 self.closed = false;
-                self.status = "Вкладка восстановлена".into();
-                self.send(Control::Show);
-                cx.notify();
+                "Открытие вкладки запрошено".into()
             }
-            Err(error) => self.status = format!("Не удалось восстановить вкладку: {error:?}"),
-        }
+            Err(retained_tab::RestoreError::ViewUnavailable) => {
+                "Нет связи с Servo. Вкладка остаётся закрытой.".into()
+            }
+            Err(retained_tab::RestoreError::ViewBusy) => {
+                "Servo занят. Повторите восстановление позже.".into()
+            }
+            Err(retained_tab::RestoreError::Model(error)) => {
+                format!("Не удалось восстановить вкладку: {error:?}")
+            }
+        };
+        cx.notify();
     }
 
     fn initial_browser(tab: TabId) -> (BrowserState, WindowId) {

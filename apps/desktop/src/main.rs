@@ -1,6 +1,10 @@
 use browser_domain::TabId;
-use std::{path::PathBuf, process::Command};
+#[cfg(feature = "native-ui")]
+use std::path::PathBuf;
+use std::process::Command;
 
+#[cfg(all(test, not(feature = "native-ui")))]
+mod retained_tab;
 #[cfg(feature = "native-ui")]
 mod window;
 

@@ -1,0 +1,121 @@
+use browser_domain::{BrowserCommand, BrowserError, BrowserState, TabId, WindowId};
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum RestoreError {
+    Model(BrowserError),
+    ViewUnavailable,
+    ViewBusy,
+}
+
+/// Restore the metadata only after the retained view's queue accepts Show.
+/// Queue acceptance does not confirm that the engine has displayed the view.
+pub(super) fn restore_retained_tab<C>(
+    state: &mut BrowserState,
+    window_id: WindowId,
+    tab_id: TabId,
+    show: Option<(&SyncSender<C>, C)>,
+) -> Result<(), RestoreError> {
+    let (sender, show) = show.ok_or(RestoreError::ViewUnavailable)?;
+    let mut next = state.clone();
+    next.dispatch(BrowserCommand::RestoreClosedTab { window_id, tab_id })
+        .map_err(RestoreError::Model)?;
+    sender.try_send(show).map_err(|error| match error {
+        TrySendError::Full(_) => RestoreError::ViewBusy,
+        TrySendError::Disconnected(_) => RestoreError::ViewUnavailable,
+    })?;
+    *state = next;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RestoreError, restore_retained_tab};
+    use browser_domain::{
+        BrowserCommand::{CloseTab, CreateProfile, CreateWorkspace, OpenTab, OpenWindow},
+        BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    };
+    use std::sync::mpsc::{TryRecvError, sync_channel};
+
+    fn closed_tab() -> (BrowserState, WindowId, TabId) {
+        let mut state = BrowserState::default();
+        let profile_id = ProfileId::new(1).unwrap();
+        let workspace_id = WorkspaceId::new(1).unwrap();
+        let window_id = WindowId::new(1).unwrap();
+        let tab_id = TabId::new(1).unwrap();
+        for command in [
+            CreateProfile {
+                id: profile_id,
+                name: "Default".into(),
+            },
+            CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: "Work".into(),
+            },
+            OpenWindow {
+                id: window_id,
+                profile_id,
+                workspace_id,
+            },
+            OpenTab {
+                id: tab_id,
+                window_id,
+            },
+            CloseTab { window_id, tab_id },
+        ] {
+            state.dispatch(command).unwrap();
+        }
+        (state, window_id, tab_id)
+    }
+
+    #[test]
+    fn unavailable_or_disconnected_view_keeps_closed_state() {
+        let (mut state, window_id, tab_id) = closed_tab();
+        let closed = state.clone();
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        for show in [None, Some((&sender, ()))] {
+            assert_eq!(
+                restore_retained_tab(&mut state, window_id, tab_id, show),
+                Err(RestoreError::ViewUnavailable)
+            );
+            assert_eq!(state, closed);
+        }
+    }
+
+    #[test]
+    fn full_queue_keeps_closed_history_and_allows_an_explicit_retry() {
+        let (mut state, window_id, tab_id) = closed_tab();
+        let (sender, receiver) = sync_channel(1);
+        let closed = state.clone();
+        sender.try_send("pending").unwrap();
+        assert_eq!(
+            restore_retained_tab(&mut state, window_id, tab_id, Some((&sender, "show"))),
+            Err(RestoreError::ViewBusy)
+        );
+        assert_eq!(state, closed);
+        assert_eq!(receiver.try_recv(), Ok("pending"));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        restore_retained_tab(&mut state, window_id, tab_id, Some((&sender, "show"))).unwrap();
+        assert_eq!(receiver.try_recv(), Ok("show"));
+        let window = state.window(window_id).unwrap();
+        assert_eq!(window.active_tab(), Some(tab_id));
+        assert!(window.recently_closed().is_empty());
+    }
+
+    #[test]
+    fn invalid_restore_never_enqueues_show() {
+        let (mut state, window_id, _) = closed_tab();
+        let closed = state.clone();
+        let (sender, receiver) = sync_channel(1);
+        let missing = TabId::new(2).unwrap();
+        assert_eq!(
+            restore_retained_tab(&mut state, window_id, missing, Some((&sender, ()))),
+            Err(RestoreError::Model(BrowserError::TabNotRecentlyClosed))
+        );
+        assert_eq!(state, closed);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+}
