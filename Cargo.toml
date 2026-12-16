@@ -2,6 +2,7 @@
 members = [
   "apps/desktop",
   "crates/browser-domain",
+  "crates/browser-platform",
   "crates/browser-storage",
   "crates/render-bridge",
 ]
