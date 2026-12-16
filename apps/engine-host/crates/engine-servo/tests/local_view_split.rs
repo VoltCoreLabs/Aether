@@ -134,6 +134,10 @@ fn two_live_surfaces_keep_slot_identity_and_only_one_focus() {
             panic!("local peer failed: {reason:?}");
         }
     };
+    // No tick has delivered a frame from the new peer yet.
+    pair.set_split(true).unwrap();
+    assert!(pair.take_slot_frame(Slot::Second).unwrap().is_none());
+    pair.set_split(false).unwrap();
     expect_motion(&mut pair, &mut pages, Slot::First, false);
     // Give the peer a distinct surface size before showing both documents.
     pair.select(Slot::Second).unwrap();
@@ -144,9 +148,31 @@ fn two_live_surfaces_keep_slot_identity_and_only_one_focus() {
     assert!(!pair.focused(Slot::First) && !pair.focused(Slot::Second));
     pair.active().focus(true);
     expect_motion(&mut pair, &mut pages, Slot::First, true);
+
+    // Selection while hidden must not reveal either document or focus a view.
+    pair.active().hide();
+    for selected in [Slot::First, Slot::Second] {
+        pair.select(selected).unwrap();
+        pair.tick().unwrap();
+        assert_eq!(pair.selected(), selected);
+        for slot in [Slot::First, Slot::Second] {
+            assert!(!pair.focused(slot));
+            assert!(pair.take_slot_frame(slot).unwrap().is_none());
+        }
+    }
+    pair.active().show();
+    expect_motion(&mut pair, &mut pages, Slot::Second, true);
+    pair.select(Slot::First).unwrap();
+    expect_motion(&mut pair, &mut pages, Slot::First, true);
     pair.select(Slot::Second).unwrap();
     expect_motion(&mut pair, &mut pages, Slot::Second, true);
+    pair.active().hide();
     pair.set_split(false).unwrap();
+    for slot in [Slot::First, Slot::Second] {
+        assert!(!pair.focused(slot));
+        assert!(pair.take_slot_frame(slot).unwrap().is_none());
+    }
+    pair.active().show();
     expect_motion(&mut pair, &mut pages, Slot::Second, false);
     pair.select(Slot::First).unwrap();
     expect_motion(&mut pair, &mut pages, Slot::First, false);

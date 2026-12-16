@@ -1,7 +1,7 @@
 //! Two local WebViews sharing one Servo, with optional simultaneous readback.
 //! Both software surfaces use the same local origin, not separate profiles.
 
-use super::{Engine, Event, Probe};
+use super::{Engine, Event, FrameState, Probe};
 use browser_engine::BrowserEngine;
 use servo::{RenderingContext, SoftwareRenderingContext, WebView, WebViewBuilder};
 use std::mem::{replace, swap};
@@ -181,45 +181,50 @@ impl LocalViewPair {
 
     /// Show both surfaces without moving input focus. The default, and the
     /// state after disabling split, is one visible and one parked WebView.
+    /// Hide/Show via active() applies to both surfaces while split is enabled.
     pub fn set_split(&mut self, split: bool) -> Result<(), &'static str> {
         if split && self.engine.visible_view().is_none() {
+            self.sync_peer_visibility();
             return Err("split requires a visible selected document");
         }
-        if self.split == split {
-            return Ok(());
-        }
-        let peer = &self.parked;
-        peer.view.set_focused(false);
-        peer.probe.hidden.set(!split);
-        if split {
-            peer.view.show();
-            // The consumer may have changed its layout, even for static pages.
-            peer.probe.frame.set(true);
-            self.engine.probe.frame.set(true);
-        } else {
-            peer.view.hide();
-            peer.probe
-                .events
-                .borrow_mut()
-                .retain(|event| !matches!(event, Event::Cursor(_)));
-        }
         self.split = split;
+        self.sync_peer_visibility();
         Ok(())
+    }
+
+    // active() exposes the existing Engine visibility API. Mirror its state
+    // before pumping Servo, changing selection or reading either surface.
+    fn sync_peer_visibility(&self) {
+        let peer = &self.parked;
+        let hide = !self.split || self.engine.visible_view().is_none();
+        if peer.probe.hidden.get() == hide {
+            return;
+        }
+        if hide {
+            peer.probe.hide_view(&peer.view);
+        } else {
+            peer.view.set_focused(false);
+            peer.probe.hidden.set(false);
+            peer.view.show();
+            peer.probe.request_repaint();
+            self.engine.probe.request_repaint();
+        }
     }
 
     /// Take at most one current frame for the stable slot, without selecting it.
     /// Each view has one coalescing ready flag; the pair never queues pixel data.
     /// As with Engine::take_frame, hidden or unready views return None.
     pub fn take_slot_frame(&mut self, slot: Slot) -> Result<Option<SlotFrame>, &'static str> {
+        self.sync_peer_visibility();
         let ((width, height), pixels) = if slot == self.selected {
             (self.engine.size, self.engine.take_frame())
         } else {
             let peer = &self.parked;
-            if !self.split || peer.probe.hidden.get() || !peer.probe.frame.get() {
+            if peer.probe.hidden.get() || peer.probe.frame.get() != FrameState::Ready {
                 return Ok(None);
             }
             let pixels = peer.context.make_current().map(|_| {
-                peer.probe.frame.set(false);
+                peer.probe.frame.set(FrameState::Consumed);
                 super::read_view_frame(&peer.view, peer.context.as_ref(), peer.size)
             });
             // Restore the selected surface even if peer activation failed.
@@ -241,6 +246,7 @@ impl LocalViewPair {
     }
 
     pub fn select(&mut self, slot: Slot) -> Result<(), &'static str> {
+        self.sync_peer_visibility();
         if self.selected == slot {
             return Ok(());
         }
@@ -260,9 +266,11 @@ impl LocalViewPair {
         swap(&mut parked.context, &mut active.context);
         swap(&mut parked.size, &mut active.size);
         self.selected = slot;
-        active.show();
-        // Repaint even a static document after its surface was hidden.
-        active.probe.frame.set(true);
+        // A selection made while the entire split is hidden is not a Show.
+        if !self.split || !active.probe.hidden.get() {
+            active.show();
+            active.probe.request_repaint();
+        }
         Ok(())
     }
 
@@ -273,6 +281,7 @@ impl LocalViewPair {
     /// Pump both documents. Drain peer notifications separately so they cannot
     /// accumulate between switches or masquerade as active-view events.
     pub fn tick(&mut self) -> Result<Vec<Event>, &'static str> {
+        self.sync_peer_visibility();
         self.engine.tick();
         self.engine
             .context

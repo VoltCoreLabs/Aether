@@ -32,11 +32,21 @@ pub struct HistoryAvailability {
     pub forward: bool,
 }
 
+// One coalescing state per surface. A layout change may request a repaint
+// of known content, but cannot manufacture the first Servo notification.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FrameState {
+    #[default]
+    AwaitingFirst,
+    Ready,
+    Consumed,
+}
+
 #[derive(Default)]
 struct Probe {
     title: RefCell<Option<String>>,
     history: Cell<Option<HistoryAvailability>>,
-    frame: Cell<bool>,
+    frame: Cell<FrameState>,
     hidden: Cell<bool>,
     events: RefCell<Vec<Event>>,
     local_port: Cell<Option<u16>>,
@@ -65,6 +75,25 @@ impl Event {
         }
     }
 }
+impl Probe {
+    fn hide_view(&self, view: &WebView) {
+        self.hidden.set(true);
+        // A cursor change queued just before Hide belongs to the old surface.
+        self.events
+            .borrow_mut()
+            .retain(|event| !matches!(event, Event::Cursor(_)));
+        view.set_focused(false);
+        view.hide();
+    }
+
+    #[cfg(feature = "local-views")]
+    fn request_repaint(&self) {
+        if self.frame.get() == FrameState::Consumed {
+            self.frame.set(FrameState::Ready);
+        }
+    }
+}
+
 impl WebViewDelegate for Probe {
     fn notify_history_changed(&self, view: WebView, _: Vec<url::Url>, _: usize) {
         self.history.set(Some(HistoryAvailability {
@@ -111,7 +140,7 @@ impl WebViewDelegate for Probe {
         }
     }
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.frame.set(true);
+        self.frame.set(FrameState::Ready);
     }
 }
 
@@ -315,9 +344,10 @@ impl BrowserEngine for Engine {
     fn take_frame(&self) -> Option<Vec<u8>> {
         // Preserve the single pending frame flag until the view is shown.
         let view = self.visible_view()?;
-        if !self.probe.frame.replace(false) {
+        if self.probe.frame.get() != FrameState::Ready {
             return None;
         }
+        self.probe.frame.set(FrameState::Consumed);
         read_view_frame(view, self.context.as_ref(), self.size)
     }
 
@@ -353,14 +383,7 @@ impl BrowserEngine for Engine {
 
     fn hide(&self) {
         if let Some(view) = self.visible_view() {
-            self.probe.hidden.set(true);
-            // A cursor change queued just before Hide belongs to the old surface.
-            self.probe
-                .events
-                .borrow_mut()
-                .retain(|event| !matches!(event, Event::Cursor(_)));
-            view.set_focused(false);
-            view.hide();
+            self.probe.hide_view(view);
         }
     }
 
