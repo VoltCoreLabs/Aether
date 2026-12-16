@@ -1,3 +1,5 @@
+mod local_pages;
+
 use browser_engine::BrowserEngine;
 use engine_servo::Action;
 use render_bridge::control::Control;
@@ -20,6 +22,7 @@ fn main() {
 fn stream() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local start page");
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
+    let theme = std::env::var("AETHER_THEME").ok();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut request = [0; 8192];
@@ -28,16 +31,7 @@ fn stream() {
                 .ok()
                 .and_then(|request| request.split_whitespace().nth(1))
                 .unwrap_or("/");
-            let (status, body) = match path {
-                "/" => ("200 OK", START_PAGE),
-                "/about" => ("200 OK", ABOUT_PAGE),
-                _ => ("404 Not Found", NOT_FOUND_PAGE),
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
+            let _ = local_pages::respond(&mut stream, path, theme.as_deref());
         }
     });
 
@@ -161,23 +155,3 @@ fn write_frame(width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
     stdout.write_all(rgba)?;
     stdout.flush()
 }
-
-const START_PAGE: &str = r#"<!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Aether</title>
-<style>
-body{margin:0;padding:48px;font:16px system-ui;background:#121827;color:#e8eaf4}
-main{max-width:760px;margin:auto}h1{font-size:48px;margin:0 0 8px}p{color:#b7bfd3;line-height:1.6}
-a{color:#a990ff}.card{padding:24px;margin-top:24px;border:1px solid #34354c;border-radius:16px;background:#1a1b2e}
-</style>
-<main><h1>Aether</h1><p>Браузер на Rust с GPUI и Servo.</p>
-<section class="card"><strong>Servo запущен</strong><p>Прокрутка, мышь и клавиатура передаются веб-странице.</p>
-<a href="/about">О проекте</a></section></main>"#;
-
-const ABOUT_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>О проекте — Aether</title>
-<style>body{margin:48px;font:16px system-ui;background:#121827;color:#e8eaf4}a{color:#a990ff}</style>
-<h1>О проекте Aether</h1><p>Эта локальная страница проверяет навигацию Servo.</p><a href="/">На главную</a>"#;
-
-const NOT_FOUND_PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>Страница не найдена</title>
-<style>body{margin:48px;font:16px system-ui;background:#121827;color:#e8eaf4}</style>
-<h1>Страница не найдена</h1><a href="/">На главную</a>"#;
