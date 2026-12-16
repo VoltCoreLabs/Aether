@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+browser-domain = { path = "../browser-domain" }
+
 [lints]
 workspace = true

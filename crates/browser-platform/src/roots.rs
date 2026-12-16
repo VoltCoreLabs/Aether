@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use browser_domain::profile_storage_id::ProfileStorageId;
+
 /// Directory inputs supplied by the caller for the target platform.
 ///
 /// Path syntax is interpreted by `std::path` on the compiling platform, not
@@ -66,6 +68,16 @@ impl fmt::Display for RootError {
 impl Error for RootError {}
 
 impl AppRoots {
+    /// Compute `data/profiles/<uuid>` for a persistent profile identity.
+    ///
+    /// The caller supplies a trusted data root. A non-absolute data root
+    /// returns `None`. This does not resolve symlinks or access the filesystem.
+    pub fn profile_data_dir(&self, id: ProfileStorageId) -> Option<PathBuf> {
+        self.data
+            .is_absolute()
+            .then(|| self.data.join("profiles").join(id.to_string()))
+    }
+
     /// Resolve paths lexically, without reading the environment or filesystem.
     /// No fallback to a working directory is allowed.
     pub fn resolve(inputs: PlatformRoots<'_>) -> Result<Self, RootError> {
