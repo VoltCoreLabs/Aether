@@ -1,0 +1,278 @@
+//! An in-window disclosure for the existing navigation density profiles.
+
+use super::{
+    StartPage,
+    density::{ToolbarDensity, ToolbarMetrics},
+};
+use aether::theme::Palette;
+use gpui::{
+    App, Context, FocusHandle, KeyDownEvent, Role, Toggled, Window, div, prelude::*, px, rgb,
+};
+
+const OPTIONS: [(&str, &str, ToolbarDensity); 3] = [
+    ("appearance-compact", "Компактная", ToolbarDensity::Compact),
+    (
+        "appearance-standard",
+        "Стандартная",
+        ToolbarDensity::Standard,
+    ),
+    ("appearance-airy", "Свободная", ToolbarDensity::Airy),
+];
+
+pub(super) struct ToolbarAppearance {
+    pub(super) expanded: bool,
+    trigger: FocusHandle,
+    options: [FocusHandle; OPTIONS.len()],
+}
+
+impl ToolbarAppearance {
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            expanded: false,
+            trigger: cx.focus_handle().tab_stop(true),
+            options: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        }
+    }
+
+    pub(super) fn button(
+        &self,
+        metrics: ToolbarMetrics,
+        colors: Palette,
+        cx: &mut Context<StartPage>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("appearance-toggle")
+            .role(Role::Button)
+            .aria_label("Настройки вида")
+            .aria_expanded(self.expanded)
+            .track_focus(&self.trigger)
+            .size(px(metrics.button))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .text_size(px(12.))
+            .cursor_pointer()
+            .when(self.expanded, |button| button.bg(rgb(colors.active)))
+            .hover(|style| style.bg(rgb(colors.hover)))
+            .active(|style| style.bg(rgb(colors.active)))
+            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .on_key_down(cx.listener(Self::on_escape))
+            .on_click(cx.listener(|page, _, window, cx| {
+                if page.appearance.expanded {
+                    Self::close(page, window, cx);
+                } else {
+                    page.appearance.expanded = true;
+                    window.focus(&page.appearance.trigger, cx);
+                    cx.notify();
+                }
+            }))
+            .child("Вид")
+    }
+
+    pub(super) fn panel(
+        &self,
+        current: ToolbarDensity,
+        colors: Palette,
+        cx: &mut Context<StartPage>,
+    ) -> impl IntoElement + use<> {
+        let options: Vec<_> = OPTIONS
+            .into_iter()
+            .zip(&self.options)
+            .map(|((id, label, density), focus)| {
+                let selected = density == current;
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_toggled(if selected {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .track_focus(focus)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .border_2()
+                    .border_color(gpui::transparent_black())
+                    .cursor_pointer()
+                    .when(selected, |option| option.bg(rgb(colors.active)))
+                    .hover(|style| style.bg(rgb(colors.hover)))
+                    .active(|style| style.bg(rgb(colors.active)))
+                    .focus_visible(|style| style.border_color(rgb(colors.accent)))
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        if page.appearance.expanded {
+                            page.toolbar_density = density;
+                            Self::close(page, window, cx);
+                        }
+                    }))
+                    .child(div().w(px(10.)).child(if selected { "✓" } else { "" }))
+                    .child(label)
+            })
+            .collect();
+
+        div()
+            .id("appearance-panel")
+            .role(Role::Group)
+            .aria_label("Плотность панели навигации")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .mx(px(8.))
+            .mb(px(4.))
+            .p(px(8.))
+            .gap(px(4.))
+            .text_size(px(13.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(colors.border))
+            .bg(rgb(colors.surface))
+            .on_key_down(cx.listener(Self::on_escape))
+            .child("Плотность панели навигации")
+            .child(div().flex().flex_wrap().gap(px(4.)).children(options))
+    }
+
+    fn on_escape(
+        page: &mut StartPage,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<StartPage>,
+    ) {
+        if page.appearance.expanded
+            && event.keystroke.key == "escape"
+            && event.keystroke.modifiers == gpui::Modifiers::default()
+        {
+            Self::close(page, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn close(page: &mut StartPage, window: &mut Window, cx: &mut Context<StartPage>) {
+        page.appearance.expanded = false;
+        window.focus(&page.appearance.trigger, cx);
+        cx.notify();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext, Bounds, KeyUpEvent, Keystroke, PlatformInput, WindowBounds, WindowOptions,
+        point, size,
+    };
+    use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
+
+    fn send(key: &str, window: &mut Window, cx: &mut App) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        window.dispatch_keystroke(keystroke.clone(), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+
+    #[test]
+    #[ignore = "requires a compatible local Servo host and an isolated Linux environment"]
+    fn headless_appearance_changes_geometry_by_keyboard() {
+        let host = PathBuf::from(std::env::var_os("AETHER_ENGINE_HOST").expect("local host path"));
+        assert!(host.is_file());
+        let passed = Rc::new(Cell::new(false));
+        let done = passed.clone();
+        gpui_platform::headless().run(move |cx: &mut App| {
+            super::super::bind_chrome_keys(cx);
+            cx.set_reduce_motion(true);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(640.), px(480.)),
+                ))),
+                ..Default::default()
+            };
+            let open = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    StartPage::new(browser_domain::TabId::new(1).unwrap(), host, window, cx)
+                })
+            });
+            cx.spawn(async move |cx| {
+                let handle = open.await.expect("headless GPUI window");
+                let page = handle.entity(cx).expect("desktop root");
+                // The headless backend has no compositor frame clock; draw explicitly.
+                for _ in 0..160 {
+                    let ready = cx
+                        .update_window(handle.into(), |_, window, cx| {
+                            window.draw(cx).clear(cx);
+                            page.read(cx).frame.is_some()
+                                && page.read(cx).bounds.get().size.width > px(0.)
+                        })
+                        .expect("headless GPUI window");
+                    if ready {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(25))
+                        .await;
+                }
+                cx.update_window(handle.into(), |_, window, cx| {
+                    let geometry = |height, cx: &App| {
+                        let tab = page.read(cx);
+                        assert!(!tab.appearance.expanded);
+                        assert!(!tab.closed && tab.frame.is_some());
+                        assert_eq!(tab.bounds.get().origin.y, px(height + tab.viewport.inset));
+                    };
+                    geometry(52., cx);
+                    let url = page.read(cx).address.clone();
+                    assert!(page.read(cx).address_focus.is_focused(window));
+                    for key in ["tab", "tab"] {
+                        send(key, window, cx);
+                    }
+                    assert!(page.read(cx).appearance.trigger.is_focused(window));
+
+                    send("enter", window, cx);
+                    assert!(page.read(cx).appearance.expanded);
+                    send("tab", window, cx);
+                    assert!(page.read(cx).appearance.options[0].is_focused(window));
+                    send("space", window, cx);
+                    geometry(44., cx);
+                    assert!(page.read(cx).appearance.trigger.is_focused(window));
+
+                    send("space", window, cx);
+                    assert!(page.read(cx).appearance.expanded);
+                    for key in ["tab", "tab", "tab"] {
+                        send(key, window, cx);
+                    }
+                    assert!(page.read(cx).appearance.options[2].is_focused(window));
+                    send("enter", window, cx);
+                    geometry(60., cx);
+                    assert!(page.read(cx).appearance.trigger.is_focused(window));
+
+                    send("enter", window, cx);
+                    send("tab", window, cx);
+                    send("escape", window, cx);
+                    geometry(60., cx);
+                    assert!(page.read(cx).appearance.trigger.is_focused(window));
+                    assert_eq!(page.read(cx).address, url);
+
+                    send("shift-tab", window, cx);
+                    send("shift-tab", window, cx);
+                    assert!(page.read(cx).address_focus.is_focused(window));
+                    send("escape", window, cx);
+                    assert!(page.read(cx).focus.is_focused(window));
+                    done.set(true);
+                    window.remove_window();
+                })
+                .expect("appearance controls");
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(passed.get());
+    }
+}

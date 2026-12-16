@@ -28,6 +28,8 @@ use toolbar::Action;
 
 #[path = "density.rs"]
 mod density;
+#[path = "appearance.rs"]
+mod appearance;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
@@ -60,6 +62,7 @@ struct StartPage {
     title_changed: bool,
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
+    appearance: appearance::ToolbarAppearance,
     loading: bool,
     requested_zoom: u16,
     page_zoom: u16,
@@ -408,8 +411,12 @@ impl Render for StartPage {
                             Action::Close
                         }
                         .button(toolbar, colors, cx),
-                    ),
+                    )
+                    .child(self.appearance.button(toolbar, colors, cx)),
             )
+            .when(self.appearance.expanded, |root| {
+                root.child(self.appearance.panel(self.toolbar_density, colors, cx))
+            })
             .when(!self.status.is_empty(), |root| {
                 root.child(
                     div()
@@ -774,6 +781,7 @@ impl StartPage {
             toolbar_density: density::ToolbarDensity::from_preference(
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
+            appearance: appearance::ToolbarAppearance::new(cx),
             loading: false,
             requested_zoom: 100,
             page_zoom: 100,
