@@ -8,6 +8,10 @@ use super::{
 };
 use std::{collections::HashSet, sync::Arc};
 
+mod bound;
+
+pub use bound::{BoundLayoutError, BoundProfileLayout};
+
 /// One in-process preparation for a particular tab opening and engine.
 /// Keep it with the asynchronous work. Drop it to abandon that preparation.
 #[derive(Debug)]
