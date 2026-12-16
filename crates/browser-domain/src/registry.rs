@@ -3,7 +3,10 @@ use super::{BrowserState, TabId, WindowId};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 id_type!(ViewId);
@@ -31,6 +34,7 @@ pub struct EngineEpoch(RegistryId, u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     owner: RegistryId,
+    window: WindowId,
     tab: TabId,
     view: ViewId,
     generation: u64,
@@ -70,6 +74,9 @@ pub struct Registry {
     owner: RegistryId,
     by_tab: HashMap<TabId, Binding>,
     by_view: HashMap<ViewId, Binding>,
+    // One current preparation per window. Dropping its token abandons the
+    // work without retaining a window, tab or host resource in the registry.
+    lazy: HashMap<WindowId, (TabId, Weak<()>)>,
     pending: HashMap<TabId, Navigation>,
     sequence: u64,
     epoch: u64,
@@ -98,7 +105,28 @@ impl Registry {
         self.by_tab.clear();
         self.by_view.clear();
         self.pending.clear();
+        self.lazy.clear();
         Ok(true)
+    }
+
+    pub(super) fn begin_lazy(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+    ) -> Result<Arc<()>, RegistryError> {
+        if self.for_tab(tab).is_some() {
+            return Err(RegistryError::Occupied);
+        }
+        self.lazy.retain(|_, (_, key)| key.strong_count() > 0);
+        let key = Arc::new(());
+        self.lazy.insert(window, (tab, Arc::downgrade(&key)));
+        Ok(key)
+    }
+
+    pub(super) fn is_current_lazy(&self, window: WindowId, key: &Arc<()>) -> bool {
+        self.lazy
+            .get(&window)
+            .is_some_and(|(_, current)| current.ptr_eq(&Arc::downgrade(key)))
     }
 
     pub fn bind(
@@ -117,12 +145,21 @@ impl Registry {
         }
         let binding = Binding {
             owner: self.owner,
+            window: owner,
             tab,
             view,
             generation: self.next()?,
         };
         self.by_tab.insert(tab, binding);
         self.by_view.insert(view, binding);
+        // Consume only on success, including an ordinary bind of this tab.
+        if self
+            .lazy
+            .get(&owner)
+            .is_some_and(|(requested, _)| *requested == tab)
+        {
+            self.lazy.remove(&owner);
+        }
         Ok(binding)
     }
     pub fn lookup(&self, view: ViewId) -> Option<Binding> {
@@ -175,6 +212,38 @@ impl Registry {
         self.pending.remove(&request.binding.tab);
         true
     }
+
+    /// After closing a window in the same model passed to [`Self::bind`],
+    /// retire its bindings and pending navigations in this registry only.
+    /// The host must call this for each affected registry and dispose of the
+    /// returned views itself. Results are ordered by tab ID.
+    ///
+    /// An open or unknown window returns [`RegistryError::Stale`] without
+    /// changes. A repeated close notification returns an empty list.
+    pub fn detach_closed_window(
+        &mut self,
+        state: &BrowserState,
+        window: WindowId,
+    ) -> Result<Vec<Binding>, RegistryError> {
+        if !state.retired_windows.contains(&window) {
+            return Err(RegistryError::Stale);
+        }
+
+        // Retained views may outlive the window's bounded closed-tab history.
+        // Use the owner captured at bind time, never a later tab-ID lookup.
+        let mut retired: Vec<_> = self
+            .by_tab
+            .values()
+            .filter(|binding| binding.window == window)
+            .copied()
+            .collect();
+        retired.sort_unstable_by_key(|binding| binding.tab);
+        for &binding in &retired {
+            self.detach(binding);
+        }
+        Ok(retired)
+    }
+
     pub fn detach(&mut self, binding: Binding) -> bool {
         if self.lookup(binding.view) != Some(binding) {
             return false;

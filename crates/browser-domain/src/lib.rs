@@ -81,6 +81,7 @@ pub struct BrowserWindow {
     profile_id: ProfileId,
     workspace_id: WorkspaceId,
     tabs: Vec<TabId>,
+    split: Option<split::Split>,
     mru: Vec<TabId>,
     closed: Vec<TabId>,
 }
@@ -134,9 +135,20 @@ impl BrowserWindow {
 pub struct Tab {
     id: TabId,
     window_id: WindowId,
+    // Address identity distinguishes two openings, not their replayable
+    // metadata. Cloning the state keeps existing openings intact.
+    opening: std::sync::Arc<()>,
 }
 
 impl Tab {
+    fn opened(id: TabId, window_id: WindowId) -> Self {
+        Self {
+            id,
+            window_id,
+            opening: std::sync::Arc::new(()),
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }
@@ -167,6 +179,12 @@ pub enum BrowserCommand {
     /// The allocated ID is returned in [`BrowserEvent::TabOpened`].
     CreateTab {
         window_id: WindowId,
+    },
+    /// Allocate an ID above every window previously opened in this state.
+    /// The new ID is returned in [`BrowserEvent::WindowOpened`].
+    CreateWindow {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
     },
     /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
@@ -228,6 +246,12 @@ pub enum BrowserCommand {
     ReportWindowFocus {
         window_id: WindowId,
         focused: bool,
+    },
+    /// Configure, swap or resize a two-tab split; None removes the layout.
+    /// This does not activate a tab or request native focus.
+    SetSplit {
+        window_id: WindowId,
+        split: Option<split::Split>,
     },
 }
 
@@ -300,6 +324,10 @@ pub enum BrowserEvent {
         window_id: WindowId,
         focused: bool,
     },
+    SplitSet {
+        window_id: WindowId,
+        split: Option<split::Split>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -308,6 +336,8 @@ pub enum BrowserError {
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
+    /// No larger automatic window ID is representable.
+    WindowIdExhausted,
     /// Automatic allocation cannot advance past the highest representable ID.
     TabIdExhausted,
     EmptyName,
@@ -334,6 +364,7 @@ pub struct BrowserState {
     // Host callbacks carry only WindowId. Retire closed IDs, but allow
     // previously unseen IDs in any order during session restoration.
     retired_windows: HashSet<WindowId>,
+    highest_window_id: Option<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -393,6 +424,22 @@ impl BrowserState {
                     .and_then(TabId::new)
                     .ok_or(BrowserError::TabIdExhausted)?;
                 BrowserEvent::TabOpened { id, window_id }
+            }
+            BrowserCommand::CreateWindow {
+                profile_id,
+                workspace_id,
+            } => {
+                let id = self
+                    .highest_window_id
+                    .map_or(0, WindowId::get)
+                    .checked_add(1)
+                    .and_then(WindowId::new)
+                    .ok_or(BrowserError::WindowIdExhausted)?;
+                BrowserEvent::WindowOpened {
+                    id,
+                    profile_id,
+                    workspace_id,
+                }
             }
             BrowserCommand::OpenWindow {
                 id,
@@ -458,6 +505,9 @@ impl BrowserState {
             },
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
+            }
+            BrowserCommand::SetSplit { window_id, split } => {
+                BrowserEvent::SplitSet { window_id, split }
             }
         };
         self.reduce(event.clone())?;
@@ -598,10 +648,14 @@ impl BrowserState {
                         profile_id,
                         workspace_id,
                         tabs: Vec::new(),
+                        split: None,
                         mru: vec![],
                         closed: vec![],
                     },
                 );
+                // Advance only after successful validation, including replay
+                // and explicit out-of-order opens during session restoration.
+                self.highest_window_id = self.highest_window_id.max(Some(id));
             }
             BrowserEvent::WindowClosed { window_id } => {
                 let window = self
@@ -635,7 +689,7 @@ impl BrowserState {
                 window.tabs.push(id);
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
-                self.tabs.insert(id, Tab { id, window_id });
+                self.tabs.insert(id, Tab::opened(id, window_id));
                 // Advance only after validation, including explicit opens and replay.
                 self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
@@ -648,6 +702,7 @@ impl BrowserState {
                 if tab.window_id != window_id {
                     return Err(BrowserError::TabNotInWindow);
                 }
+                window.collapse_split_on_close(tab_id);
                 self.tabs.remove(&tab_id);
                 window.tabs.retain(|t| *t != tab_id);
                 window.mru.retain(|t| *t != tab_id);
@@ -668,13 +723,7 @@ impl BrowserState {
                 window.closed.retain(|closed| *closed != tab_id);
                 window.tabs.push(tab_id);
                 window.mru.push(tab_id);
-                self.tabs.insert(
-                    tab_id,
-                    Tab {
-                        id: tab_id,
-                        window_id,
-                    },
-                );
+                self.tabs.insert(tab_id, Tab::opened(tab_id, window_id));
             }
             BrowserEvent::TabActivated { window_id, tab_id } => {
                 let window = self
@@ -712,6 +761,21 @@ impl BrowserState {
                     self.focused_window = None;
                 }
             }
+            BrowserEvent::SplitSet { window_id, split } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                if let Some(pair) = split {
+                    for id in pair.tabs() {
+                        let tab = self.tabs.get(&id).ok_or(BrowserError::TabNotFound)?;
+                        if tab.window_id != window_id {
+                            return Err(BrowserError::TabNotInWindow);
+                        }
+                    }
+                }
+                window.split = split;
+            }
         }
         Ok(())
     }
@@ -740,4 +804,5 @@ pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
 pub mod session;
+pub mod split;
 pub mod tab_cycle;

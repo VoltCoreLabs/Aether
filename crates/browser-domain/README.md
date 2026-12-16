@@ -35,10 +35,11 @@ assert_eq!(state, replay);
 
 ## От открытия вкладки до перезапуска движка
 
-Идентификаторы задаёт вызывающий код; ноль зарезервирован. Окно и его рабочее
-пространство должны принадлежать одному профилю. Для `bind` нужна открытая
-вкладка указанного окна. Сохраните возвращённую привязку и передавайте её
-в `navigate`, а для завершения используйте токен конкретного перехода.
+Для `OpenTab` укажите ID явно. Если ID ещё нет, отправьте `CreateTab`:
+выданный ID вернётся в событии `TabOpened`. Ноль зарезервирован.
+Окно и его рабочее пространство должны принадлежать одному профилю.
+Для `bind` нужна открытая вкладка указанного окна. Сохраните возвращённую
+привязку и передавайте её в `navigate`, а для завершения используйте токен конкретного перехода.
 Новый переход заменяет предыдущий только в этой вкладке.
 
 ```rust
@@ -92,5 +93,58 @@ assert_eq!(registry.lookup(view), None);
   освобождается, явно вызовите `detach`, как в примере. Если оно лишь скрыто
   для последующего восстановления, сохраните привязку. Для возврата вкладки
   передайте `RestoreClosedTab` с исходными `window_id` и `tab_id`.
+
+## Если выбор изменился во время восстановления
+
+`restore_profile_layout` восстанавливает только метаданные. Профиль и его
+рабочие пространства уже должны существовать, а открытых окон в этом
+профиле ещё не должно быть. Перед созданием представления движка проверьте
+`lazy_candidates`: снимок мог устареть, пока приложение обрабатывало ввод.
+
+В примере окно восстановлено с активной вкладкой A. Предварительный выбор
+по давности использования (MRU) показывает C, хотя рядом с A в панели стоит B.
+Пока жест не подтверждён, кандидатом остаётся A.
+
+```rust
+use browser_domain::{
+    BrowserCommand::{CreateProfile, CreateWorkspace, ReportWindowFocus},
+    BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    registry::Registry, session::WindowLayout, tab_cycle::TabCycle,
+};
+
+let mut state = BrowserState::default();
+let profile_id = ProfileId::new(1).unwrap();
+let workspace_id = WorkspaceId::new(1).unwrap();
+let window_id = WindowId::new(1).unwrap();
+state.dispatch(CreateProfile { id: profile_id, name: "Personal".into() }).unwrap();
+state.dispatch(CreateWorkspace { id: workspace_id, profile_id, name: "Work".into() }).unwrap();
+
+let [a, b, c, closed] = [1, 2, 3, 4].map(|n| TabId::new(n).unwrap());
+state.restore_profile_layout(profile_id, &[WindowLayout {
+    id: window_id, workspace_id,
+    tabs: vec![a, b, c], active_tab: Some(a), tab_recency: vec![a, c, b],
+    recently_closed: vec![closed],
+}]).unwrap();
+assert!(state.tab(closed).is_none());
+let captured = state.profile_layout(profile_id).unwrap();
+let registry = Registry::default();
+
+state.dispatch(ReportWindowFocus { window_id, focused: true }).unwrap();
+let mut cycle = TabCycle::start(&state).unwrap();
+assert_eq!(cycle.forward(), c);
+assert_eq!(captured.lazy_candidates(&state, &registry).next(), Some((window_id, a)));
+
+if let Some(command) = cycle.finish(&state) {
+    state.dispatch(command).unwrap();
+}
+assert_eq!(captured.lazy_candidates(&state, &registry).next(), None);
+let current = state.profile_layout(profile_id).unwrap();
+assert_eq!(current.lazy_candidates(&state, &registry).next(), Some((window_id, c)));
+```
+
+Старый снимок отбрасывает A, но сам не подставляет C. Для нового выбора
+нужен актуальный снимок. Кандидат не резервирует вкладку: повторите проверку
+после асинхронного ожидания. При отмене жеста или потере фокуса отбросьте
+`TabCycle`, не вызывая `finish`.
 
 Проверка примеров из корня проекта: `cargo test --locked -p browser-domain --doc`.

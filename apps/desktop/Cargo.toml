@@ -16,6 +16,15 @@ browser-domain = { version = "=0.1.0-dev", path = "../../crates/browser-domain" 
 gpui = { version = "=0.3.0", optional = true }
 gpui_platform = { version = "=0.3.0", optional = true, default-features = false, features = ["font-kit", "wayland", "x11"] }
 
+[dev-dependencies]
+async-channel = "2.5"
+render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
+
+# The test re-enters its own executable as a local --stream child.
+[[test]]
+name = "engine_session_exit"
+harness = false
+
 [features]
 default = ["native-ui"]
 native-ui = ["dep:ashpd", "dep:async-channel", "dep:futures-util", "dep:image", "dep:render-bridge", "dep:gpui", "dep:gpui_platform"]
