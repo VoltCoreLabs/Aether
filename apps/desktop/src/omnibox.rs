@@ -1,4 +1,5 @@
-//! Parse submitted text only. No network requests or remote suggestions.
+//! Edit and parse address text locally. No network requests or remote suggestions.
+use std::ops::Range;
 use url::Url;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -15,11 +16,108 @@ pub enum Error {
     Unsupported,
 }
 
-/// The value shared by the address field, accessibility tree and submission.
-/// Only an untouched or cleared draft falls back to the current address.
-/// Keep whitespace and invalid drafts intact for validation by `parse`.
-pub fn field_value<'a>(current: &'a str, draft: &'a str) -> &'a str {
-    if draft.is_empty() { current } else { draft }
+/// Navigation and deletion within the single-line address field.
+#[derive(Clone, Copy)]
+pub enum EditKey {
+    Left,
+    Right,
+    Home,
+    End,
+    Backspace,
+    Delete,
+}
+
+#[derive(Default)]
+enum Caret {
+    #[default]
+    End,
+    At(usize),
+    All,
+}
+
+/// Unsubmitted UI text, separate from the address last confirmed by Servo.
+/// A present, empty draft is still an edit, not an instruction to reload.
+#[derive(Default)]
+pub struct Editor {
+    draft: Option<String>,
+    caret: Caret,
+}
+
+impl Editor {
+    pub fn value<'a>(&'a self, confirmed: &'a str) -> &'a str {
+        self.draft.as_deref().unwrap_or(confirmed)
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn select_all(&mut self) {
+        self.caret = Caret::All;
+    }
+
+    pub fn selection(&self, confirmed: &str) -> Range<usize> {
+        let text = self.value(confirmed);
+        match self.caret {
+            Caret::End => text.len()..text.len(),
+            Caret::At(byte) => {
+                let byte = text.floor_char_boundary(byte.min(text.len()));
+                byte..byte
+            }
+            Caret::All => 0..text.len(),
+        }
+    }
+
+    pub fn insert(&mut self, confirmed: &str, text: &str) {
+        if !text.is_empty() && !text.chars().any(char::is_control) {
+            self.replace(confirmed, self.selection(confirmed), text);
+        }
+    }
+
+    pub fn edit(&mut self, confirmed: &str, key: EditKey) {
+        let selection = self.selection(confirmed);
+        let text = self.value(confirmed);
+        // Offsets always land between UTF-8 scalar values.
+        let previous = || {
+            text[..selection.start]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(byte, _)| byte)
+        };
+        let next = || {
+            selection.end
+                + text[selection.end..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8)
+        };
+        self.caret = match key {
+            EditKey::Left if !selection.is_empty() => Caret::At(selection.start),
+            EditKey::Right if !selection.is_empty() => Caret::At(selection.end),
+            EditKey::Left => Caret::At(previous()),
+            EditKey::Right => Caret::At(next()),
+            EditKey::Home => Caret::At(0),
+            EditKey::End => Caret::End,
+            EditKey::Backspace | EditKey::Delete => {
+                let removed = match (selection.is_empty(), key) {
+                    (true, EditKey::Backspace) => previous()..selection.end,
+                    (true, _) => selection.start..next(),
+                    (false, _) => selection,
+                };
+                if !removed.is_empty() {
+                    self.replace(confirmed, removed, "");
+                }
+                return;
+            }
+        };
+    }
+
+    fn replace(&mut self, confirmed: &str, range: Range<usize>, text: &str) {
+        self.caret = Caret::At(range.start + text.len());
+        self.draft
+            .get_or_insert_with(|| confirmed.to_owned())
+            .replace_range(range, text);
+    }
 }
 
 fn valid_authority(url: &Url) -> bool {
@@ -99,30 +197,84 @@ pub fn parse(input: &str) -> Result<Intent, Error> {
 mod tests {
     use super::*;
 
+    use EditKey::*;
+
     #[test]
     fn submitting_an_unedited_field_uses_its_visible_url() {
         let current = "http://127.0.0.1:8000/about";
+        let editor = Editor::default();
         assert_eq!(
-            parse(field_value(current, "")),
+            parse(editor.value(current)),
             Ok(Intent::Navigate(Url::parse(current).unwrap()))
         );
-        assert_eq!(parse(field_value("", "")), Err(Error::Empty));
+        assert_eq!(parse(editor.value("")), Err(Error::Empty));
     }
 
     #[test]
-    fn a_draft_never_silently_submits_the_current_page() {
+    fn explicit_empty_draft_never_submits_the_confirmed_url() {
         let current = "http://127.0.0.1:8000/";
-        let other = "http://127.0.0.1:8000/about";
-        assert_eq!(field_value(current, other), other);
-        assert_eq!(parse(field_value(current, "  ")), Err(Error::Empty));
-        assert_eq!(parse(field_value(current, "/")), Err(Error::Invalid));
-        assert_eq!(
-            parse(field_value(current, "data:text,hello")),
-            Err(Error::Unsupported)
-        );
+        let mut editor = Editor::default();
+        editor.select_all();
+        assert_eq!(editor.selection(current), 0..current.len());
+        editor.edit(current, Delete);
+        assert_eq!(editor.value(current), "");
+        assert_eq!(parse(editor.value(current)), Err(Error::Empty));
+        for (text, error) in [
+            ("  ", Error::Empty),
+            ("/", Error::Invalid),
+            ("data:text,hello", Error::Unsupported),
+        ] {
+            editor.select_all();
+            editor.insert(current, text);
+            assert_eq!(editor.value(current), text);
+            assert_eq!(parse(editor.value(current)), Err(error));
+        }
+        editor.select_all();
+        editor.insert(current, "чай");
         assert!(matches!(
-            parse(field_value(current, "чай")),
+            parse(editor.value(current)),
             Ok(Intent::Search(_))
         ));
+        editor.cancel();
+        assert_eq!(editor.value(current), current);
+    }
+
+    #[test]
+    fn edits_at_the_caret_across_unicode_boundaries() {
+        let current = "а🦊б";
+        let mut editor = Editor::default();
+        editor.edit(current, Left);
+        assert_eq!(editor.selection(current), 6..6);
+        editor.edit(current, Backspace);
+        assert_eq!(editor.value(current), "аб");
+        assert_eq!(editor.selection(current), 2..2);
+        editor.insert(current, "é");
+        editor.edit(current, Delete);
+        assert_eq!(editor.value(current), "аé");
+        editor.edit(current, Home);
+        editor.edit(current, Right);
+        editor.insert(current, "日");
+        assert_eq!(editor.value(current), "а日é");
+        editor.edit(current, End);
+        editor.insert(current, "/");
+        assert_eq!(editor.value(current), "а日é/");
+        editor.insert(current, "\n");
+        assert_eq!(editor.value(current), "а日é/");
+    }
+
+    #[test]
+    fn arrows_collapse_selection_and_deletion_at_edges_is_a_noop() {
+        let current = "а";
+        let mut editor = Editor::default();
+        editor.edit(current, Delete);
+        assert_eq!(editor.value(current), current);
+        editor.select_all();
+        editor.edit(current, Left);
+        assert_eq!(editor.selection(current), 0..0);
+        editor.edit(current, Backspace);
+        assert_eq!(editor.value(current), current);
+        editor.select_all();
+        editor.edit(current, Right);
+        assert_eq!(editor.selection(current), 2..2);
     }
 }
