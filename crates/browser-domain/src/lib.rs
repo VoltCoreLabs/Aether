@@ -145,6 +145,11 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Record native window focus, not a request to bring the window forward.
+    ReportWindowFocus {
+        window_id: WindowId,
+        focused: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -179,6 +184,11 @@ pub enum BrowserEvent {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Repeated reports and late blur notifications are replayable.
+    WindowFocusReported {
+        window_id: WindowId,
+        focused: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,9 +213,15 @@ pub struct BrowserState {
     workspaces: HashMap<WorkspaceId, Workspace>,
     windows: HashMap<WindowId, BrowserWindow>,
     tabs: HashMap<TabId, Tab>,
+    focused_window: Option<WindowId>,
 }
 
 impl BrowserState {
+    /// The window reported as focused by the host, independent of tab selection.
+    pub fn focused_window(&self) -> Option<WindowId> {
+        self.focused_window
+    }
+
     pub fn profile(&self, id: ProfileId) -> Option<&Profile> {
         self.profiles.get(&id)
     }
@@ -256,6 +272,9 @@ impl BrowserState {
             }
             BrowserCommand::ActivateTab { window_id, tab_id } => {
                 BrowserEvent::TabActivated { window_id, tab_id }
+            }
+            BrowserCommand::ReportWindowFocus { window_id, focused } => {
+                BrowserEvent::WindowFocusReported { window_id, focused }
             }
         };
         self.reduce(event.clone())?;
@@ -383,6 +402,17 @@ impl BrowserState {
                 }
                 window.mru.retain(|t| *t != tab_id);
                 window.mru.push(tab_id);
+            }
+            BrowserEvent::WindowFocusReported { window_id, focused } => {
+                if !self.windows.contains_key(&window_id) {
+                    return Err(BrowserError::WindowNotFound);
+                }
+                if focused {
+                    self.focused_window = Some(window_id);
+                } else if self.focused_window == Some(window_id) {
+                    // Another window may have gained focus before this blur arrived.
+                    self.focused_window = None;
+                }
             }
         }
         Ok(())
