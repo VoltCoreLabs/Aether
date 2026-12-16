@@ -1575,6 +1575,25 @@ callback вызывает `Window::remove_window`, `on_window_closed` фикси
   отключение движка и повторное открытие в живом окне. IPC и перезапуск
   процесса в этой задаче не менялись.
 
+## 2026-12-16 · P02.6 · IN_PROGRESS — p99 для readback
+
+В `apps/engine-host/examples/readback.rs` добавлен необязательный
+[`--p99`](readback.md). Без флага
+по-прежнему восемь полей CSV. Каждая серия сортируется один раз.
+
+- Windows x64, Rust 1.99.1: `cargo test --locked --example readback` (5/5),
+  `cargo build --locked --example readback`, fmt и `check-deps.sh` прошли.
+  Для сборки использовалась проверенная libclang 23.1.5; после ошибки
+  загрузки EGL в PATH процесса добавлен каталог сборки mozangle с
+  `libEGL.dll` и `libGLESv2.dll`.
+- Проверены оба формата через `cargo run --locked --example readback --`
+  с `--quick` и `--p99 --quick`. Во втором запуске (dev, штатный контекст,
+  720p) p50/p95/p99 в мкс: чтение 6 399 / 8 179 / 8 445, синтетический
+  клик до CPU-кадра 30 752 / 32 645 / 34 176. При 20/30 измерениях p99
+  равен максимуму. Не измерялись GPUI и показ на экране.
+- Linux и release в этой проверке не запускались. Следующий шаг —
+  повторные release-серии на опорных машинах.
+
 ## P02.1 · DONE · базовый замер CPU readback
 
 Windows x64: 20 кадров в каждом размере 720p/1080p/QHD, p50/p95 и
