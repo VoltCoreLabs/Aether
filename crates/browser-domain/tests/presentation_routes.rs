@@ -188,3 +188,44 @@ fn a_deactivated_presentation_does_not_accept_frames_until_a_new_activation() {
     assert!(!presentation.accept(&registry, &queued));
     assert!(presentation.accept(&registry, &capture(&after, 1)));
 }
+
+#[test]
+fn view_reuse_after_close_rejects_late_frames_across_activation() {
+    let Scenario {
+        mut state,
+        window,
+        mut registry,
+        a,
+        b,
+    } = two_tabs();
+    let mut presentation = Presentation::default();
+    let loading = registry.navigate(b).unwrap();
+    let showing = presentation.activate(&registry, b).unwrap();
+    let queued = capture(&showing, 9);
+
+    state
+        .dispatch(BrowserCommand::CloseTab {
+            window_id: window,
+            tab_id: b.tab(),
+        })
+        .unwrap();
+    assert!(registry.detach(b));
+    assert_eq!(state.window(window).unwrap().active_tab(), Some(a.tab()));
+
+    state
+        .dispatch(BrowserCommand::CreateTab { window_id: window })
+        .unwrap();
+    let new_tab = state.window(window).unwrap().active_tab().unwrap();
+    assert_ne!(new_tab, b.tab());
+    let replacement = registry.bind(&state, window, new_tab, b.view()).unwrap();
+    let new_load = registry.navigate(replacement).unwrap();
+
+    // The presenter still holds the old activation while the view already
+    // belongs to another tab. Checking only the view ID would accept this frame.
+    assert!(!presentation.accept(&registry, &queued));
+    let active = presentation.activate(&registry, replacement).unwrap();
+    assert!(!registry.complete(loading));
+    assert!(!presentation.accept(&registry, &queued));
+    assert!(presentation.accept(&registry, &capture(&active, 1)));
+    assert!(registry.complete(new_load));
+}
