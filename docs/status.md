@@ -1059,6 +1059,29 @@ F11 в Linux и Windows, а на macOS Control+Command+F, переключают
 
 build.rs создаёт ICO из исходного PNG. В EXE проверены RT_ICON, RT_GROUP_ICON и семь размеров 16–256, Windows извлекла значок 32×32. Добавлена проверка в CI. fmt, clippy, build, test обоих workspace прошли.
 
+## 2026-12-16 · P04.5 · IN_PROGRESS — версии на локальной странице «О проекте»
+
+На `/about` показана версия компонента движка (`aether-engine-host`),
+не версия запущенного приложения. Cargo задаёт её при сборке host.
+Строка Servo берётся только из точной числовой версии прямой зависимости
+`engine-servo`. Если формат объявления изменится, строка скроется;
+тест сверяет её с единственной записью Servo в lock-файле движка.
+Путь запроса не попадает в разметку. Данные ПК и внешние ресурсы не нужны.
+
+- Windows x64, Rust 1.99.1: до изменения тест ответа `/about` не нашёл
+  версию. После правки в запуске `rustc --test` прошли 12/12 тестов
+  модулей `local_pages` и `page_server`, включая проверку CSP. Пройдены
+  `clippy-driver -D warnings` для этих модулей, fmt движка и check-deps.
+- Для проверки `--stream` локальные библиотеки проекта и host собраны
+  напрямую rustc с готовыми внешними библиотеками Servo 0.9.0. Пройдены
+  `scripts/dev/webview-smoke.py --error-history` и проверка HTTP-ответа.
+  Кадры Servo после переразметки:
+  [Light](screenshots/p04.5-about-engine-light.png),
+  [Dark Lavender](screenshots/p04.5-about-engine-lavender.png),
+  [320 px](screenshots/p04.5-about-engine-narrow.png).
+- Полная пересборка Cargo и Linux локально не проверены. Экран диагностики
+  и версия приложения остаются открыты.
+
 ## 2026-12-16 · P08.4 · IN_PROGRESS — ресурсы встроенных страниц
 
 Встроенные HTML /, /about и 404 возвращают фиксированный CSP с

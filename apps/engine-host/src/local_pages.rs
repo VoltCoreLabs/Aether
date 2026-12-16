@@ -1,6 +1,7 @@
 //! Built-in, trusted local documents. Request paths select a document but are
 //! never interpolated into its contents.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 const ICON: &[u8] = include_bytes!("../../desktop/data/icons/hicolor/128x128/apps/Aether.png");
@@ -18,7 +19,7 @@ const HTML_CSP_HEADER: &str = concat!(
 struct Page {
     status: &'static str,
     title: &'static str,
-    body: &'static str,
+    body: Cow<'static, str>,
 }
 
 impl Page {
@@ -66,22 +67,44 @@ pub(crate) fn respond(out: &mut impl Write, path: &str, theme: Option<&str>) -> 
     out.write_all(body)
 }
 
+// Only expose the exact numeric pin of engine-servo's direct dependency.
+// A different dependency declaration needs a new, verified source first.
+fn servo_pin(manifest: &str) -> Option<&str> {
+    let version = manifest
+        .lines()
+        .skip_while(|line| *line != "[dependencies]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.strip_prefix("servo = \"=")?.strip_suffix('"'))?;
+    let mut parts = version.split('.');
+    (parts.clone().count() == 3
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then_some(version)
+}
+
 fn page_for(path: &str) -> Page {
     match path {
         "/" => Page {
             status: "200 OK",
             title: "Aether",
-            body: include_str!("pages/start.html"),
+            body: include_str!("pages/start.html").into(),
         },
         "/about" => Page {
             status: "200 OK",
             title: "О проекте — Aether",
-            body: include_str!("pages/about.html"),
+            body: format!(
+                include_str!("pages/about.html"),
+                host = env!("CARGO_PKG_VERSION"),
+                servo = servo_pin(include_str!("../crates/engine-servo/Cargo.toml"))
+                    .map(|version| format!("<p>Servo: <strong>{version}</strong></p>"))
+                    .unwrap_or_default(),
+            )
+            .into(),
         },
         _ => Page {
             status: "404 Not Found",
             title: "Страница не найдена",
-            body: include_str!("pages/not_found.html"),
+            body: include_str!("pages/not_found.html").into(),
         },
     }
 }
@@ -200,6 +223,47 @@ mod tests {
         response.clear();
         respond(&mut response, "/other.png", None).unwrap();
         assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html"));
+    }
+
+    #[test]
+    fn only_a_direct_exact_numeric_pin_can_enter_the_document() {
+        for pin in ["1.2.3", "^1", "=1.2", "=1..3", "=1.2.3<em>"] {
+            let manifest = format!("[dependencies]\nservo = \"{pin}\"");
+            assert_eq!(servo_pin(&manifest), None);
+        }
+        let dev_only = "[dependencies]\n[dev-dependencies]\nservo = \"=1.2.3\"";
+        assert_eq!(servo_pin(dev_only), None);
+    }
+
+    #[test]
+    fn only_about_reports_the_host_build_and_locked_servo() {
+        let host = format!(">{}</strong>", env!("CARGO_PKG_VERSION"));
+        let mut locked = include_str!("../Cargo.lock")
+            .split("[[package]]")
+            .filter_map(|package| {
+                let mut lines = package.trim().lines();
+                if lines.next()? != "name = \"servo\"" {
+                    return None;
+                }
+                lines
+                    .next()?
+                    .strip_prefix("version = \"")?
+                    .strip_suffix('"')
+            });
+        let servo = format!("Servo: <strong>{}</strong>", locked.next().unwrap());
+        assert_eq!(locked.next(), None);
+
+        for path in ["/about", "/", "/about?theme=custom", "/missing"] {
+            let mut response = Vec::new();
+            respond(&mut response, path, Some("dark")).unwrap();
+            let html = std::str::from_utf8(&response).unwrap();
+            let about = path == "/about";
+            assert_eq!(html.contains("Версия компонента движка:"), about, "{path}");
+            assert_eq!(html.contains(&host), about, "{path}");
+            assert_eq!(html.contains(&servo), about, "{path}");
+            assert!(!html.contains("Версия браузера"));
+            assert!(!html.contains("theme=custom"));
+        }
     }
 
     #[test]
