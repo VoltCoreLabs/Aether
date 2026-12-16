@@ -96,3 +96,15 @@ jobs:
           xvfb-run -a cargo run --locked --example fixture
           xvfb-run -a cargo run --locked --example resize
           xvfb-run -a cargo run --locked -p engine-servo --example multi_view
+      - name: Verify live local Servo surfaces and slot selection
+        if: runner.os == 'Linux'
+        working-directory: apps/engine-host
+        timeout-minutes: 12
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          git rev-parse HEAD
+          xvfb-run -a cargo test --locked -p engine-servo --features local-views \
+            --test local_view_split --test local_view_history --test local_view_open_peer \
+            -- --test-threads=1
