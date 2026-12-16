@@ -21,6 +21,14 @@ cargo test --locked --workspace --all-features
 (
     cd apps/engine-host
     check_host
-    cargo build --locked --example fixture --example resize
-    cargo test --locked
+    engine_cargo() {
+        if [[ "$expected" == x86_64-pc-windows-msvc ]]; then
+            # Keep Git Bash from converting cmd switches into filesystem paths.
+            MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' "$@"
+        else
+            cargo "$@"
+        fi
+    }
+    engine_cargo build --locked --example fixture --example resize
+    engine_cargo test --locked
 )

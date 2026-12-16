@@ -16,6 +16,11 @@ render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
 browser-engine = { version = "=0.1.0-dev", path = "crates/browser-engine" }
 url = "2.5.9"
 
+# Windows test runners have no hardware WGL/DX interop. Use Servo's own
+# ANGLE/WARP software adapter for dev targets only; normal host builds keep WGL.
+[target.'cfg(windows)'.dev-dependencies]
+servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
+
 [patch.crates-io]
 webdriver = { path = "compat/webdriver" }
 rusqlite = { path = "compat/rusqlite" }

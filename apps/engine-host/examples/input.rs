@@ -59,7 +59,20 @@ field.onfocus=()=>document.title="focused";
 field.oninput=()=>document.title="typed "+field.value;
 onwheel=e=>document.title="Wheel: "+e.deltaY;
 onscroll=()=>{if(scrollY>0)document.title="scrolled";};
-requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
+if(location.pathname==="/navigation"){
+  let lastZoom;
+  function observeZoom(){
+    const zoom=Math.round(window.devicePixelRatio*100);
+    if(zoom!==lastZoom){
+      document.title="zoom "+zoom;
+      lastZoom=zoom;
+    }
+    requestAnimationFrame(observeZoom);
+  }
+  requestAnimationFrame(observeZoom);
+}else{
+  requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
+}
 </script>"##;
         for mut stream in listener.incoming().flatten() {
             let mut request = [0; 4096];
@@ -95,6 +108,10 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     engine.pointer(20., 100., 1., Action::Wheel(-50.));
     until(&mut engine, "scrolled");
     engine.hide();
+    // Stale input queued behind Hide must not reach the retained DOM.
+    engine.focus(true);
+    engine.text("x");
+    engine.pointer(20., 100., 1., Action::Wheel(-50.));
     engine.show();
     engine.text("b");
     until(&mut engine, "typed ab");
@@ -113,6 +130,11 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>document.title="ready"));
     assert!(engine.navigate(url::Url::parse(&target).unwrap()));
     until_url(&mut engine, &target);
     println!("local navigation completed; remote navigation rejected");
+    until(&mut engine, "zoom 100");
+    assert!(engine.set_page_zoom(150));
+    until(&mut engine, "zoom 150");
+    assert!(engine.set_page_zoom(100));
+    until(&mut engine, "zoom 100");
     engine.focus(false);
     engine.shutdown();
 }

@@ -1,6 +1,8 @@
 use std::io::{self, Read};
 
 const MAX_NAVIGATION_BYTES: usize = 2048;
+pub const MIN_PAGE_ZOOM: u16 = 50;
+pub const MAX_PAGE_ZOOM: u16 = 300;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Control {
@@ -13,6 +15,7 @@ pub enum Control {
     Back,
     Forward,
     Reload,
+    PageZoom(u16),
     Navigate(String),
     Hide,
     Show,
@@ -52,6 +55,13 @@ impl Control {
             Self::Back => b[0] = b'b',
             Self::Forward => b[0] = b'f',
             Self::Reload => b[0] = b'l',
+            Self::PageZoom(percent) => {
+                if !(MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(percent) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                b[0] = b'Z';
+                b[1..3].copy_from_slice(&percent.to_le_bytes());
+            }
             Self::Hide => b[0] = b'h',
             Self::Show => b[0] = b's',
             Self::Resize(width, height, scale) => {
@@ -120,6 +130,12 @@ impl Control {
             b'b' => Some(Self::Back),
             b'f' => Some(Self::Forward),
             b'l' => Some(Self::Reload),
+            b'Z' => {
+                let percent = u16::from_le_bytes([b[1], b[2]]);
+                ((MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent)
+                    && b[3..].iter().all(|&byte| byte == 0))
+                .then_some(Self::PageZoom(percent))
+            }
             b'h' => Some(Self::Hide),
             b's' => Some(Self::Show),
             _ => None,
@@ -204,6 +220,22 @@ mod tests {
                 Control::decode(control.encode().unwrap().try_into().unwrap()),
                 Some(control)
             );
+        }
+    }
+
+    #[test]
+    fn page_zoom_round_trips_and_rejects_out_of_range_percentages() {
+        for percent in [50, 100, 150, 300] {
+            let cmd = Control::PageZoom(percent);
+            let mut reader = Cursor::new(cmd.encode().unwrap());
+            assert_eq!(Control::read(&mut reader).unwrap(), Some(cmd));
+        }
+        for percent in [0_u16, 49, 301, u16::MAX] {
+            assert!(Control::PageZoom(percent).encode().is_err());
+            let mut frame = [0; 13];
+            frame[0] = b'Z';
+            frame[1..3].copy_from_slice(&percent.to_le_bytes());
+            assert_eq!(Control::decode(frame), None);
         }
     }
 

@@ -4,6 +4,7 @@ mod toolbar;
 mod viewport;
 use aether::omnibox::{self, Intent};
 use aether::theme::Theme;
+use browser_domain::registry::{Binding, EngineEpoch, Registry, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -11,7 +12,10 @@ use gpui::{
 use viewport::Viewport;
 
 use gpui::{FocusHandle, Pixels, Point};
-use render_bridge::{Packet, control::Control};
+use render_bridge::{
+    Packet,
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+};
 use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
@@ -47,8 +51,11 @@ struct StartPage {
     title_changed: bool,
     viewport: Viewport,
     loading: bool,
+    requested_zoom: u16,
+    page_zoom: u16,
     tab: TabId,
     browser: BrowserState,
+    registry: Registry,
     window_id: WindowId,
     closed: bool,
     use_inter: bool,
@@ -78,6 +85,29 @@ fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
         && key.key.eq_ignore_ascii_case("l")
 }
 
+fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
+    let mods = key.modifiers;
+    if !(mods.control ^ mods.platform) || mods.alt {
+        return None;
+    }
+    match key.key.as_str() {
+        "=" | "+" | "equal" | "plus" => Some(10),
+        "-" | "minus" if !mods.shift => Some(-10),
+        "0" if !mods.shift => Some(0),
+        _ => None,
+    }
+}
+
+fn next_zoom_percent(current: u16, step: i16) -> u16 {
+    if step == 0 {
+        100
+    } else {
+        current
+            .saturating_add_signed(step)
+            .clamp(MIN_PAGE_ZOOM, MAX_PAGE_ZOOM)
+    }
+}
+
 impl Render for StartPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.title_changed {
@@ -103,6 +133,19 @@ impl Render for StartPage {
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
+                } else if let Some(step) = page_zoom_step(&event.keystroke) {
+                    if !this.closed && this.frame.is_some() {
+                        let percent = next_zoom_percent(this.requested_zoom, step);
+                        if percent != this.requested_zoom
+                            && this
+                                .input
+                                .as_ref()
+                                .is_some_and(|tx| tx.try_send(Control::PageZoom(percent)).is_ok())
+                        {
+                            this.requested_zoom = percent;
+                        }
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -135,11 +178,7 @@ impl Render for StartPage {
                             .id("address")
                             .role(gpui::Role::TextInput)
                             .aria_label("Адресная строка")
-                            .aria_value(if self.address_input.is_empty() {
-                                self.address.clone()
-                            } else {
-                                self.address_input.clone()
-                            })
+                            .aria_value(self.address_value().to_owned())
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -200,15 +239,23 @@ impl Render for StartPage {
                                 field.child(toolbar::loading_indicator(colors))
                             })
                             .child(div().flex_1().min_w_0().truncate().child(
-                                if !self.address_input.is_empty() {
-                                    self.address_input.clone()
-                                } else if self.address.is_empty() {
-                                    "Введите адрес или поисковый запрос".into()
-                                } else {
-                                    self.address.clone()
+                                match self.address_value() {
+                                    "" => "Введите адрес".to_owned(),
+                                    value => value.to_owned(),
                                 },
                             )),
                     )
+                    .when(!self.closed && self.page_zoom != 100, |row| {
+                        row.child(
+                            div()
+                                .id("page-zoom")
+                                .role(gpui::Role::Status)
+                                .aria_label(format!("Масштаб страницы {}%", self.page_zoom))
+                                .text_color(rgb(colors.secondary))
+                                .text_size(px(12.))
+                                .child(format!("{}%", self.page_zoom)),
+                        )
+                    })
                     .child(
                         if self.closed {
                             Action::Restore
@@ -407,13 +454,22 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
 }
 
 impl StartPage {
+    fn address_value(&self) -> &str {
+        omnibox::field_value(&self.address, &self.address_input)
+    }
+
     fn send(&self, c: Control) {
         if let Some(tx) = &self.input {
             let _ = tx.try_send(c);
         }
     }
     fn submit_address(&mut self, cx: &mut Context<Self>) {
-        match omnibox::parse(&self.address_input) {
+        if self.closed {
+            self.status = "Сначала восстановите закрытую вкладку".into();
+            cx.notify();
+            return;
+        }
+        match omnibox::parse(self.address_value()) {
             Ok(Intent::Navigate(url)) => {
                 let same_origin = self
                     .local_origin
@@ -431,7 +487,14 @@ impl StartPage {
             Ok(Intent::Search(_)) => {
                 self.status = "Поиск отключён до проверки изоляции".into();
             }
-            Err(error) => self.status = format!("Некорректный адрес: {error:?}"),
+            Err(error) => {
+                self.status = match error {
+                    omnibox::Error::Empty => "Введите адрес страницы",
+                    omnibox::Error::Invalid => "Проверьте адрес и повторите попытку",
+                    omnibox::Error::Unsupported => "Этот тип адреса не поддерживается",
+                }
+                .into();
+            }
         }
         cx.notify();
     }
@@ -473,14 +536,7 @@ impl StartPage {
         }
     }
 
-    fn new(
-        tab: TabId,
-        engine_host: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-            .detach();
+    fn initial_browser(tab: TabId) -> (BrowserState, WindowId) {
         let profile_id = ProfileId::new(1).expect("nonzero profile ID");
         let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
         let window_id = WindowId::new(1).expect("nonzero window ID");
@@ -508,6 +564,20 @@ impl StartPage {
         browser
             .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
             .expect("open initial tab");
+        (browser, window_id)
+    }
+
+    fn new(
+        tab: TabId,
+        engine_host: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        let (browser, window_id) = Self::initial_browser(tab);
+        let mut registry = Registry::default();
+        let route = StreamRoute::attach(&mut registry, &browser, window_id, tab);
         let mut page = Self {
             tab,
             frame: None,
@@ -526,7 +596,10 @@ impl StartPage {
             title_changed: true,
             viewport: Viewport::from_preference(std::env::var("AETHER_VIEWPORT").ok().as_deref()),
             loading: false,
+            requested_zoom: 100,
+            page_zoom: 100,
             browser,
+            registry,
             window_id,
             closed: false,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
@@ -585,8 +658,11 @@ impl StartPage {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
                     .await;
-                if this
+                if !this
                     .update(cx, |this, cx| {
+                        if !route.current(&this.registry, this.tab) {
+                            return false;
+                        }
                         match packet {
                             Packet::Event(s) => {
                                 if let Some(value) = s.strip_prefix("AETHER_URL=") {
@@ -604,6 +680,12 @@ impl StartPage {
                                     this.loading = load != "Complete";
                                     if this.loading && !this.closed {
                                         this.status.clear();
+                                    }
+                                } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
+                                    if let Ok(percent) = value.parse::<u16>()
+                                        && (MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent)
+                                    {
+                                        this.page_zoom = percent;
                                     }
                                 } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
                                     this.loading = false;
@@ -634,20 +716,76 @@ impl StartPage {
                             }
                         }
                         cx.notify();
+                        true
                     })
-                    .is_err()
+                    .unwrap_or(false)
                 {
                     return;
                 }
             }
             let _ = this.update(cx, |this, cx| {
+                if !route.retire(&mut this.registry, this.tab) {
+                    return;
+                }
+                this.input = None;
+                this.local_origin = None;
+                this.address.clear();
+                this.page_title.clear();
                 this.loading = false;
+                this.cursor = gpui::CursorStyle::Arrow;
+                this.bounds.set(Bounds::default());
+                this.last_size.set((0, 0, 0));
+                this.scale.set(1.);
+                if let Some(frame) = this.frame.take() {
+                    cx.drop_image(frame, None);
+                }
                 this.status = "Нет связи с Servo".into();
                 cx.notify();
             });
         })
         .detach();
         page
+    }
+}
+
+/// AE01 carries a single WebView per child stream. The desktop, not the
+/// incoming packet, owns the route. A retained hidden tab keeps its binding.
+#[derive(Clone, Copy)]
+struct StreamRoute {
+    binding: Binding,
+    epoch: EngineEpoch,
+}
+
+impl StreamRoute {
+    fn attach(
+        registry: &mut Registry,
+        browser: &BrowserState,
+        window: WindowId,
+        tab: TabId,
+    ) -> Self {
+        let view = ViewId::new(1).expect("single AE01 view");
+        Self {
+            binding: registry
+                .bind(browser, window, tab, view)
+                .expect("initial tab belongs to this window"),
+            epoch: registry.engine_epoch(),
+        }
+    }
+
+    fn current(self, registry: &Registry, tab: TabId) -> bool {
+        registry.engine_epoch() == self.epoch
+            && self.binding.tab() == tab
+            && registry.lookup(self.binding.view()) == Some(self.binding)
+    }
+
+    fn retire(self, registry: &mut Registry, tab: TabId) -> bool {
+        if !self.current(registry, tab) {
+            return false;
+        }
+        // Fail closed on sequence exhaustion: this stream has exactly one view.
+        registry
+            .invalidate_engine(self.epoch)
+            .unwrap_or_else(|_| registry.detach(self.binding))
     }
 }
 
@@ -698,6 +836,38 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
 }
 
 #[cfg(test)]
+mod stream_route_tests {
+    use super::*;
+
+    #[test]
+    fn old_stream_and_wrong_tab_cannot_retire_a_live_binding() {
+        let tab = TabId::new(1).unwrap();
+        let other = TabId::new(2).unwrap();
+        let (browser, owner) = StartPage::initial_browser(tab);
+        let mut registry = Registry::default();
+        let initial = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert!(initial.current(&registry, tab));
+        assert!(!initial.current(&registry, other));
+        assert!(!initial.retire(&mut registry, other));
+
+        // Reusing a view ID within one engine changes the binding generation.
+        assert!(registry.detach(initial.binding));
+        let next = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert_eq!(next.epoch, initial.epoch);
+        assert!(!initial.current(&registry, tab));
+        assert!(!initial.retire(&mut registry, tab));
+        let pending = registry.navigate(next.binding).unwrap();
+        assert!(next.retire(&mut registry, tab));
+
+        let replacement = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert_ne!(replacement.epoch, next.epoch);
+        assert!(!next.retire(&mut registry, tab));
+        assert!(!registry.complete(pending));
+        assert!(replacement.current(&registry, tab));
+    }
+}
+
+#[cfg(test)]
 mod navigation_tests {
     use super::*;
 
@@ -719,6 +889,51 @@ mod navigation_tests {
                 "accepted {denied}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod page_zoom_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_shortcuts_require_control_or_command_without_altgr() {
+        for (key, step) in [
+            ("ctrl-=", 10),
+            ("ctrl-shift-=", 10),
+            ("cmd-=", 10),
+            ("ctrl--", -10),
+            ("cmd--", -10),
+            ("ctrl-0", 0),
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                Some(step),
+                "{key}"
+            );
+        }
+        for key in [
+            "=",
+            "alt-=",
+            "ctrl-alt-=",
+            "ctrl-shift-0",
+            "ctrl-l",
+            "ctrl-r",
+        ] {
+            assert_eq!(
+                page_zoom_step(&gpui::Keystroke::parse(key).unwrap()),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_zoom_has_safe_bounds_and_a_reset() {
+        assert_eq!(next_zoom_percent(50, -10), 50);
+        assert_eq!(next_zoom_percent(100, 10), 110);
+        assert_eq!(next_zoom_percent(300, 10), 300);
+        assert_eq!(next_zoom_percent(170, 0), 100);
     }
 }
 

@@ -626,7 +626,7 @@ P02.3: [аппаратный тест обмена текстурами](../tool
 - [x] **P03.1** Domain IDs и модели Tab/Profile/Workspace/Window; invariants, reducer, command/event contract, typed errors. Unit/property tests.
   - Модели и reducer проверены на replay, MRU, изоляцию окон/профилей, границы ID и атомарность ошибочных команд; результаты в `docs/status.md`.
 - [ ] **P03.2** Engine registry, TabId ↔ engine view mapping, generation, navigation ID, pending requests, ownership. Mock adapter только в test build; настоящий Servo integration tests.
-  - Реестр TabId ↔ ViewId проверяет владельца и поколение. cargo test --locked -p browser-domain подтвердил отклонение повторных, устаревших и отменённых ответов. Подключение к реальным событиям Servo ещё не проверено.
+  - Реестр TabId ↔ ViewId проверяет владельца и поколение. cargo test --locked -p browser-domain подтвердил отклонение повторных, устаревших и отменённых ответов. В GPUI каждый пакет выделенного потока AE01 сверяется с привязкой и поколением процесса. Штатный EOF настоящего Servo проверен через `toolbar_smoke --disconnect-after-frame`; идентификаторы навигаций в IPC и перезапуск остаются открытыми.
 - [ ] **P03.3** Create/activate/close/duplicate tabs, MRU, close fallback, recently closed. Race tests: close during load, stale callbacks, engine crash.
   - RestoreClosedTab восстановлена в исходном окне с прежним ID. GPUI close/restore скрывает и показывает тот же Servo WebView, сохраняя DOM; полноценные несколько активных вкладок, duplicate page и race handling остаются открытыми.
   - В модели реализованы CloseTab, возврат к последней активной вкладке и история 20 закрытых ID на окно. Проверены повтор событий и изоляция окон. Дублирование страниц и интеграция с Servo остаются открыты.

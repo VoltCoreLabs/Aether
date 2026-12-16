@@ -73,6 +73,10 @@ def check():
             host.stdin.flush()
             wait_for_frame_size(320, 180)
             if binary.name.startswith("aether-engine-host"):
+                for percent in (150, 100):
+                    host.stdin.write(b"Z" + struct.pack("<H", percent) + bytes(10))
+                    host.stdin.flush()
+                    wait_for(f"AETHER_ZOOM={percent}".encode())
                 target = address.rstrip("/") + "/about"
                 navigation = target.encode()
                 host.stdin.write(b"N" + struct.pack("<I", len(navigation)) + navigation)
@@ -92,6 +96,10 @@ def check():
             host.stdin.flush()
             wait_for(b"Input: ")
             host.stdin.write(b"h" * 13)
+            # Stale focus, typing and scrolling must not affect a hidden DOM.
+            host.stdin.write(b"G" + bytes(12))
+            host.stdin.write(b"T" + struct.pack("<III", ord("x"), 0, 0))
+            host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -10))
             host.stdin.flush()
             time.sleep(0.15)
             host.stdin.write(b"s" * 13)

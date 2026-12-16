@@ -1,0 +1,11 @@
+:root {
+    color-scheme: dark;
+    --canvas: #19191d;
+    --surface: #25252b;
+    --primary: #f0eff5;
+    --secondary: #b1afbd;
+    --accent: #b7a0f2;
+    --focus: #b7a0f2;
+    --tint: #3b344c;
+    --border: #37373f;
+}

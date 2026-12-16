@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::{collections::HashMap, num::NonZeroU64};
 
 macro_rules! id_type {
@@ -90,6 +92,14 @@ impl BrowserWindow {
 
     pub fn tabs(&self) -> &[TabId] {
         &self.tabs
+    }
+
+    /// Open tabs from most to least recently active in this window.
+    /// The first item is the active tab. Strip order is available via [`Self::tabs`].
+    pub fn tabs_by_recency(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = TabId> + ExactSizeIterator + '_ {
+        self.mru.iter().rev().copied()
     }
 
     pub fn active_tab(&self) -> Option<TabId> {
@@ -323,7 +333,14 @@ impl BrowserState {
                 );
             }
             BrowserEvent::TabOpened { id, window_id } => {
-                if self.tabs.contains_key(&id) {
+                // A closed tab keeps its ID in its window until restored or
+                // evicted from that window's bounded history.
+                if self.tabs.contains_key(&id)
+                    || self
+                        .windows
+                        .values()
+                        .any(|window| window.id != window_id && window.closed.contains(&id))
+                {
                     return Err(BrowserError::DuplicateTabId);
                 }
                 let window = self

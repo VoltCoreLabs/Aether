@@ -15,6 +15,13 @@ pub enum Error {
     Unsupported,
 }
 
+/// The value shared by the address field, accessibility tree and submission.
+/// Only an untouched or cleared draft falls back to the current address.
+/// Keep whitespace and invalid drafts intact for validation by `parse`.
+pub fn field_value<'a>(current: &'a str, draft: &'a str) -> &'a str {
+    if draft.is_empty() { current } else { draft }
+}
+
 fn valid_authority(url: &Url) -> bool {
     url.has_host() && url.username().is_empty() && url.password().is_none()
 }
@@ -86,4 +93,36 @@ pub fn parse(input: &str) -> Result<Intent, Error> {
         return Err(Error::Invalid);
     }
     Ok(Intent::Navigate(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitting_an_unedited_field_uses_its_visible_url() {
+        let current = "http://127.0.0.1:8000/about";
+        assert_eq!(
+            parse(field_value(current, "")),
+            Ok(Intent::Navigate(Url::parse(current).unwrap()))
+        );
+        assert_eq!(parse(field_value("", "")), Err(Error::Empty));
+    }
+
+    #[test]
+    fn a_draft_never_silently_submits_the_current_page() {
+        let current = "http://127.0.0.1:8000/";
+        let other = "http://127.0.0.1:8000/about";
+        assert_eq!(field_value(current, other), other);
+        assert_eq!(parse(field_value(current, "  ")), Err(Error::Empty));
+        assert_eq!(parse(field_value(current, "/")), Err(Error::Invalid));
+        assert_eq!(
+            parse(field_value(current, "data:text,hello")),
+            Err(Error::Unsupported)
+        );
+        assert!(matches!(
+            parse(field_value(current, "чай")),
+            Ok(Intent::Search(_))
+        ));
+    }
 }

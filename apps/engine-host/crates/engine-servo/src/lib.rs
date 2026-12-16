@@ -27,8 +27,10 @@ impl servo::EventLoopWaker for Wake {
 struct Probe {
     title: RefCell<Option<String>>,
     frame: Cell<bool>,
+    hidden: Cell<bool>,
     events: RefCell<Vec<Event>>,
     local_port: Cell<Option<u16>>,
+    blocked_popups: Cell<u32>,
 }
 
 #[derive(Debug)]
@@ -36,6 +38,7 @@ pub enum Event {
     Title(Option<String>),
     Url(url::Url),
     Load(servo::LoadStatus),
+    PageZoom(u16),
     Error(String),
     Cursor(servo::Cursor),
 }
@@ -46,6 +49,7 @@ impl Event {
             Self::Title(None) => "AETHER_TITLE=".into(),
             Self::Url(url) => format!("AETHER_URL={url}"),
             Self::Load(status) => format!("AETHER_LOAD={status:?}"),
+            Self::PageZoom(percent) => format!("AETHER_ZOOM={percent}"),
             Self::Error(error) => format!("AETHER_ERROR={error}"),
             Self::Cursor(cursor) => format!("Cursor({cursor:?})"),
         }
@@ -67,8 +71,18 @@ impl WebViewDelegate for Probe {
         self.title.replace(title);
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        self.events.borrow_mut().push(Event::Cursor(cursor));
+        if !self.hidden.get() {
+            self.events.borrow_mut().push(Event::Cursor(cursor));
+        }
     }
+    fn request_create_new(&self, _: WebView, request: servo::CreateNewWebViewRequest) {
+        // Servo 0.9 denies the request when dropped without building a view.
+        // Never redirect a popup to its parent while multiple windows are unsupported.
+        drop(request);
+        self.blocked_popups
+            .set(self.blocked_popups.get().saturating_add(1));
+    }
+
     fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
         let allowed = self.local_port.get().is_some_and(|port| {
             is_allowed_local_url(std::num::NonZeroU16::new(port), &request.url)
@@ -85,6 +99,12 @@ impl WebViewDelegate for Probe {
 }
 
 impl Engine {
+    // An unfocused view can still be visible (for example while editing the
+    // address bar). Only a hidden view must reject all input and readback.
+    fn visible_view(&self) -> Option<&WebView> {
+        self.view.as_ref().filter(|_| !self.probe.hidden.get())
+    }
+
     pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> bool {
         let Some(view) = self.view.as_ref() else {
             return false;
@@ -103,12 +123,45 @@ impl Engine {
         true
     }
 
+    /// Dimensions of the current document's decoded icon, without copying pixel data.
+    pub fn favicon_size(&self) -> Option<(u32, u32)> {
+        self.view
+            .as_ref()?
+            .favicon()
+            .map(|icon| (icon.width, icon.height))
+    }
+
+    pub fn set_page_zoom(&self, percent: u16) -> bool {
+        let Some(view) = &self.view else {
+            return false;
+        };
+        if !(50..=300).contains(&percent) {
+            return false;
+        }
+        let factor = f32::from(percent) / 100.;
+        view.set_page_zoom(factor);
+        if (view.page_zoom() - factor).abs() >= 0.001 {
+            return false;
+        }
+        self.probe
+            .events
+            .borrow_mut()
+            .push(Event::PageZoom(percent));
+        true
+    }
+
     pub fn notifier(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
         move || {
             let _ = tx.try_send(());
         }
     }
+    /// Number of denied auxiliary views since the current WebView was opened.
+    /// No URLs or per-request data are retained. Closing the view clears it.
+    pub fn blocked_popup_count(&self) -> u32 {
+        self.probe.blocked_popups.get()
+    }
+
     pub fn events(&self) -> Vec<Event> {
         self.probe.events.take()
     }
@@ -223,7 +276,8 @@ impl BrowserEngine for Engine {
         self.probe.title.borrow().clone()
     }
     fn take_frame(&self) -> Option<Vec<u8>> {
-        let view = self.view.as_ref()?;
+        // Preserve the single pending frame flag until the view is shown.
+        let view = self.visible_view()?;
         if !self.probe.frame.replace(false) {
             return None;
         }
@@ -268,7 +322,13 @@ impl BrowserEngine for Engine {
     }
 
     fn hide(&self) {
-        if let Some(view) = &self.view {
+        if let Some(view) = self.visible_view() {
+            self.probe.hidden.set(true);
+            // A cursor change queued just before Hide belongs to the old surface.
+            self.probe
+                .events
+                .borrow_mut()
+                .retain(|event| !matches!(event, Event::Cursor(_)));
             view.set_focused(false);
             view.hide();
         }
@@ -276,6 +336,7 @@ impl BrowserEngine for Engine {
 
     fn show(&self) {
         if let Some(view) = &self.view {
+            self.probe.hidden.set(false);
             view.show();
             view.set_focused(true);
         }
