@@ -1,0 +1,119 @@
+use browser_domain::{
+    BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    presentation::{Activation, FrameStamp, Presentation},
+    registry::{Registry, ViewId},
+};
+
+pub(super) struct Sidebar {
+    expanded: u16,
+    pub collapsed: bool,
+    pub height: u16,
+    pub gap: u16,
+}
+
+impl Sidebar {
+    pub fn new(width: Option<u16>, density: Option<&str>) -> Self {
+        let (height, gap) = match density {
+            Some("compact") => (32, 2),
+            Some("airy") => (44, 6),
+            _ => (38, 4),
+        };
+        Self {
+            expanded: width.unwrap_or(256).clamp(180, 420),
+            collapsed: false,
+            height,
+            gap,
+        }
+    }
+
+    pub fn width(&self) -> u16 {
+        if self.collapsed { 56 } else { self.expanded }
+    }
+}
+
+/// A fixed pair: the domain owns order and selection, not the widget tree.
+pub(super) struct Tabs {
+    state: BrowserState,
+    window: WindowId,
+    registry: Registry,
+    presentation: Presentation,
+}
+
+impl Tabs {
+    pub fn new() -> Self {
+        let profile_id = ProfileId::new(1).unwrap();
+        let workspace_id = WorkspaceId::new(1).unwrap();
+        let window = WindowId::new(1).unwrap();
+        let mut state = BrowserState::default();
+        for command in [
+            BrowserCommand::CreateProfile {
+                id: profile_id,
+                name: "Local".into(),
+            },
+            BrowserCommand::CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: "Pair".into(),
+            },
+            BrowserCommand::OpenWindow {
+                id: window,
+                profile_id,
+                workspace_id,
+            },
+        ] {
+            state.dispatch(command).unwrap();
+        }
+        let mut registry = Registry::default();
+        for n in 1..=2 {
+            let id = TabId::new(n).unwrap();
+            state
+                .dispatch(BrowserCommand::OpenTab {
+                    id,
+                    window_id: window,
+                })
+                .unwrap();
+            registry
+                .bind(&state, window, id, ViewId::new(n).unwrap())
+                .unwrap();
+        }
+        Self {
+            state,
+            window,
+            registry,
+            presentation: Presentation::default(),
+        }
+    }
+
+    pub fn order(&self) -> [TabId; 2] {
+        self.state
+            .window(self.window)
+            .unwrap()
+            .tabs()
+            .try_into()
+            .unwrap()
+    }
+
+    pub fn selected(&self) -> TabId {
+        self.state
+            .window(self.window)
+            .unwrap()
+            .active_tab()
+            .unwrap()
+    }
+
+    pub fn activate(&mut self, tab_id: TabId) -> Activation {
+        self.state
+            .dispatch(BrowserCommand::ActivateTab {
+                window_id: self.window,
+                tab_id,
+            })
+            .unwrap();
+        self.presentation
+            .activate(&self.registry, self.registry.for_tab(tab_id).unwrap())
+            .unwrap()
+    }
+
+    pub fn accept(&mut self, stamp: &FrameStamp) -> bool {
+        self.presentation.accept(&self.registry, stamp)
+    }
+}

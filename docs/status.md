@@ -195,6 +195,36 @@ XDG-каталоги пользователя и копирует бинарни
   по «О проекте» заменил черновик адресом `/about`. Следующий шаг:
   проверить физические сочетания на macOS и Windows.
 
+## 2026-12-16 · P04.3 · IN_PROGRESS — две вертикальные вкладки GPUI
+
+Пример `vertical_tabs` показывает два настоящих локальных документа Servo.
+Порядок и выбор задаёт `BrowserState`, а `Presentation` отклоняет опоздавшие
+кадры. Для переключения доступны мышь, ↑/↓, Home/End и Ctrl+Tab. Tab и Shift+Tab
+переносят фокус без активации, Enter и Пробел активируют. Ctrl+B или кнопка
+панели меняют [широкий вид](screenshots/p04.3-local-vertical-light.png)
+на [вид с иконками](screenshots/p04.3-local-vertical-rail-dark.png) и обратно.
+
+- `AETHER_SIDEBAR_WIDTH`: 256 px по умолчанию, границы 180–420, свёрнуто 56.
+  `AETHER_TAB_DENSITY=compact|standard|airy`: высота 32/38/44 px, зазор 2/4/6 px.
+- Запуск из корня (PowerShell, стандартный каталог сборки, [требования Servo](native-smoke.md)):
+
+```powershell
+cargo build --locked --manifest-path apps/engine-host/Cargo.toml -p engine-servo --features local-views --example local_views_gpui_fixture
+$env:AETHER_LOCAL_VIEWS_FIXTURE = (Resolve-Path apps/engine-host/target/debug/examples/local_views_gpui_fixture.exe).Path
+cargo run --locked -p aether --example vertical_tabs -- $env:AETHER_LOCAL_VIEWS_FIXTURE
+```
+
+На Windows x64 прошли rustfmt, Clippy с `-D warnings`, три теста
+(`cargo test --locked -p aether --example vertical_tabs -- --include-ignored`)
+и скрытый прогон (добавить `--smoke` после пути к fixture). Проверены кадры A/B,
+фокус, размеры и отсутствие наложения на страницу при 180/256/420 px и всех
+трёх плотностях. Снимки получены с поверхности GPUI 840×420. Физический ввод
+и Linux локально не проверялись.
+
+Это изолированный пример для фиксированной пары, не основной браузер.
+Создание и закрытие вкладок, контекстное меню, состояния сайтов и свободное
+изменение ширины мышью пока не реализованы. AE01 и основная панель не изменены.
+
 ## 2026-12-16 · P04.5 · IN_PROGRESS — управление плотностью в окне
 
 Меню «Вид» переключает три существующих профиля в текущем окне GPUI.

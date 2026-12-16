@@ -29,6 +29,10 @@ name = "toolbar_smoke"
 required-features = ["native-ui"]
 
 [[example]]
+name = "vertical_tabs"
+required-features = ["native-ui"]
+
+[[example]]
 name = "local_views_gpui_smoke"
 required-features = ["native-ui"]
 
