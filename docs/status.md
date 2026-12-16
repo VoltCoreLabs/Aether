@@ -849,6 +849,21 @@ F11 в Linux и Windows, а на macOS Control+Command+F, переключают
 
 build.rs создаёт ICO из исходного PNG. В EXE проверены RT_ICON, RT_GROUP_ICON и семь размеров 16–256, Windows извлекла значок 32×32. Добавлена проверка в CI. fmt, clippy, build, test обоих workspace прошли.
 
+## 2026-12-16 · P08.4 · IN_PROGRESS — ресурсы встроенных страниц
+
+Встроенные HTML /, /about и 404 возвращают фиксированный CSP с
+`default-src 'none'`. Только `style-src` оставляет встроенные стили текущих
+палитр, а `img-src 'self'` — упакованную иконку; исключений для скриптов нет.
+Также явно запрещены base URI, отправка форм и встраивание в frame.
+Тела HTML, HTTP-статусы, маршруты и ответ PNG не изменились.
+
+- Linux x86_64: 6 unit local_pages, fmt, scoped Clippy/build host и
+  `local_favicon` прошли. Servo получил favicon 128×128 на / и /about.
+  `webview-smoke.py --error-history` подтвердил настоящий 404 и Back/Forward,
+  а кадр dark-lavender сохранил цвет фона `#1d1a24`. Все запуски локальные.
+- Это политика встроенных документов, не sandbox, TLS или выполнение G3
+  целиком. Внешние сайты и другие платформы не проверялись.
+
 ## 2026-12-16 · P03.4 · IN_PROGRESS — favicon встроенных страниц
 
 Общая разметка стартовой страницы, /about и 404 объявляет иконкой уже

@@ -9,6 +9,12 @@ const GRAPHITE: &str = include_str!("pages/graphite.css");
 const LIGHT_LAVENDER: &str = include_str!("pages/light-lavender.css");
 const DARK_LAVENDER: &str = include_str!("pages/dark-lavender.css");
 
+// The embedded theme styles are inline; only the packaged icon is fetched.
+const HTML_CSP_HEADER: &str = concat!(
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; ",
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+);
+
 struct Page {
     status: &'static str,
     title: &'static str,
@@ -40,16 +46,21 @@ impl Page {
 pub(crate) fn respond(out: &mut impl Write, path: &str, theme: Option<&str>) -> io::Result<()> {
     // Serve one compiled asset only. Request paths never reach the filesystem.
     let html;
-    let (status, content_type, body) = if path == "/aether-icon.png" {
-        ("200 OK", "image/png", ICON)
+    let (status, content_type, policy, body) = if path == "/aether-icon.png" {
+        ("200 OK", "image/png", "", ICON)
     } else {
         let page = page_for(path);
         html = page.html(theme);
-        (page.status, "text/html; charset=utf-8", html.as_bytes())
+        (
+            page.status,
+            "text/html; charset=utf-8",
+            HTML_CSP_HEADER,
+            html.as_bytes(),
+        )
     };
     write!(
         out,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{policy}Connection: close\r\n\r\n",
         body.len()
     )?;
     out.write_all(body)
@@ -141,6 +152,35 @@ mod tests {
     }
 
     #[test]
+    fn built_in_html_has_fixed_content_security_policy() {
+        let expected = concat!(
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; ",
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        );
+        for (path, status) in [
+            ("/", "200 OK"),
+            ("/about", "200 OK"),
+            ("/missing", "404 Not Found"),
+        ] {
+            let theme = Some("dark-lavender");
+            let mut response = Vec::new();
+            respond(&mut response, path, theme).unwrap();
+            let response = std::str::from_utf8(&response).unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with(&format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n"
+            )));
+            let policies: Vec<_> = headers
+                .lines()
+                .filter_map(|line| line.strip_prefix("Content-Security-Policy: "))
+                .collect();
+            assert_eq!(policies, [expected], "{path}");
+            assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+            assert_eq!(body, page_for(path).html(theme));
+        }
+    }
+
+    #[test]
     fn only_the_embedded_icon_has_an_image_response() {
         let start = page_for("/").html(None);
         assert!(start.contains(r#"src="/aether-icon.png""#));
@@ -149,9 +189,14 @@ mod tests {
         let boundary = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let headers = std::str::from_utf8(&response[..boundary]).unwrap();
         let body = &response[boundary..];
-        assert!(headers.starts_with("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"));
-        assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
-        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            headers,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+        );
+        assert_eq!(body, ICON);
         response.clear();
         respond(&mut response, "/other.png", None).unwrap();
         assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html"));
