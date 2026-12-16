@@ -644,6 +644,21 @@ engine-host. Закрытие скрывает текущий Servo WebView, в�
 - P03.3 остаётся открытой: несколько активных вкладок и views, дублирование
   страницы, fallback при закрытии активной вкладки и race/crash tests.
 
+### 2026-12-16 · P03.3 · IN_PROGRESS — владелец ID в истории закрытых вкладок
+
+- В `crates/browser-domain/src/lib.rs` событие `TabOpened` отклоняет занятый
+  идентификатор (`DuplicateTabId`), пока вкладка доступна для восстановления
+  в другом окне. История и активные вкладки при отказе не меняются.
+- В `crates/browser-domain/tests/recently_closed.rs` до исправления второе
+  окно получало чужой ID. После исправления проверены команда и повтор события,
+  повторное открытие в исходном окне и освобождение ID после вытеснения из
+  истории последних 20 закрытых вкладок.
+- Linux x86_64: `cargo fmt --all -- --check`, `cargo test --locked -p browser-domain`
+  (18 тестов), `cargo clippy --locked -p browser-domain --all-targets -- -D warnings`,
+  `cargo build --locked -p browser-domain` и `sh scripts/dev/check-deps.sh`
+  (Servo 0.9.0) прошли. Проверялась модель; GPUI и Servo не менялись и
+  повторно не собирались. Следующий шаг — проверить закрытие во время загрузки.
+
 
 ## P01.2 · Локальная проверка
 
