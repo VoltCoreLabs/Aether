@@ -1,7 +1,11 @@
+#[path = "frame_trace.rs"]
+mod frame_trace;
 #[path = "retained_tab.rs"]
 mod retained_tab;
 #[path = "toolbar.rs"]
 mod toolbar;
+#[path = "viewport.rs"]
+mod viewport;
 use aether::omnibox::{self, Intent};
 use aether::theme::Theme;
 use browser_domain::registry::{Binding, EngineEpoch, Registry, ViewId};
@@ -9,6 +13,7 @@ use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, W
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
+use viewport::Viewport;
 
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
@@ -23,18 +28,19 @@ use toolbar::Action;
 
 gpui::actions!(aether_chrome, [NextControl, PreviousControl]);
 
-const VIEWPORT_SIDE_INSET: f32 = 8.;
-const VIEWPORT_RADIUS: f32 = 14.;
-
 #[derive(IntoElement)]
-struct WebContent(Arc<gpui::RenderImage>);
+struct WebContent {
+    image: Arc<gpui::RenderImage>,
+    radius: f32,
+}
 impl RenderOnce for WebContent {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        gpui::img(self.0).size_full().rounded(px(VIEWPORT_RADIUS))
+        gpui::img(self.image).size_full().rounded(px(self.radius))
     }
 }
 struct StartPage {
     frame: Option<Arc<gpui::RenderImage>>,
+    frame_trace: std::rc::Weak<frame_trace::Trace>,
     status: String,
     cursor: gpui::CursorStyle,
     input: Option<std::sync::mpsc::SyncSender<Control>>,
@@ -47,6 +53,8 @@ struct StartPage {
     address_input: String,
     local_origin: Option<url::Url>,
     page_title: String,
+    title_changed: bool,
+    viewport: Viewport,
     loading: bool,
     requested_zoom: u16,
     page_zoom: u16,
@@ -59,22 +67,31 @@ struct StartPage {
     theme: Theme,
 }
 
-fn viewport_pointer(bounds: Bounds<Pixels>, pos: Point<Pixels>, scale: f32) -> Option<(f32, f32)> {
-    if !bounds.contains(&pos) {
+fn window_title(page: &str, closed: bool) -> String {
+    if closed {
+        return "Aether".into();
+    }
+    let label: String = page
+        .chars()
+        .take(160)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    match label.trim() {
+        "" | "Aether" => "Aether".into(),
+        title => format!("Aether · {title}"),
+    }
+}
+
+fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<Control> {
+    if !visible || !focused || key.modifiers != gpui::Modifiers::default() {
         return None;
     }
-    let offset = pos - bounds.origin;
-    let x = f32::from(offset.x);
-    let y = f32::from(offset.y);
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let radius = VIEWPORT_RADIUS.min(width.min(height) / 2.);
-    let dx = x - x.clamp(radius, width - radius);
-    let dy = y - y.clamp(radius, height - radius);
-    if dx * dx + dy * dy > radius * radius {
-        return None;
+    match key.key.as_str() {
+        "left" => Some(Control::ArrowLeft),
+        "right" => Some(Control::ArrowRight),
+        "delete" => Some(Control::Delete),
+        _ => None,
     }
-    Some((x * scale, y * scale))
 }
 
 fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
@@ -83,6 +100,31 @@ fn is_address_shortcut(key: &gpui::Keystroke) -> bool {
         && !modifiers.alt
         && !modifiers.shift
         && key.key.eq_ignore_ascii_case("l")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabShortcut {
+    Close,
+    Restore,
+}
+
+fn tab_shortcut(key: &gpui::Keystroke, macos: bool) -> Option<TabShortcut> {
+    let mods = key.modifiers;
+    let primary = if macos {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    if !primary || mods.alt || mods.function {
+        return None;
+    }
+    if !mods.shift && key.key.eq_ignore_ascii_case("w") {
+        Some(TabShortcut::Close)
+    } else if mods.shift && key.key.eq_ignore_ascii_case("t") {
+        Some(TabShortcut::Restore)
+    } else {
+        None
+    }
 }
 
 fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
@@ -98,6 +140,30 @@ fn page_zoom_step(key: &gpui::Keystroke) -> Option<i16> {
     }
 }
 
+fn is_reload_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
+    let mods = key.modifiers;
+    if mods.alt || mods.shift || mods.function {
+        return false;
+    }
+    if key.key == "f5" {
+        return !mods.control && !mods.platform;
+    }
+    let primary = if macos {
+        mods.platform && !mods.control
+    } else {
+        mods.control && !mods.platform
+    };
+    primary && key.key.eq_ignore_ascii_case("r")
+}
+
+fn confirm_address(current: &mut String, draft: &mut String, url: &url::Url) {
+    // Servo also reports the current URL after reloading the same page.
+    if current.as_str() != url.as_str() {
+        *current = url.to_string();
+        draft.clear();
+    }
+}
+
 fn next_zoom_percent(current: u16, step: i16) -> u16 {
     if step == 0 {
         100
@@ -110,19 +176,61 @@ fn next_zoom_percent(current: u16, step: i16) -> u16 {
 
 impl Render for StartPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.title_changed {
+            window.set_window_title(&window_title(&self.page_title, self.closed));
+            self.title_changed = false;
+        }
+        let viewport = self
+            .viewport
+            .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
         let colors = self.theme.palette(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         ));
-        if self.frame.is_some() && std::env::var_os("AETHER_FRAME_TRACE").is_some() {
-            window.on_next_frame(|_, _| eprintln!("WebContent presented"));
+        if let Some(trace) = self.frame_trace.upgrade()
+            && let Some(id) =
+                trace.schedule(!self.closed && self.frame.is_some() && window.is_visible())
+        {
+            let stream = self.frame_trace.clone();
+            let page = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let Some(page) = page.upgrade() else { return };
+                let page = page.read(cx);
+                let visible = window.is_visible() && !page.closed && page.frame.is_some();
+                if let Some(elapsed) = frame_trace::Trace::finish(&stream, &page.frame_trace, id, visible) {
+                    eprintln!(
+                        "WebContent presented seq={id} stage=gpui_next_frame receive_to_callback_us={}",
+                        elapsed.as_micros()
+                    );
+                }
+            });
         }
         div()
             .id("browser")
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if is_address_shortcut(&event.keystroke) {
+                if let Some(action) = tab_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                    cx.stop_propagation();
+                    if event.is_held {
+                        return;
+                    }
+                    match action {
+                        TabShortcut::Close if !this.closed => {
+                            this.close_tab(cx);
+                            if this.closed {
+                                window.focus(&this.address_focus, cx);
+                            }
+                        }
+                        TabShortcut::Restore if this.closed => {
+                            this.restore_tab(cx);
+                            if !this.closed && this.frame.is_some() {
+                                window.focus(&this.focus, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if is_address_shortcut(&event.keystroke) {
                     this.address_input.clear();
                     window.focus(&this.address_focus, cx);
                     cx.notify();
@@ -139,6 +247,11 @@ impl Render for StartPage {
                         }
                     }
                     cx.stop_propagation();
+                } else if is_reload_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
+                    if !event.is_held && !this.closed && this.frame.is_some() {
+                        this.send(Control::Reload);
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -149,7 +262,6 @@ impl Render for StartPage {
             })
             .text_size(px(14.))
             .line_height(px(20.))
-            .gap(px(8.))
             .bg(rgb(colors.window))
             .text_color(rgb(colors.text))
             .child(
@@ -164,19 +276,15 @@ impl Render for StartPage {
                     .items_center()
                     .gap(px(4.))
                     .px(px(8.))
-                    .child(Action::Back.button(colors, cx))
-                    .child(Action::Forward.button(colors, cx))
-                    .child(Action::Reload.button(colors, cx))
+                    .child(Action::Back.navigation_button(self.closed, colors, cx))
+                    .child(Action::Forward.navigation_button(self.closed, colors, cx))
+                    .child(Action::Reload.navigation_button(self.closed, colors, cx))
                     .child(
                         div()
                             .id("address")
                             .role(gpui::Role::TextInput)
                             .aria_label("Адресная строка")
-                            .aria_value(if self.address_input.is_empty() {
-                                self.address.clone()
-                            } else {
-                                self.address_input.clone()
-                            })
+                            .aria_value(self.address_value().to_owned())
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -237,12 +345,9 @@ impl Render for StartPage {
                                 field.child(toolbar::loading_indicator(colors))
                             })
                             .child(div().flex_1().min_w_0().truncate().child(
-                                if !self.address_input.is_empty() {
-                                    self.address_input.clone()
-                                } else if self.address.is_empty() {
-                                    "Введите адрес или поисковый запрос".into()
-                                } else {
-                                    self.address.clone()
+                                match self.address_value() {
+                                    "" => "Введите адрес".to_owned(),
+                                    value => value.to_owned(),
                                 },
                             )),
                     )
@@ -266,6 +371,20 @@ impl Render for StartPage {
                         .button(colors, cx),
                     ),
             )
+            .when(!self.status.is_empty(), |root| {
+                root.child(
+                    div()
+                        .id("browser-notice")
+                        .role(gpui::Role::Status)
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(colors.secondary))
+                        .child(self.status.clone()),
+                )
+            })
             .when_some(
                 (!self.closed).then(|| self.frame.clone()).flatten(),
                 |root, image| {
@@ -282,42 +401,42 @@ impl Render for StartPage {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .mx(px(VIEWPORT_SIDE_INSET))
+                            .m(px(viewport.inset))
                             .bg(rgb(colors.surface))
-                            .rounded(px(VIEWPORT_RADIUS))
+                            .rounded(px(viewport.radius))
                             .track_focus(&self.focus)
-                            .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, _| {
-                                this.pointer(e.position, b'M', 0.)
-                            }))
+                            .on_mouse_move(cx.listener(
+                                move |this, e: &gpui::MouseMoveEvent, _, _| {
+                                    this.pointer(viewport, e.position, b'M', 0.)
+                                },
+                            ))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                                    if viewport_pointer(
-                                        this.bounds.get(),
-                                        e.position,
-                                        this.scale.get(),
-                                    )
-                                    .is_some()
+                                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                                    if viewport
+                                        .pointer(this.bounds.get(), e.position, this.scale.get())
+                                        .is_some()
                                     {
                                         w.focus(&this.focus, cx);
-                                        this.pointer(e.position, b'D', 0.);
+                                        this.pointer(viewport, e.position, b'D', 0.);
                                     }
                                 }),
                             )
                             .on_mouse_up(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, e: &gpui::MouseUpEvent, _, _| {
-                                    this.pointer(e.position, b'U', 0.)
+                                cx.listener(move |this, e: &gpui::MouseUpEvent, _, _| {
+                                    this.pointer(viewport, e.position, b'U', 0.)
                                 }),
                             )
-                            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, _| {
+                            .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, _| {
                                 this.pointer(
+                                    viewport,
                                     e.position,
                                     b'W',
                                     servo_wheel_delta(e.delta.pixel_delta(px(16.)).y),
                                 )
                             }))
-                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, _| {
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                                 let k = &e.keystroke;
                                 if k.modifiers.alt && !k.modifiers.control && !k.modifiers.platform
                                 {
@@ -333,22 +452,22 @@ impl Render for StartPage {
                                         _ => {}
                                     }
                                 }
-                                if (k.modifiers.control || k.modifiers.platform)
-                                    && k.key.eq_ignore_ascii_case("r")
-                                {
-                                    this.send(Control::Reload);
-                                    return;
-                                }
-                                if k.key == "f5" {
-                                    this.send(Control::Reload);
-                                    return;
-                                }
                                 if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
                                     return;
                                 }
                                 match k.key.as_str() {
                                     "enter" => this.send(Control::Enter),
                                     "backspace" => this.send(Control::Backspace),
+                                    "left" | "right" | "delete" => {
+                                        if let Some(command) = web_edit_key(
+                                            k,
+                                            !this.closed && this.frame.is_some(),
+                                            this.focus.is_focused(window),
+                                        ) {
+                                            this.send(command);
+                                            cx.stop_propagation();
+                                        }
+                                    }
                                     "space" => this.send(Control::Text(' ')),
                                     _ => {
                                         if let Some(chars) = &k.key_char {
@@ -359,7 +478,10 @@ impl Render for StartPage {
                                     }
                                 }
                             }))
-                            .child(WebContent(image))
+                            .child(WebContent {
+                                image,
+                                radius: viewport.radius,
+                            })
                             .child(
                                 gpui::canvas(
                                     move |b, window, _| {
@@ -389,25 +511,6 @@ impl Render for StartPage {
                             ),
                     )
                 },
-            )
-            .child(self.status.clone())
-            .child(self.page_title.clone())
-            .child(
-                div()
-                    .text_size(px(32.))
-                    .line_height(px(40.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Aether"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgb(colors.secondary))
-                    .child(format!(
-                        "Вкладка {}   ·   Предпросмотр интерфейса",
-                        self.tab.get()
-                    )),
             )
     }
 }
@@ -457,13 +560,22 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
 }
 
 impl StartPage {
+    fn address_value(&self) -> &str {
+        omnibox::field_value(&self.address, &self.address_input)
+    }
+
     fn send(&self, c: Control) {
         if let Some(tx) = &self.input {
             let _ = tx.try_send(c);
         }
     }
     fn submit_address(&mut self, cx: &mut Context<Self>) {
-        match omnibox::parse(&self.address_input) {
+        if self.closed {
+            self.status = "Сначала восстановите закрытую вкладку".into();
+            cx.notify();
+            return;
+        }
+        match omnibox::parse(self.address_value()) {
             Ok(Intent::Navigate(url)) => {
                 let same_origin = self
                     .local_origin
@@ -472,7 +584,7 @@ impl StartPage {
                 if same_origin {
                     self.address = url.to_string();
                     self.address_input.clear();
-                    self.status = "Загрузка локальной страницы…".into();
+                    self.status.clear();
                     self.send(Control::Navigate(url.to_string()));
                 } else {
                     self.status = "Внешняя навигация отключена до проверки изоляции".into();
@@ -481,13 +593,20 @@ impl StartPage {
             Ok(Intent::Search(_)) => {
                 self.status = "Поиск отключён до проверки изоляции".into();
             }
-            Err(error) => self.status = format!("Некорректный адрес: {error:?}"),
+            Err(error) => {
+                self.status = match error {
+                    omnibox::Error::Empty => "Введите адрес страницы",
+                    omnibox::Error::Invalid => "Проверьте адрес и повторите попытку",
+                    omnibox::Error::Unsupported => "Этот тип адреса не поддерживается",
+                }
+                .into();
+            }
         }
         cx.notify();
     }
-    fn pointer(&self, pos: Point<Pixels>, tag: u8, delta: f32) {
+    fn pointer(&self, viewport: Viewport, pos: Point<Pixels>, tag: u8, delta: f32) {
         let scale = self.scale.get();
-        if let Some((x, y)) = viewport_pointer(self.bounds.get(), pos, scale) {
+        if let Some((x, y)) = viewport.pointer(self.bounds.get(), pos, scale) {
             self.send(Control::Pointer(tag, x, y, delta * scale));
         }
     }
@@ -498,6 +617,7 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = true;
+                self.title_changed = true;
                 self.status = retained_tab::TAB_CLOSED_STATUS.into();
                 self.send(Control::Hide);
                 cx.notify();
@@ -516,6 +636,7 @@ impl StartPage {
             retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
         if result.is_ok() {
             self.closed = false;
+            self.title_changed = true;
         }
         retained_tab::restore_status(&mut self.status, result);
         cx.notify();
@@ -566,6 +687,7 @@ impl StartPage {
         let mut page = Self {
             tab,
             frame: None,
+            frame_trace: std::rc::Weak::new(),
             status: String::new(),
             cursor: gpui::CursorStyle::Arrow,
             input: None,
@@ -578,6 +700,8 @@ impl StartPage {
             address_input: String::new(),
             local_origin: None,
             page_title: String::new(),
+            title_changed: true,
+            viewport: Viewport::from_preference(std::env::var("AETHER_VIEWPORT").ok().as_deref()),
             loading: false,
             requested_zoom: 100,
             page_zoom: 100,
@@ -588,6 +712,13 @@ impl StartPage {
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
         };
+        // The receive task owns the trace. EOF invalidates outstanding callbacks
+        // without retaining the window, the stream, or any image data.
+        let trace =
+            std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
+        if let Some(trace) = &trace {
+            page.frame_trace = Rc::downgrade(trace);
+        }
         window.focus(&page.address_focus, cx);
         cx.on_focus(&page.focus, window, |this, _, _| {
             this.send(Control::Focus(true));
@@ -650,19 +781,21 @@ impl StartPage {
                             Packet::Event(s) => {
                                 if let Some(value) = s.strip_prefix("AETHER_URL=") {
                                     if let Ok(url) = url::Url::parse(value) {
-                                        this.address = url.to_string();
-                                        this.address_input.clear();
+                                        confirm_address(
+                                            &mut this.address,
+                                            &mut this.address_input,
+                                            &url,
+                                        );
                                         if this.local_origin.is_none() {
                                             this.local_origin = Some(url);
                                         }
                                     }
                                 } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
                                     this.page_title = title.to_owned();
+                                    this.title_changed = true;
                                 } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
                                     this.loading = load != "Complete";
-                                    if this.loading {
-                                        this.status = "Загрузка страницы…".into();
-                                    } else if this.status.starts_with("Загрузка") {
+                                    if this.loading && !this.closed {
                                         this.status.clear();
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
@@ -685,11 +818,8 @@ impl StartPage {
                                 height,
                                 rgba,
                             } => {
-                                if std::env::var_os("AETHER_FRAME_TRACE").is_some() {
-                                    eprintln!(
-                                        "WebContent received {width}x{height} frame ({} bytes)",
-                                        rgba.len()
-                                    );
+                                if let Some(trace) = &trace {
+                                    trace.received(width, height, rgba.len(), this.closed);
                                 }
                                 let buffer =
                                     image::RgbaImage::from_raw(width, height, rgba).unwrap();
@@ -715,6 +845,7 @@ impl StartPage {
                 this.local_origin = None;
                 this.address.clear();
                 this.page_title.clear();
+                this.title_changed = true;
                 this.loading = false;
                 this.cursor = gpui::CursorStyle::Arrow;
                 this.bounds.set(Bounds::default());
@@ -922,6 +1053,68 @@ mod page_zoom_tests {
 }
 
 #[cfg(test)]
+mod reload_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn confirming_the_same_url_keeps_a_draft_but_navigation_discards_it() {
+        let start = url::Url::parse("http://127.0.0.1:8000/").unwrap();
+        let about = start.join("about").unwrap();
+        let mut current = start.to_string();
+        let mut draft = String::from("unfinished text");
+
+        confirm_address(&mut current, &mut draft, &start);
+        assert_eq!(current, start.as_str());
+        assert_eq!(draft, "unfinished text");
+
+        confirm_address(&mut current, &mut draft, &about);
+        assert_eq!(current, about.as_str());
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn reload_accepts_f5_and_the_platform_primary_modifier() {
+        for (macos, input) in [(false, "ctrl-r"), (true, "cmd-r")] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            assert!(is_reload_shortcut(&key, macos));
+            assert!(!is_reload_shortcut(&key, !macos));
+            assert!(is_reload_shortcut(
+                &gpui::Keystroke::parse("f5").unwrap(),
+                macos
+            ));
+        }
+    }
+
+    #[test]
+    fn reload_leaves_altgr_other_commands_and_modified_f5_alone() {
+        for input in [
+            "r",
+            "shift-r",
+            "ctrl-alt-r",
+            "alt-cmd-r",
+            "ctrl-shift-r",
+            "cmd-shift-r",
+            "ctrl-cmd-r",
+            "fn-ctrl-r",
+            "ctrl-f5",
+            "cmd-f5",
+            "alt-f5",
+            "shift-f5",
+            "ctrl-w",
+            "ctrl-l",
+            "cmd-0",
+            "alt-left",
+            "alt-right",
+        ] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            for macos in [false, true] {
+                assert!(!is_reload_shortcut(&key, macos), "{input}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod cursor_tests {
     use super::*;
 
@@ -953,6 +1146,54 @@ mod scroll_tests {
 }
 
 #[cfg(test)]
+mod tab_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn tab_shortcuts_match_the_host_modifier() {
+        for (macos, close, restore) in [
+            (false, "ctrl-w", "ctrl-shift-t"),
+            (true, "cmd-w", "cmd-shift-t"),
+        ] {
+            for (key, action) in [(close, TabShortcut::Close), (restore, TabShortcut::Restore)] {
+                let key = gpui::Keystroke::parse(key).unwrap();
+                assert_eq!(tab_shortcut(&key, macos), Some(action));
+                assert_eq!(tab_shortcut(&key, !macos), None);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_shortcuts_leave_other_commands_text_and_altgr_alone() {
+        for input in [
+            "w",
+            "t",
+            "shift-t",
+            "ctrl-t",
+            "cmd-t",
+            "ctrl-shift-w",
+            "cmd-shift-w",
+            "ctrl-alt-w",
+            "ctrl-alt-shift-t",
+            "alt-cmd-w",
+            "alt-shift-cmd-t",
+            "ctrl-cmd-w",
+            "ctrl-shift-cmd-t",
+            "fn-ctrl-w",
+            "fn-cmd-shift-t",
+            "ctrl-l",
+            "cmd-r",
+            "ctrl-0",
+        ] {
+            let key = gpui::Keystroke::parse(input).unwrap();
+            for macos in [false, true] {
+                assert_eq!(tab_shortcut(&key, macos), None, "{input}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod address_focus_tests {
     use super::*;
 
@@ -972,6 +1213,29 @@ mod viewport_input_tests {
     use super::*;
     use gpui::point;
 
+    #[test]
+    fn page_edit_keys_require_visible_focused_content_and_no_modifiers() {
+        for (name, action) in [
+            ("left", Control::ArrowLeft),
+            ("right", Control::ArrowRight),
+            ("delete", Control::Delete),
+        ] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_edit_key(&key, true, true), Some(action));
+            assert_eq!(web_edit_key(&key, false, true), None);
+            assert_eq!(web_edit_key(&key, true, false), None);
+            for shortcut in ["ctrl-a", "cmd-a", "alt-a", "shift-a", "ctrl-alt-a"] {
+                let mut modified = key.clone();
+                modified.modifiers = gpui::Keystroke::parse(shortcut).unwrap().modifiers;
+                assert_eq!(web_edit_key(&modified, true, true), None);
+            }
+        }
+        for name in ["enter", "backspace", "a", "f5"] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_edit_key(&key, true, true), None);
+        }
+    }
+
     fn viewport() -> Bounds<Pixels> {
         Bounds {
             origin: point(px(8.), px(60.)),
@@ -980,11 +1244,52 @@ mod viewport_input_tests {
     }
 
     #[test]
+    fn profiles_match_the_design_and_fullscreen_drops_the_frame() {
+        for (value, inset, radius) in [
+            (None, 8., 14.),
+            (Some("soft"), 8., 14.),
+            (Some("compact"), 4., 10.),
+            (Some("spacious"), 16., 20.),
+            (Some("flush"), 0., 0.),
+            (Some("invalid"), 8., 14.),
+        ] {
+            let selected = Viewport::from_preference(value);
+            assert_eq!(selected.for_window(false), Viewport { inset, radius });
+            assert_eq!(selected.for_window(true), Viewport::FLUSH);
+            assert_eq!(selected.for_window(false), selected);
+        }
+    }
+
+    #[test]
+    fn paint_radius_also_controls_hit_testing() {
+        let bounds = viewport();
+        let corner = bounds.origin;
+        let near = point(px(12.), px(64.));
+        assert_eq!(Viewport::FLUSH.pointer(bounds, corner, 2.), Some((0., 0.)));
+        assert_eq!(Viewport::COMPACT.pointer(bounds, near, 2.), Some((8., 8.)));
+        assert_eq!(Viewport::SPACIOUS.pointer(bounds, near, 2.), None);
+        assert_eq!(
+            Viewport::SPACIOUS
+                .for_window(true)
+                .pointer(bounds, near, 2.),
+            Some((8., 8.))
+        );
+    }
+
+    #[test]
+    fn window_title_never_shows_a_hidden_tab_or_control_characters() {
+        assert_eq!(window_title("   ", false), "Aether");
+        assert_eq!(window_title("Aether", false), "Aether");
+        assert_eq!(window_title("One\nTwo\0", false), "Aether · One Two");
+        assert_eq!(window_title("One", true), "Aether");
+    }
+
+    #[test]
     fn pointer_offsets_from_the_inset_viewport_and_scales_once() {
         let bounds = viewport();
         let pos = point(px(48.), px(90.));
-        assert_eq!(viewport_pointer(bounds, pos, 1.), Some((40., 30.)));
-        assert_eq!(viewport_pointer(bounds, pos, 2.), Some((80., 60.)));
+        assert_eq!(Viewport::SOFT.pointer(bounds, pos, 1.), Some((40., 30.)));
+        assert_eq!(Viewport::SOFT.pointer(bounds, pos, 2.), Some((80., 60.)));
     }
 
     #[test]
@@ -998,12 +1303,12 @@ mod viewport_input_tests {
             (128., 110.),
         ] {
             assert_eq!(
-                viewport_pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
+                Viewport::SOFT.pointer(bounds, point(px(pos.0), px(pos.1)), 1.),
                 None
             );
         }
         assert_eq!(
-            viewport_pointer(bounds, point(px(8.), px(82.)), 1.),
+            Viewport::SOFT.pointer(bounds, point(px(8.), px(82.)), 1.),
             Some((0., 22.))
         );
         let tiny = Bounds {
@@ -1011,7 +1316,7 @@ mod viewport_input_tests {
             ..bounds
         };
         assert_eq!(
-            viewport_pointer(tiny, point(px(11.), px(63.)), 1.),
+            Viewport::SOFT.pointer(tiny, point(px(11.), px(63.)), 1.),
             Some((3., 3.))
         );
     }

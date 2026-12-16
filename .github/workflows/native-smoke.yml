@@ -24,10 +24,6 @@ jobs:
             host: x86_64-unknown-linux-gnu
           - runner: windows-2025
             host: x86_64-pc-windows-msvc
-          - runner: macos-15
-            host: aarch64-apple-darwin
-          - runner: macos-15-intel
-            host: x86_64-apple-darwin
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'

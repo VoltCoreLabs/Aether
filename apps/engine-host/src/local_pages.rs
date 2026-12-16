@@ -29,6 +29,7 @@ impl Page {
         let Self { title, body, .. } = self;
         format!(
             "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">\
+             <link rel=\"icon\" type=\"image/png\" sizes=\"128x128\" href=\"/aether-icon.png\">\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
              <title>{title}</title><style>{STYLE}</style>\
              <style media=\"{media}\">{palette}</style></head><body>{body}</body></html>"
@@ -92,6 +93,7 @@ mod tests {
             for required in [
                 "<html lang=\"ru\">",
                 "name=\"viewport\"",
+                r#"<link rel="icon" type="image/png" sizes="128x128" href="/aether-icon.png">"#,
                 "<main",
                 "prefers-color-scheme: dark",
                 ":focus-visible",

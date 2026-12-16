@@ -1,4 +1,4 @@
-"""Sample busy time reported by Linux DRM for a local Servo resize example."""
+"""Sample Linux DRM busy time and process counters for a local Servo resize example."""
 
 import argparse
 from collections import defaultdict
@@ -60,6 +60,48 @@ class EngineUsage:
         return dict(totals)
 
 
+class ProcessPeaks:
+    """Keep only peak counters for the resize process started by this run."""
+
+    def __init__(self) -> None:
+        self.rounds = 0
+        self.peaks: dict[str, int] = {}
+
+    def sample(self, pid: int) -> None:
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(errors="replace")
+        except OSError:
+            return  # A child can exit between poll() and reading procfs.
+        self.observe(status)
+
+    def observe(self, status: str) -> None:
+        measured = False
+        for line in status.splitlines():
+            key, _, raw = line.partition(":")
+            if key in ("VmRSS", "VmHWM"):
+                match = re.fullmatch(r"([0-9]+)\s+kB", raw.strip())
+            elif key == "Threads":
+                match = re.fullmatch(r"([0-9]+)", raw.strip())
+            else:
+                continue
+            if match:
+                self.peaks[key] = max(self.peaks.get(key, 0), int(match[1]))
+                measured = True
+        if measured:
+            self.rounds += 1
+
+    def summary(self) -> str:
+        def value(key: str, unit: str = "") -> str:
+            return f"{self.peaks[key]}{unit}" if key in self.peaks else "not measured"
+
+        noun = "sample" if self.rounds == 1 else "samples"
+        return (
+            f"{self.rounds} status {noun}; sampled VmRSS peak: {value('VmRSS', ' kB')}; "
+            f"highest VmHWM read: {value('VmHWM', ' kB')}; "
+            f"sampled Threads peak: {value('Threads')}"
+        )
+
+
 def read_samples(pid: int):
     try:
         for path in Path(f"/proc/{pid}/fdinfo").iterdir():
@@ -76,6 +118,7 @@ def read_samples(pid: int):
 def run(binary: Path, cycles: int, mode: str) -> None:
     env = dict(os.environ, AETHER_GPU="1" if mode == "gpu" else "0")
     usage = EngineUsage()
+    process = ProcessPeaks()
     start = time.monotonic()
     sample_rounds = 0
     with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as log:
@@ -89,6 +132,7 @@ def run(binary: Path, cycles: int, mode: str) -> None:
             while proc.poll() is None:
                 if time.monotonic() - start > 20:
                     raise RuntimeError(f"{mode}: Servo resize exceeded 20 seconds")
+                process.sample(proc.pid)
                 samples = list(read_samples(proc.pid))
                 sample_rounds += bool(samples)
                 for sample in samples:
@@ -110,6 +154,7 @@ def run(binary: Path, cycles: int, mode: str) -> None:
         raise RuntimeError("gpu: no hardware renderer was reported; a fallback is not a GPU sample")
 
     print(f"{mode}: {frame_count} frames, clean exit, {sample_rounds} fdinfo samples")
+    print(f"  {process.summary()}")
     if renderer:
         print(renderer)
     deltas = usage.delta_ns()

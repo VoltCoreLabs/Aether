@@ -10,6 +10,9 @@ pub enum Control {
     Text(char),
     Enter,
     Backspace,
+    ArrowLeft,
+    ArrowRight,
+    Delete,
     Resize(u32, u32, f32),
     Focus(bool),
     Back,
@@ -50,6 +53,9 @@ impl Control {
             }
             Self::Enter => b[0] = b'E',
             Self::Backspace => b[0] = b'B',
+            Self::ArrowLeft => b[0] = b'<',
+            Self::ArrowRight => b[0] = b'>',
+            Self::Delete => b[0] = b'X',
             Self::Focus(true) => b[0] = b'G',
             Self::Focus(false) => b[0] = b'g',
             Self::Back => b[0] = b'b',
@@ -125,6 +131,9 @@ impl Control {
             }
             b'E' => Some(Self::Enter),
             b'B' => Some(Self::Backspace),
+            b'<' if b[1..] == [0; 12] => Some(Self::ArrowLeft),
+            b'>' if b[1..] == [0; 12] => Some(Self::ArrowRight),
+            b'X' if b[1..] == [0; 12] => Some(Self::Delete),
             b'G' => Some(Self::Focus(true)),
             b'g' => Some(Self::Focus(false)),
             b'b' => Some(Self::Back),
@@ -146,6 +155,25 @@ impl Control {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn web_edit_keys_have_distinct_fixed_frames_without_payload() {
+        for (command, tag) in [
+            (Control::ArrowLeft, b'<'),
+            (Control::ArrowRight, b'>'),
+            (Control::Delete, b'X'),
+        ] {
+            let mut frame = [0; 13];
+            frame[0] = tag;
+            assert_eq!(command.encode().unwrap(), frame);
+            assert_eq!(
+                Control::read(&mut Cursor::new(frame)).unwrap(),
+                Some(command)
+            );
+            frame[12] = 1;
+            assert_eq!(Control::decode(frame), None);
+        }
+    }
+
     #[test]
     fn round_trip_and_reject_invalid() {
         let msg = Control::Pointer(b'D', 42., 10., 0.);

@@ -1,4 +1,5 @@
 """Run from the repository root after building the fixture example."""
+import argparse
 import struct
 import subprocess
 import threading
@@ -15,7 +16,7 @@ if sys.platform == "win32":
         binary = binary.with_suffix(".exe")
 
 
-def check():
+def check(edit_keys=False):
     with subprocess.Popen([binary, "--stream"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
         def packet():
@@ -108,6 +109,19 @@ def check():
             host.stdin.write(b"T" + struct.pack("<III", ord("b"), 0, 0))
             host.stdin.flush()
             wait_for(b"Input: Servoab")
+            if edit_keys:
+                # The existing field has its caret after "Servoab".
+                left, right, delete = (tag + bytes(12) for tag in (b"<", b">", b"X"))
+                for commands, expected in (
+                    (left + b"T" + struct.pack("<III", ord("x"), 0, 0), b"Servoaxb"),
+                    (right + b"T" + struct.pack("<III", ord("y"), 0, 0), b"Servoaxby"),
+                    (left + delete, b"Servoaxb"),
+                ):
+                    host.stdin.write(commands)
+                    host.stdin.flush()
+                    actual = wait_for(b"AETHER_TITLE=Input: ")
+                    if actual != b"AETHER_TITLE=Input: " + expected:
+                        raise RuntimeError(f"Expected field value {expected!r}, got {actual!r}")
             host.stdin.write(b"W" + struct.pack("<fff", 90, 110, -60))
             host.stdin.flush()
             wait_for(b"Scroll: 60")
@@ -126,4 +140,9 @@ def check():
 
 
 if __name__ == "__main__":
-    check()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--edit-keys", action="store_true", help="check caret movement and Delete in the fixture")
+    args = parser.parse_args()
+    if args.edit_keys and binary.name not in ("fixture", "fixture.exe"):
+        parser.error("--edit-keys requires the fixture example")
+    check(edit_keys=args.edit_keys)
