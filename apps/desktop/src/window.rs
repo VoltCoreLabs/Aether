@@ -2,6 +2,7 @@
 mod toolbar;
 use aether::omnibox::{self, Intent};
 use aether::theme::Theme;
+use browser_domain::registry::{Binding, EngineEpoch, Registry, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -49,6 +50,7 @@ struct StartPage {
     page_zoom: u16,
     tab: TabId,
     browser: BrowserState,
+    registry: Registry,
     window_id: WindowId,
     closed: bool,
     use_inter: bool,
@@ -517,14 +519,7 @@ impl StartPage {
         }
     }
 
-    fn new(
-        tab: TabId,
-        engine_host: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
-            .detach();
+    fn initial_browser(tab: TabId) -> (BrowserState, WindowId) {
         let profile_id = ProfileId::new(1).expect("nonzero profile ID");
         let workspace_id = WorkspaceId::new(1).expect("nonzero workspace ID");
         let window_id = WindowId::new(1).expect("nonzero window ID");
@@ -552,6 +547,20 @@ impl StartPage {
         browser
             .dispatch(BrowserCommand::OpenTab { id: tab, window_id })
             .expect("open initial tab");
+        (browser, window_id)
+    }
+
+    fn new(
+        tab: TabId,
+        engine_host: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        let (browser, window_id) = Self::initial_browser(tab);
+        let mut registry = Registry::default();
+        let route = StreamRoute::attach(&mut registry, &browser, window_id, tab);
         let mut page = Self {
             tab,
             frame: None,
@@ -571,6 +580,7 @@ impl StartPage {
             requested_zoom: 100,
             page_zoom: 100,
             browser,
+            registry,
             window_id,
             closed: false,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
@@ -629,8 +639,11 @@ impl StartPage {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
                     .await;
-                if this
+                if !this
                     .update(cx, |this, cx| {
+                        if !route.current(&this.registry, this.tab) {
+                            return false;
+                        }
                         match packet {
                             Packet::Event(s) => {
                                 if let Some(value) = s.strip_prefix("AETHER_URL=") {
@@ -685,19 +698,76 @@ impl StartPage {
                             }
                         }
                         cx.notify();
+                        true
                     })
-                    .is_err()
+                    .unwrap_or(false)
                 {
                     return;
                 }
             }
             let _ = this.update(cx, |this, cx| {
-                this.status = "Servo disconnected".into();
+                if !route.retire(&mut this.registry, this.tab) {
+                    return;
+                }
+                this.input = None;
+                this.local_origin = None;
+                this.address.clear();
+                this.page_title.clear();
+                this.loading = false;
+                this.cursor = gpui::CursorStyle::Arrow;
+                this.bounds.set(Bounds::default());
+                this.last_size.set((0, 0, 0));
+                this.scale.set(1.);
+                if let Some(frame) = this.frame.take() {
+                    cx.drop_image(frame, None);
+                }
+                this.status = "Нет связи с Servo".into();
                 cx.notify();
             });
         })
         .detach();
         page
+    }
+}
+
+/// AE01 carries a single WebView per child stream. The desktop, not the
+/// incoming packet, owns the route. A retained hidden tab keeps its binding.
+#[derive(Clone, Copy)]
+struct StreamRoute {
+    binding: Binding,
+    epoch: EngineEpoch,
+}
+
+impl StreamRoute {
+    fn attach(
+        registry: &mut Registry,
+        browser: &BrowserState,
+        window: WindowId,
+        tab: TabId,
+    ) -> Self {
+        let view = ViewId::new(1).expect("single AE01 view");
+        Self {
+            binding: registry
+                .bind(browser, window, tab, view)
+                .expect("initial tab belongs to this window"),
+            epoch: registry.engine_epoch(),
+        }
+    }
+
+    fn current(self, registry: &Registry, tab: TabId) -> bool {
+        registry.engine_epoch() == self.epoch
+            && self.binding.tab() == tab
+            && registry.lookup(self.binding.view()) == Some(self.binding)
+    }
+
+    fn retire(self, registry: &mut Registry, tab: TabId) -> bool {
+        if !self.current(registry, tab) {
+            return false;
+        }
+        // Fail closed on sequence exhaustion: this stream has exactly one view.
+        registry
+            .invalidate_engine(self.epoch)
+            .unwrap_or_else(|_| registry.detach(self.binding))
     }
 }
 
@@ -745,6 +815,38 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
         "RowResize" => G::ResizeRow,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod stream_route_tests {
+    use super::*;
+
+    #[test]
+    fn old_stream_and_wrong_tab_cannot_retire_a_live_binding() {
+        let tab = TabId::new(1).unwrap();
+        let other = TabId::new(2).unwrap();
+        let (browser, owner) = StartPage::initial_browser(tab);
+        let mut registry = Registry::default();
+        let initial = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert!(initial.current(&registry, tab));
+        assert!(!initial.current(&registry, other));
+        assert!(!initial.retire(&mut registry, other));
+
+        // Reusing a view ID within one engine changes the binding generation.
+        assert!(registry.detach(initial.binding));
+        let next = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert_eq!(next.epoch, initial.epoch);
+        assert!(!initial.current(&registry, tab));
+        assert!(!initial.retire(&mut registry, tab));
+        let pending = registry.navigate(next.binding).unwrap();
+        assert!(next.retire(&mut registry, tab));
+
+        let replacement = StreamRoute::attach(&mut registry, &browser, owner, tab);
+        assert_ne!(replacement.epoch, next.epoch);
+        assert!(!next.retire(&mut registry, tab));
+        assert!(!registry.complete(pending));
+        assert!(replacement.current(&registry, tab));
+    }
 }
 
 #[cfg(test)]
