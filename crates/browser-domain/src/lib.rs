@@ -180,6 +180,12 @@ pub enum BrowserCommand {
     CreateTab {
         window_id: WindowId,
     },
+    /// Allocate an ID above every window previously opened in this state.
+    /// The new ID is returned in [`BrowserEvent::WindowOpened`].
+    CreateWindow {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
     /// Window IDs are single-use for the lifetime of this state, even after close.
     OpenWindow {
         id: WindowId,
@@ -330,6 +336,8 @@ pub enum BrowserError {
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
+    /// No larger automatic window ID is representable.
+    WindowIdExhausted,
     /// Automatic allocation cannot advance past the highest representable ID.
     TabIdExhausted,
     EmptyName,
@@ -356,6 +364,7 @@ pub struct BrowserState {
     // Host callbacks carry only WindowId. Retire closed IDs, but allow
     // previously unseen IDs in any order during session restoration.
     retired_windows: HashSet<WindowId>,
+    highest_window_id: Option<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
 }
@@ -415,6 +424,22 @@ impl BrowserState {
                     .and_then(TabId::new)
                     .ok_or(BrowserError::TabIdExhausted)?;
                 BrowserEvent::TabOpened { id, window_id }
+            }
+            BrowserCommand::CreateWindow {
+                profile_id,
+                workspace_id,
+            } => {
+                let id = self
+                    .highest_window_id
+                    .map_or(0, WindowId::get)
+                    .checked_add(1)
+                    .and_then(WindowId::new)
+                    .ok_or(BrowserError::WindowIdExhausted)?;
+                BrowserEvent::WindowOpened {
+                    id,
+                    profile_id,
+                    workspace_id,
+                }
             }
             BrowserCommand::OpenWindow {
                 id,
@@ -628,6 +653,9 @@ impl BrowserState {
                         closed: vec![],
                     },
                 );
+                // Advance only after successful validation, including replay
+                // and explicit out-of-order opens during session restoration.
+                self.highest_window_id = self.highest_window_id.max(Some(id));
             }
             BrowserEvent::WindowClosed { window_id } => {
                 let window = self
