@@ -1,6 +1,8 @@
-//! Workspace-local folder hierarchy. Only parent links are stored, so a move
-//! changes one link and leaves all descendants attached to the same subtree.
-use super::{BrowserError, BrowserState, FolderId, ProfileId, WorkspaceId, normalized_name};
+//! Workspace-local hierarchy with one ordered list per non-empty sibling group.
+//! A move updates the parent link and sibling lists, never the descendants.
+use super::{
+    BrowserError, BrowserState, FolderId, ProfileId, WorkspaceId, move_before, normalized_name,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Folder {
@@ -37,6 +39,19 @@ impl BrowserState {
         self.folders.iter().filter_map(move |(&id, folder)| {
             (folder.workspace_id == workspace_id).then_some((id, folder))
         })
+    }
+
+    /// Direct children in display order. None selects roots. Unknown or
+    /// mismatched workspace/parent pairs have no children.
+    pub fn folder_children(
+        &self,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+    ) -> &[FolderId] {
+        self.folder_order
+            .get(&(workspace_id, parent))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     fn check_workspace(
@@ -88,6 +103,10 @@ impl BrowserState {
                 name,
             },
         );
+        self.folder_order
+            .entry((workspace_id, parent))
+            .or_default()
+            .push(id);
         Ok(())
     }
 
@@ -99,7 +118,10 @@ impl BrowserState {
         parent: Option<FolderId>,
     ) -> Result<(), BrowserError> {
         self.check_workspace(profile_id, workspace_id)?;
-        self.folder_in(id, workspace_id)?;
+        let previous = self.folder_in(id, workspace_id)?.parent;
+        if previous == parent {
+            return Ok(());
+        }
 
         // Walk upward before mutating, without recursion even for deep trees.
         let mut cursor = parent;
@@ -109,10 +131,58 @@ impl BrowserState {
             }
             cursor = self.folder_in(ancestor, workspace_id)?.parent;
         }
-        self.folders
+        let folder = self
+            .folders
             .get_mut(&id)
-            .ok_or(BrowserError::FolderNotFound)?
-            .parent = parent;
+            .ok_or(BrowserError::FolderNotFound)?;
+        let key = (workspace_id, previous);
+        let old = self
+            .folder_order
+            .get_mut(&key)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let index = old
+            .iter()
+            .position(|&item| item == id)
+            .ok_or(BrowserError::FolderNotFound)?;
+        old.remove(index);
+        if old.is_empty() {
+            self.folder_order.remove(&key);
+        }
+        self.folder_order
+            .entry((workspace_id, parent))
+            .or_default()
+            .push(id);
+        folder.parent = parent;
+        Ok(())
+    }
+
+    pub(super) fn reorder_folder(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+        before: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        for candidate in [Some(id), before].into_iter().flatten() {
+            if self.folder_in(candidate, workspace_id)?.parent != parent {
+                return Err(BrowserError::FolderParentMismatch);
+            }
+        }
+        let siblings = self
+            .folder_order
+            .get_mut(&(workspace_id, parent))
+            .ok_or(BrowserError::FolderNotFound)?;
+        let position = |target| {
+            siblings
+                .iter()
+                .position(|&item| item == target)
+                .ok_or(BrowserError::FolderNotFound)
+        };
+        let from = position(id)?;
+        let to = before.map(position).transpose()?.unwrap_or(siblings.len());
+        move_before(siblings, from, to);
         Ok(())
     }
 }
