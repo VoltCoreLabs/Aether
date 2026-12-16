@@ -6,6 +6,9 @@ use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
 use std::time::Duration;
 
+#[path = "motion.rs"]
+mod motion;
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Back,
@@ -189,34 +192,8 @@ impl Render for Hint {
 
 const LOADING: &[u8] = include_bytes!("../../../assets/icons/spinner-gap.svg");
 
-pub(super) fn reduce_motion(platform: bool, value: Option<&str>) -> bool {
-    platform || value == Some("1")
-}
-
 pub(super) fn initialize_motion(cx: &mut App) {
-    let motion = reduce_motion(
-        cx.reduce_motion(),
-        std::env::var("AETHER_REDUCE_MOTION").ok().as_deref(),
-    );
-    cx.set_reduce_motion(motion);
-
-    // Keep an explicit user preference, and do not delay opening the window.
-    #[cfg(target_os = "linux")]
-    if !motion {
-        cx.spawn(async move |cx| {
-            if let Ok(settings) = ashpd::desktop::settings::Settings::new().await
-                && portal_reduced_motion(settings.reduced_motion().await.ok())
-            {
-                cx.update(|app| app.set_reduce_motion(true));
-            }
-        })
-        .detach();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn portal_reduced_motion(value: Option<ashpd::desktop::settings::ReducedMotion>) -> bool {
-    value == Some(ashpd::desktop::settings::ReducedMotion::ReducedMotion)
+    motion::initialize(cx);
 }
 
 pub(super) fn loading_indicator(colors: Palette) -> impl IntoElement {
@@ -298,23 +275,5 @@ mod tests {
             assert!(ids.insert(action.id()));
             assert!(!action.label().is_empty());
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn portal_motion_falls_back_when_the_setting_is_unavailable() {
-        use ashpd::desktop::settings::ReducedMotion;
-        assert!(portal_reduced_motion(Some(ReducedMotion::ReducedMotion)));
-        assert!(!portal_reduced_motion(Some(ReducedMotion::NoPreference)));
-        assert!(!portal_reduced_motion(None));
-    }
-
-    #[test]
-    fn explicit_reduced_motion_preserves_system_request() {
-        assert!(reduce_motion(true, None));
-        assert!(reduce_motion(true, Some("0")));
-        assert!(reduce_motion(false, Some("1")));
-        assert!(!reduce_motion(false, None));
-        assert!(!reduce_motion(false, Some("0")));
     }
 }
