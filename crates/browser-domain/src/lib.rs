@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 use std::{collections::HashMap, num::NonZeroU64};
 
 macro_rules! id_type {
