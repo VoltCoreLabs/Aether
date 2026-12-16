@@ -1,5 +1,6 @@
 use browser_domain::{
-    profile_catalog::{ProfileCatalog, ProfileCatalogError},
+    BrowserCommand, BrowserState, ProfileId,
+    profile_catalog::{ProfileBindingError, ProfileCatalog, ProfileCatalogError},
     profile_storage_id::ProfileStorageId,
 };
 
@@ -47,4 +48,64 @@ fn missing_profiles_and_invalid_names_do_not_select_or_create_a_default() {
     let result =
         ProfileCatalog::from_entries([(id(1), "Valid".into()), (id(2), "\t \u{2003}\n".into())]);
     assert_eq!(result, Err(ProfileCatalogError::EmptyName(id(2))));
+}
+
+fn live(n: u64) -> ProfileId {
+    ProfileId::new(n).unwrap()
+}
+
+fn profiles() -> (ProfileCatalog, BrowserState) {
+    let catalog = ProfileCatalog::from_entries([
+        (id(1), "Work".into()),
+        (id(2), "Work".into()),
+        (id(3), "Work".into()),
+    ])
+    .unwrap();
+    let mut state = BrowserState::default();
+    for n in 1..=3 {
+        state
+            .dispatch(BrowserCommand::CreateProfile {
+                id: live(n),
+                name: "Work".into(),
+            })
+            .unwrap();
+    }
+    (catalog, state)
+}
+
+#[test]
+fn explicit_pairs_ignore_display_names_and_numeric_coincidences() {
+    let (catalog, state) = profiles();
+    let bindings = catalog
+        .bind_profiles(&state, [(id(1), live(2)), (id(2), live(1))])
+        .unwrap();
+    assert_eq!(bindings.live_id(id(1)), Some(live(2)));
+    assert_eq!(bindings.storage_id(live(2)), Some(id(1)));
+    assert_eq!(bindings.live_id(id(2)), Some(live(1)));
+    assert_eq!(bindings.storage_id(live(1)), Some(id(2)));
+    assert_eq!(bindings.live_id(id(3)), None);
+    assert_eq!(bindings.storage_id(live(3)), None);
+}
+
+#[test]
+fn unknown_or_repeated_ids_reject_the_whole_binding_set() {
+    use ProfileBindingError::{DuplicateLive, DuplicateStorage, UnknownLive, UnknownStorage};
+    let (catalog, state) = profiles();
+    for (storage, runtime, error) in [
+        (id(9), live(2), UnknownStorage(id(9))),
+        (id(2), live(9), UnknownLive(live(9))),
+        (id(1), live(2), DuplicateStorage(id(1))),
+        (id(2), live(1), DuplicateLive(live(1))),
+        (id(1), live(1), DuplicateStorage(id(1))),
+    ] {
+        assert_eq!(
+            catalog
+                .bind_profiles(&state, [(id(1), live(1)), (storage, runtime)])
+                .unwrap_err(),
+            error
+        );
+    }
+    let empty = catalog.bind_profiles(&state, []).unwrap();
+    assert_eq!(empty.live_id(id(1)), None);
+    assert_eq!(empty.storage_id(live(1)), None);
 }
