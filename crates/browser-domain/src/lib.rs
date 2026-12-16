@@ -44,6 +44,10 @@ pub enum ProfileMode {
 pub struct Profile {
     id: ProfileId,
     mode: ProfileMode,
+    // Use pointer identity for live bindings, not value equality. Like Tab,
+    // this stays equal across independent replays for domain comparisons.
+    // State clones retain the opening of profiles already present.
+    opening: std::sync::Arc<()>,
     workspace_ids: Vec<WorkspaceId>,
     name: String,
 }
@@ -496,6 +500,7 @@ impl BrowserState {
             Profile {
                 id,
                 mode,
+                opening: std::sync::Arc::new(()),
                 name,
                 workspace_ids: Vec::new(),
             },

@@ -1,7 +1,10 @@
 use super::{
     BrowserState, ProfileId, ProfileMode, normalized_name, profile_storage_id::ProfileStorageId,
 };
-use std::collections::{BTreeMap, HashMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, HashMap, btree_map::Entry},
+    sync::Arc,
+};
 
 /// Profile metadata keyed by durable storage ID, not display name.
 ///
@@ -48,12 +51,20 @@ impl ProfileCatalog {
     }
 }
 
-/// An immutable, one-to-one snapshot for one live model. Rebuild when that
-/// model changes. These identifiers do not grant access to profile storage.
+/// Immutable one-to-one associations for specific live profile openings.
+/// The numeric accessors report the stored mapping only. Use
+/// [`Self::storage_id_in`] when referring to a profile in a live model.
+/// Neither accessor grants access to profile storage.
 #[derive(Debug)]
 pub struct ProfileBindings {
     by_storage: HashMap<ProfileStorageId, ProfileId>,
-    by_live: HashMap<ProfileId, ProfileStorageId>,
+    by_live: HashMap<ProfileId, LiveProfileBinding>,
+}
+
+#[derive(Debug)]
+struct LiveProfileBinding {
+    storage: ProfileStorageId,
+    opening: Arc<()>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,7 +101,11 @@ impl ProfileCatalog {
             if by_storage.insert(storage, live).is_some() {
                 return Err(ProfileBindingError::DuplicateStorage(storage));
             }
-            if by_live.insert(live, storage).is_some() {
+            let binding = LiveProfileBinding {
+                storage,
+                opening: Arc::clone(&profile.opening),
+            };
+            if by_live.insert(live, binding).is_some() {
                 return Err(ProfileBindingError::DuplicateLive(live));
             }
         }
@@ -102,11 +117,25 @@ impl ProfileCatalog {
 }
 
 impl ProfileBindings {
+    /// Inspect the stored mapping; this cannot verify any current model.
     pub fn live_id(&self, storage: ProfileStorageId) -> Option<ProfileId> {
         self.by_storage.get(&storage).copied()
     }
 
+    /// Inspect the stored mapping; this cannot verify any current model.
     pub fn storage_id(&self, live: ProfileId) -> Option<ProfileStorageId> {
-        self.by_live.get(&live).copied()
+        self.by_live.get(&live).map(|binding| binding.storage)
+    }
+
+    /// Return the storage ID only when this state has the same live regular
+    /// profile opening used to create the binding. Independently created or
+    /// replayed profiles do not match, even with identical IDs and names.
+    /// Cloning the state preserves existing openings. This is a lookup only,
+    /// not a permission to open or write any files.
+    pub fn storage_id_in(&self, state: &BrowserState, live: ProfileId) -> Option<ProfileStorageId> {
+        let binding = self.by_live.get(&live)?;
+        let profile = state.profile(live)?;
+        (profile.mode() == ProfileMode::Regular && Arc::ptr_eq(&binding.opening, &profile.opening))
+            .then_some(binding.storage)
     }
 }
