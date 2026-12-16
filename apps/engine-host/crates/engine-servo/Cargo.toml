@@ -11,6 +11,10 @@ local-views = []
 name = "local_views"
 required-features = ["local-views"]
 
+[[example]]
+name = "local_views_gpui_fixture"
+required-features = ["local-views"]
+
 [lints.rust]
 unsafe_code = "forbid"
 [dependencies]
