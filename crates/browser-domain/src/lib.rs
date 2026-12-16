@@ -263,6 +263,13 @@ pub enum BrowserCommand {
         window_id: WindowId,
         focused: bool,
     },
+    /// Set a folder's own expansion state without changing its descendants.
+    SetFolderCollapsed {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        collapsed: bool,
+    },
     /// Configure, swap or resize a two-tab split; None removes the layout.
     /// This does not activate a tab or request native focus.
     SetSplit {
@@ -352,6 +359,12 @@ pub enum BrowserEvent {
     WindowFocusReported {
         window_id: WindowId,
         focused: bool,
+    },
+    FolderCollapseSet {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        collapsed: bool,
     },
     SplitSet {
         window_id: WindowId,
@@ -561,6 +574,17 @@ impl BrowserState {
             BrowserCommand::ReportWindowFocus { window_id, focused } => {
                 BrowserEvent::WindowFocusReported { window_id, focused }
             }
+            BrowserCommand::SetFolderCollapsed {
+                id,
+                profile_id,
+                workspace_id,
+                collapsed,
+            } => BrowserEvent::FolderCollapseSet {
+                id,
+                profile_id,
+                workspace_id,
+                collapsed,
+            },
             BrowserCommand::SetSplit { window_id, split } => {
                 BrowserEvent::SplitSet { window_id, split }
             }
@@ -829,6 +853,12 @@ impl BrowserState {
                     self.focused_window = None;
                 }
             }
+            BrowserEvent::FolderCollapseSet {
+                id,
+                profile_id,
+                workspace_id,
+                collapsed,
+            } => self.set_folder_collapsed(id, profile_id, workspace_id, collapsed)?,
             BrowserEvent::SplitSet { window_id, split } => {
                 let window = self
                     .windows

@@ -9,9 +9,15 @@ pub struct Folder {
     workspace_id: WorkspaceId,
     parent: Option<FolderId>,
     name: String,
+    collapsed: bool,
 }
 
 impl Folder {
+    /// This folder's own setting, independent of any collapsed ancestors.
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
     pub fn workspace_id(&self) -> WorkspaceId {
         self.workspace_id
     }
@@ -26,6 +32,45 @@ impl Folder {
 }
 
 impl BrowserState {
+    /// Whether this node is visible in the specified workspace tree. Only
+    /// ancestors hide a row, so a collapsed folder can still be expanded.
+    /// No cached visibility needs to be invalidated when moving a subtree.
+    pub fn is_folder_visible(
+        &self,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        id: FolderId,
+    ) -> Result<bool, BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let mut current = self.folder_in(id, workspace_id)?;
+        while let Some(parent) = current.parent {
+            current = self.folder_in(parent, workspace_id)?;
+            if current.collapsed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn set_folder_collapsed(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        collapsed: bool,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(BrowserError::FolderNotFound)?;
+        if folder.workspace_id != workspace_id {
+            return Err(BrowserError::FolderWorkspaceMismatch);
+        }
+        folder.collapsed = collapsed;
+        Ok(())
+    }
+
     pub fn folder(&self, id: FolderId) -> Option<&Folder> {
         self.folders.get(&id)
     }
@@ -117,6 +162,7 @@ impl BrowserState {
         self.folders.insert(
             id,
             Folder {
+                collapsed: false,
                 workspace_id,
                 parent,
                 name,
