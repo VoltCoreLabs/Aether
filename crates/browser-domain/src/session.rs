@@ -86,8 +86,8 @@ impl BrowserState {
         }
 
         let mut next = self.clone();
-        let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
         for window in windows {
+            let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
             let window_id = window.id;
             apply(BrowserEvent::WindowOpened {
                 id: window_id,
@@ -103,10 +103,17 @@ impl BrowserState {
             for &tab_id in window.recently_closed.iter().rev() {
                 apply(BrowserEvent::TabClosed { window_id, tab_id })?;
             }
-            // Activation events move a tab to the most recent end.
-            for &tab_id in window.tab_recency.iter().rev() {
-                apply(BrowserEvent::TabActivated { window_id, tab_id })?;
-            }
+            // Validation proved that recency is a permutation of the open IDs.
+            // Reuse the staged window's buffer in oldest-first order instead
+            // of scanning it once per activation. The live state is untouched.
+            let restored = next
+                .windows
+                .get_mut(&window_id)
+                .ok_or(RestoreLayoutError::Domain(BrowserError::WindowNotFound))?;
+            restored.mru.clear();
+            restored
+                .mru
+                .extend(window.tab_recency.iter().rev().copied());
         }
         *self = next;
         Ok(())
