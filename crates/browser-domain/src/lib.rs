@@ -129,6 +129,13 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
     },
+    /// Move a tab before another in its window, or to the end with `None`.
+    /// Moving a tab before itself leaves the order unchanged.
+    MoveTab {
+        window_id: WindowId,
+        tab_id: TabId,
+        before: Option<TabId>,
+    },
     OpenTab {
         id: TabId,
         window_id: WindowId,
@@ -162,6 +169,12 @@ pub enum BrowserEvent {
         id: WindowId,
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
+    },
+    /// A strip-order change, independent of activation history.
+    TabMoved {
+        window_id: WindowId,
+        tab_id: TabId,
+        before: Option<TabId>,
     },
     TabOpened {
         id: TabId,
@@ -247,6 +260,15 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
             },
+            BrowserCommand::MoveTab {
+                window_id,
+                tab_id,
+                before,
+            } => BrowserEvent::TabMoved {
+                window_id,
+                tab_id,
+                before,
+            },
             BrowserCommand::OpenTab { id, window_id } => BrowserEvent::TabOpened { id, window_id },
             BrowserCommand::CloseTab { window_id, tab_id } => {
                 BrowserEvent::TabClosed { window_id, tab_id }
@@ -291,6 +313,39 @@ impl BrowserState {
                         name,
                     },
                 );
+            }
+            BrowserEvent::TabMoved {
+                window_id,
+                tab_id,
+                before,
+            } => {
+                let window = self
+                    .windows
+                    .get_mut(&window_id)
+                    .ok_or(BrowserError::WindowNotFound)?;
+                let position = |id| {
+                    if !self.tabs.contains_key(&id) {
+                        return Err(BrowserError::TabNotFound);
+                    }
+                    window
+                        .tabs
+                        .iter()
+                        .position(|&candidate| candidate == id)
+                        .ok_or(BrowserError::TabNotInWindow)
+                };
+                let from = position(tab_id)?;
+                let to = match before {
+                    Some(anchor) => position(anchor)?,
+                    None => window.tabs.len(),
+                };
+
+                // Resolve both IDs first. Moving forward excludes the anchor;
+                // moving backward shifts it right to make room for the tab.
+                if from < to {
+                    window.tabs[from..to].rotate_left(1);
+                } else if from > to {
+                    window.tabs[to..=from].rotate_right(1);
+                }
             }
             BrowserEvent::WindowOpened {
                 id,
