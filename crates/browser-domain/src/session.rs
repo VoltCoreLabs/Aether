@@ -9,6 +9,7 @@ use std::collections::HashSet;
 pub struct ProfileLayout {
     profile_id: ProfileId,
     windows: Vec<WindowLayout>,
+    workspace_ids: Vec<WorkspaceId>,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -29,6 +30,8 @@ pub struct WindowLayout {
 pub enum RestoreLayoutError {
     Domain(BrowserError),
     ProfileHasWindows(ProfileId),
+    ProfileMismatch,
+    WorkspaceSetMismatch(ProfileId),
     InvalidActiveTab(WindowId),
     InvalidTabRecency(WindowId),
     TooManyClosedTabs(WindowId),
@@ -64,18 +67,55 @@ impl BrowserState {
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
     /// Recently closed IDs stay closed. No engine views are created.
+    /// Existing workspace order is unchanged. For a full [`ProfileLayout`]
+    /// use [`Self::restore_profile_snapshot`] instead.
     pub fn restore_profile_layout(
         &mut self,
         profile_id: ProfileId,
         windows: &[WindowLayout],
     ) -> Result<(), RestoreLayoutError> {
-        self.profile(profile_id)
+        self.restore_layout(profile_id, windows, None)
+    }
+
+    /// Atomically restore windows and workspace display order for the selected
+    /// profile. The target must have no windows and exactly the same registered
+    /// workspace IDs. This never creates, removes or renames a workspace.
+    pub fn restore_profile_snapshot(
+        &mut self,
+        profile_id: ProfileId,
+        snapshot: &ProfileLayout,
+    ) -> Result<(), RestoreLayoutError> {
+        if profile_id != snapshot.profile_id {
+            return Err(RestoreLayoutError::ProfileMismatch);
+        }
+        self.restore_layout(
+            profile_id,
+            snapshot.windows(),
+            Some(snapshot.workspace_ids()),
+        )
+    }
+
+    fn restore_layout(
+        &mut self,
+        profile_id: ProfileId,
+        windows: &[WindowLayout],
+        order: Option<&[WorkspaceId]>,
+    ) -> Result<(), RestoreLayoutError> {
+        let profile = self
+            .profile(profile_id)
             .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?;
         if self.windows.values().any(|w| w.profile_id() == profile_id) {
             return Err(RestoreLayoutError::ProfileHasWindows(profile_id));
         }
-        if windows.is_empty() {
+        let reorder = order.filter(|ids| *ids != profile.workspace_ids());
+        if windows.is_empty() && reorder.is_none() {
             return Ok(());
+        }
+        if let Some(ids) = reorder {
+            let mut remaining: HashSet<_> = profile.workspace_ids().iter().copied().collect();
+            if ids.len() != remaining.len() || !ids.iter().all(|id| remaining.remove(id)) {
+                return Err(RestoreLayoutError::WorkspaceSetMismatch(profile_id));
+            }
         }
 
         for window in windows {
@@ -86,6 +126,13 @@ impl BrowserState {
         }
 
         let mut next = self.clone();
+        if let Some(ids) = reorder {
+            next.profiles
+                .get_mut(&profile_id)
+                .ok_or(RestoreLayoutError::Domain(BrowserError::ProfileNotFound))?
+                .workspace_ids
+                .copy_from_slice(ids);
+        }
         for window in windows {
             let mut apply = |event| next.reduce(event).map_err(RestoreLayoutError::Domain);
             let window_id = window.id;
@@ -121,7 +168,8 @@ impl BrowserState {
 
     /// Capture one profile without borrowing the live model after this call.
     pub fn profile_layout(&self, profile_id: ProfileId) -> Result<ProfileLayout, BrowserError> {
-        self.profile(profile_id)
+        let profile = self
+            .profile(profile_id)
             .ok_or(BrowserError::ProfileNotFound)?;
         let mut windows: Vec<_> = self
             .windows
@@ -139,6 +187,7 @@ impl BrowserState {
         windows.sort_unstable_by_key(|window| window.id);
         Ok(ProfileLayout {
             profile_id,
+            workspace_ids: profile.workspace_ids().to_vec(),
             windows,
         })
     }
@@ -147,6 +196,11 @@ impl BrowserState {
 impl ProfileLayout {
     pub fn profile_id(&self) -> ProfileId {
         self.profile_id
+    }
+
+    /// Workspace display order, including workspaces without any open window.
+    pub fn workspace_ids(&self) -> &[WorkspaceId] {
+        &self.workspace_ids
     }
 
     /// All windows in ascending ID order, including empty ones.
