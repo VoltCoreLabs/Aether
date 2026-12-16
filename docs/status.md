@@ -223,6 +223,13 @@ IPC и передача кадров отсутствуют.
 - fmt, clippy, build и test обоих workspace прошли, `check-deps.sh`
   подтвердил Servo 0.9.0. Проверка не доказывает остановку внутренних
   задач Servo, работу split view, восстановление GPU или смену монитора.
+- В Windows CI на `0859d9e` тест `visibility` падал до первой проверки:
+  `RequiredExtensionUnavailable` при создании программной поверхности WGL.
+  Для тестов и примеров Windows включён `no-wgl` из Servo 0.9.0 (ANGLE/WARP).
+  Сценарий и проверки не изменены. В `cargo tree --locked` обычная сборка
+  Windows сохраняет WGL; на Linux и обеих архитектурах macOS граф без ANGLE.
+  На Linux прошли все 7 тестов движка и пример `input`; исполнение на Windows
+  требует новой проверки CI.
 
 ## P02.5 · IN_PROGRESS · Windows x64
 
