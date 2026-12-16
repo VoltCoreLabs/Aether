@@ -29,6 +29,7 @@ struct Probe {
     frame: Cell<bool>,
     events: RefCell<Vec<Event>>,
     local_port: Cell<Option<u16>>,
+    blocked_popups: Cell<u32>,
 }
 
 #[derive(Debug)]
@@ -71,6 +72,14 @@ impl WebViewDelegate for Probe {
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
         self.events.borrow_mut().push(Event::Cursor(cursor));
     }
+    fn request_create_new(&self, _: WebView, request: servo::CreateNewWebViewRequest) {
+        // Servo 0.9 denies the request when dropped without building a view.
+        // Never redirect a popup to its parent while multiple windows are unsupported.
+        drop(request);
+        self.blocked_popups
+            .set(self.blocked_popups.get().saturating_add(1));
+    }
+
     fn request_navigation(&self, _: WebView, request: servo::NavigationRequest) {
         let allowed = self.local_port.get().is_some_and(|port| {
             is_allowed_local_url(std::num::NonZeroU16::new(port), &request.url)
@@ -130,6 +139,12 @@ impl Engine {
             let _ = tx.try_send(());
         }
     }
+    /// Number of denied auxiliary views since the current WebView was opened.
+    /// No URLs or per-request data are retained. Closing the view clears it.
+    pub fn blocked_popup_count(&self) -> u32 {
+        self.probe.blocked_popups.get()
+    }
+
     pub fn events(&self) -> Vec<Event> {
         self.probe.events.take()
     }
