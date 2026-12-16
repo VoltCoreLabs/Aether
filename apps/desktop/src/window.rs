@@ -731,6 +731,7 @@ impl StartPage {
                 this.local_origin = None;
                 this.address.clear();
                 this.page_title.clear();
+                this.title_changed = true;
                 this.loading = false;
                 this.cursor = gpui::CursorStyle::Arrow;
                 this.bounds.set(Bounds::default());

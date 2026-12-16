@@ -10,6 +10,7 @@ struct KeyboardProbe {
     close_after_frame: bool,
     disconnect_after_frame: bool,
     previous_route: Option<StreamRoute>,
+    title_reset_requested: Rc<Cell<bool>>,
     deadline: Instant,
     passed: Rc<Cell<bool>>,
 }
@@ -30,28 +31,53 @@ impl KeyboardProbe {
         if self.disconnect_after_frame {
             if self.previous_route.is_none()
                 && page.frame.is_some()
-                && page.local_origin.is_some()
+                && let Some(origin) = page.local_origin.as_ref()
                 && !page.page_title.is_empty()
                 && !page.loading
                 && page.bounds.get().size.width > px(0.)
                 && page.bounds.get().size.height > px(0.)
             {
-                let route = StreamRoute {
-                    binding: page.registry.for_tab(page.tab).expect("bound live view"),
-                    epoch: page.registry.engine_epoch(),
-                };
-                assert!(route.current(&page.registry, page.tab));
-                self.previous_route = Some(route);
-                // Close only this example's command pipe. The real host exits on
-                // EOF; the normal reader must then retire the view on its own.
-                self.page.update(cx, |page, cx| {
-                    assert!(page.input.take().is_some());
-                    cx.notify();
-                });
+                let expected_title = window_title(&page.page_title, page.closed);
+                if self.stage == 0 {
+                    // The initial page is titled Aether, so it cannot expose a
+                    // native title left behind by a normal disconnect.
+                    let about = origin.join("/about").expect("local about page");
+                    self.page.update(cx, |page, cx| {
+                        page.address_input = about.to_string();
+                        page.submit_address(cx);
+                    });
+                    self.stage = 1;
+                } else if !page.title_changed && expected_title != "Aether" {
+                    let native_title = window.window_title();
+                    assert!(native_title.is_empty() || native_title == expected_title);
+                    let route = StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("bound live view"),
+                        epoch: page.registry.engine_epoch(),
+                    };
+                    assert!(route.current(&page.registry, page.tab));
+                    self.previous_route = Some(route);
+                    // Close only this example's command pipe. The real host exits on
+                    // EOF; the normal reader must then retire the view on its own.
+                    self.page.update(cx, |page, cx| {
+                        assert!(page.input.take().is_some());
+                        cx.notify();
+                    });
+                }
             } else if let Some(previous) = self.previous_route
                 && page.registry.engine_epoch() != previous.epoch
             {
-                let retired = !previous.current(&page.registry, page.tab)
+                if page.title_changed {
+                    // The notification may arrive just before the render that
+                    // applies the title. Check again after that render.
+                    window.refresh();
+                    self.schedule(window);
+                    return;
+                }
+                let native_title = window.window_title();
+                let title_reset = self.title_reset_requested.get()
+                    && (native_title.is_empty() || native_title == "Aether");
+                let retired = title_reset
+                    && !previous.current(&page.registry, page.tab)
                     && page.registry.for_tab(page.tab).is_none()
                     && page.registry.lookup(previous.binding.view()).is_none()
                     && page.frame.is_none()
@@ -67,10 +93,10 @@ impl KeyboardProbe {
                     && page.status == "Нет связи с Servo";
                 if !retired {
                     eprintln!(
-                        "Stale state after EOF: frame={}, origin={}, title={}, loading={}",
+                        "Stale state after EOF: frame={}, origin={}, title={:?}, native_title={native_title:?}, title_reset={title_reset}, loading={}",
                         page.frame.is_some(),
                         page.local_origin.is_some(),
-                        !page.page_title.is_empty(),
+                        page.page_title,
                         page.loading
                     );
                 }
@@ -206,12 +232,29 @@ fn main() {
         let open = cx.open_window(WindowOptions::default(), move |window, cx| {
             window.set_window_title("Aether • Keyboard smoke");
             let page = cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx));
+            let title_reset_requested = Rc::new(Cell::new(false));
+            if disconnect_after_frame {
+                let observed = title_reset_requested.clone();
+                // Some GPUI backends do not expose their current native title.
+                // Observe the EOF invalidation before render consumes it there.
+                cx.observe(&page, move |page, cx| {
+                    let page = page.read(cx);
+                    if page.status == "Нет связи с Servo"
+                        && page.registry.for_tab(page.tab).is_none()
+                        && page.title_changed
+                    {
+                        observed.set(true);
+                    }
+                })
+                .detach();
+            }
             KeyboardProbe {
                 page: page.clone(),
                 stage: 0,
                 close_after_frame,
                 disconnect_after_frame,
                 previous_route: None,
+                title_reset_requested,
                 deadline: Instant::now() + Duration::from_secs(10),
                 passed: finished,
             }
