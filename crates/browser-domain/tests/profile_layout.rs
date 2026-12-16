@@ -108,3 +108,92 @@ fn a_hundred_open_tabs_keep_strip_order_but_only_one_is_active() {
     assert_eq!(layout.windows()[0].active_tab, Some(tab_id));
     assert!(layout.active_tabs().eq([(window_id, tab_id)]));
 }
+
+#[test]
+fn lazy_candidates_follow_the_snapshot_only_while_active_and_unbound() {
+    use browser_domain::registry::{Registry, ViewId};
+
+    let mut state = BrowserState::default();
+    let owner = profile(&mut state, 1);
+    let first = window(&mut state, owner, 1);
+    let second = window(&mut state, owner, 2);
+    let [a, b, c] = [1, 2, 3].map(|n| TabId::new(n).unwrap());
+    for (id, window_id) in [(a, first), (b, first), (c, second)] {
+        state.dispatch(OpenTab { id, window_id }).unwrap();
+    }
+    let snapshot = state.profile_layout(owner).unwrap();
+    let mut registry = Registry::default();
+    assert!(
+        snapshot
+            .lazy_candidates(&state, &registry)
+            .eq([(first, b), (second, c)])
+    );
+
+    let shown = registry
+        .bind(&state, first, b, ViewId::new(1).unwrap())
+        .unwrap();
+    assert!(
+        snapshot
+            .lazy_candidates(&state, &registry)
+            .eq([(second, c)])
+    );
+    assert!(registry.detach(shown));
+    state
+        .dispatch(ActivateTab {
+            window_id: first,
+            tab_id: a,
+        })
+        .unwrap();
+    assert!(
+        snapshot
+            .lazy_candidates(&state, &registry)
+            .eq([(second, c)])
+    );
+    state
+        .dispatch(CloseTab {
+            window_id: second,
+            tab_id: c,
+        })
+        .unwrap();
+    assert_eq!(snapshot.lazy_candidates(&state, &registry).next(), None);
+    assert!(snapshot.active_tabs().eq([(first, b), (second, c)]));
+}
+
+#[test]
+fn matching_window_and_tab_ids_do_not_authorize_another_profile_or_workspace() {
+    use browser_domain::registry::Registry;
+
+    let mut source = BrowserState::default();
+    let owner = profile(&mut source, 1);
+    let window_id = window(&mut source, owner, 1);
+    let id = TabId::new(7).unwrap();
+    source.dispatch(OpenTab { id, window_id }).unwrap();
+    let snapshot = source.profile_layout(owner).unwrap();
+    let registry = Registry::default();
+    assert_eq!(
+        snapshot
+            .lazy_candidates(&BrowserState::default(), &registry)
+            .next(),
+        None
+    );
+
+    for (profile_no, workspace_no) in [(2, 101), (1, 102)] {
+        let mut live = BrowserState::default();
+        let profile_id = profile(&mut live, profile_no);
+        let workspace_id = WorkspaceId::new(workspace_no).unwrap();
+        live.dispatch(CreateWorkspace {
+            id: workspace_id,
+            profile_id,
+            name: "Other".into(),
+        })
+        .unwrap();
+        live.dispatch(OpenWindow {
+            id: window_id,
+            profile_id,
+            workspace_id,
+        })
+        .unwrap();
+        live.dispatch(OpenTab { id, window_id }).unwrap();
+        assert_eq!(snapshot.lazy_candidates(&live, &registry).next(), None);
+    }
+}
