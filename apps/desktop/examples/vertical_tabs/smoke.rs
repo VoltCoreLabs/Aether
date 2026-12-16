@@ -1,4 +1,4 @@
-//! No screen access: draw and dispatch keys inside the example's own hidden window.
+//! No screen access: draw and dispatch events inside the example's own hidden window.
 use super::Panel;
 use gpui::{AnyWindowHandle, AsyncApp, KeyUpEvent, Keystroke, PlatformInput};
 use std::time::{Duration, Instant};
@@ -26,11 +26,21 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
             }
             window.draw(cx).clear(cx);
             let entity = view.downcast::<Panel>().unwrap();
-            let panel = entity.read(cx);
-            if panel.disconnected {
+            if entity.read(cx).disconnected {
                 return Some(false);
             }
-            panel.image.as_ref()?;
+            let image = entity.read(cx).image.clone()?;
+            if stage == 0 {
+                for (target, expected) in [(700., 420), (60., 180), (300., 304)] {
+                    drag(window, cx, &entity, target, expected);
+                }
+            } else if stage == 2 {
+                drag(window, cx, &entity, 360., 56);
+            } else if stage == 4 {
+                assert_eq!(entity.read(cx).sidebar.width(), 304);
+            }
+            let panel = entity.read(cx);
+            assert!(std::sync::Arc::ptr_eq(&image, panel.image.as_ref()?));
             let [a, b] = panel.tabs.order();
             let [first, second] = &panel.focus;
             // Moving focus alone must not select a different document.
@@ -55,7 +65,9 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                 return Some(false);
             }
             if key.is_empty() {
-                println!("GPUI: frames, active tab, keyboard focus and rail verified");
+                println!(
+                    "GPUI: sidebar drag, frames, active tab, keyboard focus and rail verified"
+                );
                 return Some(true);
             }
             let keystroke = Keystroke::parse(key).unwrap();
@@ -75,6 +87,58 @@ pub(super) async fn run(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     }
     eprintln!("Timed out at stage {stage}");
     false
+}
+
+fn drag(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    entity: &gpui::Entity<Panel>,
+    to: f32,
+    expected: u16,
+) {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
+
+    let from = f32::from(entity.read(cx).sidebar.width()) - 4.;
+    let at = |x| point(px(x), px(200.));
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at(from),
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            position: at(from),
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at(to),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    assert_eq!(entity.read(cx).sidebar.width(), expected, "while dragging");
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            position: at(to),
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    assert_eq!(entity.read(cx).sidebar.width(), expected, "after release");
+    assert!(entity.read(cx).grab_offset.is_none());
 }
 
 pub(super) fn check_columns(root: gpui::Div, width: u16) -> gpui::Div {

@@ -12,6 +12,11 @@ pub(super) struct Sidebar {
 }
 
 impl Sidebar {
+    // The local Servo document is 320 px wide with 8 px of padding on each side.
+    pub const CONTENT_WIDTH: u16 = 336;
+    pub const MIN: u16 = 180;
+    const MAX: u16 = 420;
+
     pub fn new(width: Option<u16>, density: Option<&str>) -> Self {
         let (height, gap) = match density {
             Some("compact") => (32, 2),
@@ -19,7 +24,7 @@ impl Sidebar {
             _ => (38, 4),
         };
         Self {
-            expanded: width.unwrap_or(256).clamp(180, 420),
+            expanded: width.unwrap_or(256).clamp(Self::MIN, Self::MAX),
             collapsed: false,
             height,
             gap,
@@ -28,6 +33,22 @@ impl Sidebar {
 
     pub fn width(&self) -> u16 {
         if self.collapsed { 56 } else { self.expanded }
+    }
+
+    fn limit(window_width: f32) -> u16 {
+        (window_width as u16)
+            .saturating_sub(Self::CONTENT_WIDTH)
+            .clamp(Self::MIN, Self::MAX)
+    }
+
+    pub fn visible_width(&self, window_width: f32) -> u16 {
+        self.width().min(Self::limit(window_width))
+    }
+
+    pub fn resize(&mut self, width: f32, window_width: f32) {
+        if !self.collapsed {
+            self.expanded = (width.round() as u16).clamp(Self::MIN, Self::limit(window_width));
+        }
     }
 }
 
