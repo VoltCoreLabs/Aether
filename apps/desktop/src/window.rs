@@ -12,7 +12,7 @@ mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
-use aether::sidebar::{self, TabRowStyle};
+use aether::sidebar::{self, PreviewSide, TabRowStyle};
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
@@ -24,7 +24,7 @@ use viewport::Viewport;
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
     Packet,
-    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, PAGE_SCROLL_KEYS_EVENT},
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -83,12 +83,13 @@ struct StartPage {
     address: String,
     address_input: Editor,
     history: HistoryAvailability,
+    page_scroll_route: Option<StreamRoute>,
     local_origin: Option<url::Url>,
     page_title: String,
     title_changed: bool,
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
-    left_sidebar_preview: bool,
+    sidebar_preview: Option<PreviewSide>,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -129,6 +130,22 @@ fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<C
         "left" => Some(Control::ArrowLeft),
         "right" => Some(Control::ArrowRight),
         "delete" => Some(Control::Delete),
+        _ => None,
+    }
+}
+
+fn web_scroll_key(
+    key: &gpui::Keystroke,
+    visible: bool,
+    focused: bool,
+    confirmed: bool,
+) -> Option<Control> {
+    if !visible || !focused || !confirmed || key.modifiers != gpui::Modifiers::default() {
+        return None;
+    }
+    match key.key.as_str() {
+        "pageup" => Some(Control::PageUp),
+        "pagedown" => Some(Control::PageDown),
         _ => None,
     }
 }
@@ -289,6 +306,7 @@ fn confirm_address(current: &mut String, draft: &mut Editor, url: &url::Url) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AddressQueueError {
+    Invalid,
     Busy,
     Disconnected,
 }
@@ -300,8 +318,12 @@ fn enqueue_address(
 ) -> Result<(), AddressQueueError> {
     use std::sync::mpsc::TrySendError;
 
+    let canonical = url.as_str();
+    if !Control::can_encode_navigation(canonical) {
+        return Err(AddressQueueError::Invalid);
+    }
     let input = input.ok_or(AddressQueueError::Disconnected)?;
-    match input.try_send(Control::Navigate(url.to_string())) {
+    match input.try_send(Control::Navigate(canonical.into())) {
         Ok(()) => {
             draft.cancel();
             Ok(())
@@ -608,6 +630,21 @@ impl Render for StartPage {
                                             cx.stop_propagation();
                                         }
                                     }
+                                    "pageup" | "pagedown" => {
+                                        let confirmed =
+                                            this.page_scroll_route.is_some_and(|route| {
+                                                route.current(&this.registry, this.tab)
+                                            });
+                                        if let Some(command) = web_scroll_key(
+                                            k,
+                                            this.content_surface() == ContentSurface::Live,
+                                            this.focus.is_focused(window),
+                                            confirmed,
+                                        ) {
+                                            this.send(command);
+                                            cx.stop_propagation();
+                                        }
+                                    }
                                     "space" => this.send(Control::Text(' ')),
                                     _ => {
                                         if let Some(chars) = &k.key_char {
@@ -653,7 +690,7 @@ impl Render for StartPage {
                 },
             )
         };
-        let chrome = if let Some(width) = self.left_sidebar_width(window) {
+        let chrome = if let Some((side, width)) = self.sidebar_layout(window) {
             let web_column = div()
                 .id("preview-web-column")
                 .flex()
@@ -661,15 +698,13 @@ impl Render for StartPage {
                 .flex_1()
                 .min_w_0()
                 .min_h_0();
-            chrome.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.left_sidebar(width, colors, cx))
-                    .child(render_page(web_column, cx)),
-            )
+            let panel = self.sidebar_panel(side, width, colors, cx);
+            let page = render_page(web_column, cx);
+            let row = div().flex().flex_1().min_h_0().w_full();
+            chrome.child(match side {
+                PreviewSide::Left => row.child(panel).child(page),
+                PreviewSide::Right => row.child(page).child(panel),
+            })
         } else {
             render_page(chrome, cx)
         };
@@ -688,9 +723,9 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
-pub fn run(tab: TabId, engine_host: EngineLaunch, left_sidebar_preview: bool) {
+pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<PreviewSide>) {
     // Regular bundled/self-built AE01 only, not an override or a demo fixture.
-    let left_sidebar_preview = left_sidebar_preview && engine_host.report_history;
+    let sidebar_preview = sidebar_preview.filter(|_| engine_host.report_history);
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);
@@ -716,7 +751,7 @@ pub fn run(tab: TabId, engine_host: EngineLaunch, left_sidebar_preview: bool) {
             window.set_window_title("Aether");
             cx.new(|cx| {
                 let mut page = StartPage::new(tab, engine_host, window, cx);
-                page.left_sidebar_preview = left_sidebar_preview;
+                page.sidebar_preview = sidebar_preview;
                 page
             })
         });
@@ -732,18 +767,19 @@ pub fn run(tab: TabId, engine_host: EngineLaunch, left_sidebar_preview: bool) {
 }
 
 impl StartPage {
-    fn left_sidebar_width(&self, window: &Window) -> Option<u16> {
-        if !self.left_sidebar_preview {
-            return None;
-        }
+    fn sidebar_layout(&self, window: &Window) -> Option<(PreviewSide, u16)> {
+        let side = self.sidebar_preview?;
         let viewport = self
             .viewport
             .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
-        sidebar::left_preview_width(f32::from(window.viewport_size().width), viewport.inset)
+        let width =
+            sidebar::preview_width(f32::from(window.viewport_size().width), viewport.inset)?;
+        Some((side, width))
     }
 
-    fn left_sidebar(
+    fn sidebar_panel(
         &self,
+        side: PreviewSide,
         width: u16,
         colors: Palette,
         cx: &mut Context<Self>,
@@ -752,7 +788,10 @@ impl StartPage {
         let interactive =
             self.content_surface() == ContentSurface::Live && !self.command_palette.is_open();
         sidebar::column(width, colors)
-            .id("left-sidebar-preview")
+            .id(match side {
+                PreviewSide::Left => "left-sidebar-preview",
+                PreviewSide::Right => "right-sidebar-preview",
+            })
             .child(
                 div()
                     .text_size(px(14.))
@@ -786,7 +825,7 @@ impl StartPage {
                                 // clickable row through this same listener.
                                 row.focusable().tab_stop(true).on_click(cx.listener(
                                     move |page, _, window, cx| {
-                                        if page.left_sidebar_width(window).is_some()
+                                        if page.sidebar_layout(window).is_some()
                                             && sidebar::single_preview_tab(
                                                 &page.browser,
                                                 page.window_id,
@@ -987,6 +1026,7 @@ impl StartPage {
     }
 
     fn submit_address(&mut self, cx: &mut Context<Self>) {
+        const INVALID_ADDRESS_STATUS: &str = "Проверьте адрес и повторите попытку";
         if self.closed {
             self.status = "Сначала восстановите закрытую вкладку".into();
             cx.notify();
@@ -1002,6 +1042,9 @@ impl StartPage {
                     // Only the engine's URL event confirms a new page address.
                     match enqueue_address(self.input.as_ref(), &url, &mut self.address_input) {
                         Ok(()) => self.status.clear(),
+                        Err(AddressQueueError::Invalid) => {
+                            self.status = INVALID_ADDRESS_STATUS.into();
+                        }
                         Err(AddressQueueError::Busy) => {
                             self.status = "Браузер занят. Попробуйте ещё раз.".into();
                         }
@@ -1019,7 +1062,7 @@ impl StartPage {
             Err(error) => {
                 self.status = match error {
                     omnibox::Error::Empty => "Введите адрес страницы",
-                    omnibox::Error::Invalid => "Проверьте адрес и повторите попытку",
+                    omnibox::Error::Invalid => INVALID_ADDRESS_STATUS,
                     omnibox::Error::Unsupported => "Этот тип адреса не поддерживается",
                 }
                 .into();
@@ -1245,6 +1288,7 @@ impl StartPage {
             address: String::new(),
             address_input: Editor::default(),
             history: HistoryAvailability::default(),
+            page_scroll_route: None,
             local_origin: None,
             page_title: String::new(),
             title_changed: true,
@@ -1252,7 +1296,7 @@ impl StartPage {
             toolbar_density: density::ToolbarDensity::from_preference(
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
-            left_sidebar_preview: false,
+            sidebar_preview: None,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
@@ -1283,6 +1327,7 @@ impl StartPage {
 
     fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
         self.history = HistoryAvailability::Unknown;
+        self.page_scroll_route = None;
         // The receive task owns the trace; the retired stream cannot keep it alive.
         let trace =
             std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
@@ -1327,6 +1372,10 @@ impl StartPage {
                                 } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
                                     if this.engine_host.report_history {
                                         this.history.report(value);
+                                    }
+                                } else if s == PAGE_SCROLL_KEYS_EVENT {
+                                    if this.engine_host.requests_page_scroll_keys() {
+                                        this.page_scroll_route = Some(route);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
                                     if let Ok(percent) = value.parse::<u16>()
@@ -1374,6 +1423,7 @@ impl StartPage {
                     }
                     this.input = None;
                     this.history = HistoryAvailability::Unknown;
+                    this.page_scroll_route = None;
                     this.restart_ready = false;
                     this.local_origin = None;
                     this.address.clear();
@@ -1682,6 +1732,66 @@ mod navigation_tests {
             );
             assert_eq!(draft.value(""), about.as_str());
         }
+    }
+
+    #[test]
+    fn invalid_canonical_address_leaves_draft_and_queue_available_for_correction() {
+        let start = url::Url::parse("http://127.0.0.1:8080/").unwrap();
+        let about = start.join("about").unwrap();
+        let mut confirmed = start.to_string();
+        let mut draft = Editor::default();
+        let typed = format!("{}{}", start.as_str(), "é".repeat(400));
+        assert!(Control::can_encode_navigation(&typed));
+        draft.select_all();
+        draft.insert(&confirmed, &typed);
+        draft.edit(&confirmed, omnibox::EditKey::Left);
+        let caret = draft.selection(&confirmed);
+        let Intent::Navigate(canonical) = omnibox::parse(draft.value(&confirmed)).unwrap() else {
+            panic!("expected an ordinary local URL");
+        };
+        assert!(allows_local_navigation(&start, &canonical));
+        assert!(!Control::can_encode_navigation(canonical.as_str()));
+
+        // This is only an in-memory queue, not a Servo process or wire stream.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        for input in [Some(&sender), None] {
+            assert_eq!(
+                enqueue_address(input, &canonical, &mut draft),
+                Err(AddressQueueError::Invalid)
+            );
+            assert!(
+                draft.value(&confirmed) == typed,
+                "invalid submit must retain the draft"
+            );
+            assert_eq!(draft.selection(&confirmed), caret);
+            assert_eq!(confirmed, start.as_str());
+            assert_eq!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            );
+        }
+        sender.try_send(Control::Reload).unwrap();
+        assert_eq!(
+            enqueue_address(Some(&sender), &canonical, &mut draft),
+            Err(AddressQueueError::Invalid)
+        );
+        assert!(
+            draft.value(&confirmed) == typed,
+            "invalid submit must retain the draft"
+        );
+        assert_eq!(draft.selection(&confirmed), caret);
+        assert_eq!(receiver.try_recv().unwrap(), Control::Reload);
+
+        draft.select_all();
+        draft.insert(&confirmed, about.as_str());
+        assert_eq!(enqueue_address(Some(&sender), &about, &mut draft), Ok(()));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Control::Navigate(about.to_string())
+        );
+        assert_eq!(confirmed, start.as_str());
+        confirm_address(&mut confirmed, &mut draft, &about);
+        assert_eq!(confirmed, about.as_str());
     }
 
     #[test]
@@ -2035,6 +2145,45 @@ mod viewport_input_tests {
             let key = gpui::Keystroke::parse(name).unwrap();
             assert_eq!(web_edit_key(&key, true, true), None);
         }
+    }
+
+    #[test]
+    fn page_scroll_keys_require_plain_keys_and_confirmed_live_content_focus() {
+        for (name, command) in [("pageup", Control::PageUp), ("pagedown", Control::PageDown)] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_scroll_key(&key, true, true, true), Some(command));
+            assert_eq!(web_scroll_key(&key, false, true, true), None);
+            assert_eq!(web_scroll_key(&key, true, false, true), None);
+            assert_eq!(web_scroll_key(&key, true, true, false), None);
+            for modified in [
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    function: true,
+                    ..Default::default()
+                },
+            ] {
+                let mut key = key.clone();
+                key.modifiers = modified;
+                assert_eq!(web_scroll_key(&key, true, true, true), None);
+            }
+        }
+        let ordinary = gpui::Keystroke::parse("down").unwrap();
+        assert_eq!(web_scroll_key(&ordinary, true, true, true), None);
     }
 
     fn viewport() -> Bounds<Pixels> {

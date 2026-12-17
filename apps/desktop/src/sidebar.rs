@@ -7,6 +7,38 @@ pub const MAX_WIDTH: u16 = 420;
 pub const MIN_PAGE_WIDTH: u16 = 320;
 pub const STANDARD_ROW_HEIGHT: u16 = 38;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug)]
+pub struct ConflictingPreviewSides;
+
+impl PreviewSide {
+    pub fn from_args(
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> Result<Option<Self>, ConflictingPreviewSides> {
+        let mut preview = None;
+        for arg in args {
+            let arg = arg.as_ref();
+            let side = if arg == "--left-sidebar-preview" {
+                Self::Left
+            } else if arg == "--right-sidebar-preview" {
+                Self::Right
+            } else {
+                continue;
+            };
+            if preview.is_some_and(|previous| previous != side) {
+                return Err(ConflictingPreviewSides);
+            }
+            preview = Some(side);
+        }
+        Ok(preview)
+    }
+}
+
 /// The stock preview has exactly one AE01 tab, not a local fixture pair.
 pub fn single_preview_tab(
     browser: &BrowserState,
@@ -23,7 +55,7 @@ pub fn single_preview_tab(
 
 /// Below the existing expanded minimum, leave the whole width to the page
 /// instead of overlaying it or opening a new compact mode.
-pub fn left_preview_width(window_width: f32, page_inset: f32) -> Option<u16> {
+pub fn preview_width(window_width: f32, page_inset: f32) -> Option<u16> {
     if !window_width.is_finite() || !page_inset.is_finite() || page_inset < 0. {
         return None;
     }
@@ -233,15 +265,32 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_preview_requires_an_unambiguous_opt_in() {
+        use PreviewSide::{Left, Right};
+        let left = "--left-sidebar-preview";
+        let right = "--right-sidebar-preview";
+        assert_eq!(PreviewSide::from_args(["--unrelated"]).unwrap(), None);
+        assert_eq!(
+            PreviewSide::from_args(std::iter::empty::<&str>()).unwrap(),
+            None
+        );
+        assert_eq!(PreviewSide::from_args([left]).unwrap(), Some(Left));
+        assert_eq!(PreviewSide::from_args([right, right]).unwrap(), Some(Right));
+        for conflicting in [[left, right], [right, left]] {
+            assert!(PreviewSide::from_args(conflicting).is_err());
+        }
+    }
+
+    #[test]
     fn narrow_chrome_never_uses_the_webviews_width() {
-        assert_eq!(left_preview_width(960., 8.), Some(256));
-        assert_eq!(left_preview_width(592., 8.), Some(256));
-        assert_eq!(left_preview_width(591.75, 8.), Some(255));
-        assert_eq!(left_preview_width(516., 8.), Some(180));
-        assert_eq!(left_preview_width(515.75, 8.), None);
-        assert_eq!(left_preview_width(516., 16.), None);
-        assert_eq!(left_preview_width(532., 16.), Some(180));
-        assert_eq!(left_preview_width(f32::NAN, 8.), None);
+        assert_eq!(preview_width(960., 8.), Some(256));
+        assert_eq!(preview_width(592., 8.), Some(256));
+        assert_eq!(preview_width(591.75, 8.), Some(255));
+        assert_eq!(preview_width(516., 8.), Some(180));
+        assert_eq!(preview_width(515.75, 8.), None);
+        assert_eq!(preview_width(516., 16.), None);
+        assert_eq!(preview_width(532., 16.), Some(180));
+        assert_eq!(preview_width(f32::NAN, 8.), None);
     }
 
     #[test]

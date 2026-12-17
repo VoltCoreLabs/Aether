@@ -3,6 +3,8 @@ use std::io::{self, Read};
 const MAX_NAVIGATION_BYTES: usize = 2048;
 pub const MIN_PAGE_ZOOM: u16 = 50;
 pub const MAX_PAGE_ZOOM: u16 = 300;
+pub const PAGE_SCROLL_KEYS_ARG: &str = "--page-scroll-keys";
+pub const PAGE_SCROLL_KEYS_EVENT: &str = "AETHER_PAGE_SCROLL_KEYS=1";
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Control {
@@ -13,6 +15,8 @@ pub enum Control {
     ArrowLeft,
     ArrowRight,
     Delete,
+    PageUp,
+    PageDown,
     Resize(u32, u32, f32),
     Focus(bool),
     Back,
@@ -24,15 +28,18 @@ pub enum Control {
     Show,
 }
 impl Control {
+    /// Check the serialized AE01 navigation payload without allocating a frame.
+    /// This is a transport bound, not a policy about which addresses may load.
+    pub fn can_encode_navigation(url: &str) -> bool {
+        (1..=MAX_NAVIGATION_BYTES).contains(&url.len()) && !url.chars().any(char::is_control)
+    }
+
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         if let Self::Navigate(url) = &self {
-            let bytes = url.as_bytes();
-            if bytes.is_empty()
-                || bytes.len() > MAX_NAVIGATION_BYTES
-                || url.chars().any(char::is_control)
-            {
+            if !Self::can_encode_navigation(url) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
+            let bytes = url.as_bytes();
             let mut frame = Vec::with_capacity(5 + bytes.len());
             frame.push(b'N');
             frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -56,6 +63,8 @@ impl Control {
             Self::ArrowLeft => b[0] = b'<',
             Self::ArrowRight => b[0] = b'>',
             Self::Delete => b[0] = b'X',
+            Self::PageUp => b[0] = b'K',
+            Self::PageDown => b[0] = b'k',
             Self::Focus(true) => b[0] = b'G',
             Self::Focus(false) => b[0] = b'g',
             Self::Back => b[0] = b'b',
@@ -134,6 +143,8 @@ impl Control {
             b'<' if b[1..] == [0; 12] => Some(Self::ArrowLeft),
             b'>' if b[1..] == [0; 12] => Some(Self::ArrowRight),
             b'X' if b[1..] == [0; 12] => Some(Self::Delete),
+            b'K' if b[1..] == [0; 12] => Some(Self::PageUp),
+            b'k' if b[1..] == [0; 12] => Some(Self::PageDown),
             b'G' => Some(Self::Focus(true)),
             b'g' => Some(Self::Focus(false)),
             b'b' => Some(Self::Back),
@@ -155,6 +166,22 @@ impl Control {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn page_scroll_keys_have_fixed_payload_free_ae01_frames() {
+        for (command, tag) in [(Control::PageUp, b'K'), (Control::PageDown, b'k')] {
+            let mut wire = [0; 13];
+            wire[0] = tag;
+            assert_eq!(command.encode().unwrap(), wire);
+            assert_eq!(
+                Control::read(&mut Cursor::new(wire)).unwrap(),
+                Some(command.clone())
+            );
+            assert!(crate::split::WebInput::new(command).is_err());
+            wire[12] = 1;
+            assert_eq!(Control::decode(wire), None);
+        }
+    }
+
     #[test]
     fn web_edit_keys_have_distinct_fixed_frames_without_payload() {
         for (command, tag) in [
@@ -265,6 +292,22 @@ mod tests {
             frame[1..3].copy_from_slice(&percent.to_le_bytes());
             assert_eq!(Control::decode(frame), None);
         }
+    }
+
+    #[test]
+    fn navigation_preflight_checks_the_existing_payload_boundaries() {
+        let start = "http://127.0.0.1/";
+        let boundary = format!("{start}{}", "a".repeat(MAX_NAVIGATION_BYTES - start.len()));
+        let longer = format!("{boundary}a");
+        assert!(Control::can_encode_navigation(&boundary));
+        for rejected in ["", "http://127.0.0.1/\u{0085}", longer.as_str()] {
+            assert!(!Control::can_encode_navigation(rejected));
+        }
+
+        // A valid boundary operand still survives the unchanged memory codec.
+        let control = Control::Navigate(boundary);
+        let mut bytes = Cursor::new(control.encode().unwrap());
+        assert_eq!(Control::read(&mut bytes).unwrap(), Some(control));
     }
 
     #[test]

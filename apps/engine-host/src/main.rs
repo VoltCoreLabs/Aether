@@ -5,7 +5,7 @@ mod split_stream;
 
 use browser_engine::BrowserEngine;
 use engine_servo::Action;
-use render_bridge::control::Control;
+use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
 use std::{
     io::{self, Write},
     sync::mpsc,
@@ -55,6 +55,12 @@ fn stream() {
     let _ = io::stdout().flush();
     let address = format!("AETHER_URL=http://127.0.0.1:{port}/");
     let _ = write_event(address.as_bytes());
+    // The opt-in is independent of the legacy history option. Only honor
+    // these keys after this exact stream has successfully advertised them.
+    let page_scroll_keys = std::env::args_os()
+        .skip(2)
+        .any(|arg| arg == PAGE_SCROLL_KEYS_ARG)
+        && write_event(PAGE_SCROLL_KEYS_EVENT.as_bytes()).is_ok();
     let mut control_reader = Some(std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(Some(control)) = Control::read(&mut input) {
@@ -99,6 +105,11 @@ fn stream() {
                 Control::ArrowLeft => engine.arrow_left(),
                 Control::ArrowRight => engine.arrow_right(),
                 Control::Delete => engine.delete_forward(),
+                Control::PageUp | Control::PageDown => {
+                    if page_scroll_keys {
+                        engine.scroll_page(matches!(control, Control::PageDown));
+                    }
+                }
                 Control::Back => engine.go_back(),
                 Control::Forward => engine.go_forward(),
                 Control::Reload => engine.reload(),

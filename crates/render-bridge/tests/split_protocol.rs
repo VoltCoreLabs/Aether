@@ -1,4 +1,5 @@
 use render_bridge::control::Control;
+use render_bridge::split::HistoryDirection;
 use render_bridge::split::{
     self, BindingGeneration, Change, Command, Event, Extent, Focus, FocusGate, FocusGeneration,
     FrameCredits, FrameKey, FrameSequence, FrameTag, HostPacket, Message, PageEvent, PageField,
@@ -139,6 +140,30 @@ fn commands_round_trip_with_exact_routes_and_request_ids() {
     assert!(Viewport::new(Extent::new(2, 1).unwrap(), 0.25).is_none());
     assert!(Extent::new(0, 1).is_none());
     assert!(Extent::new(4097, 1).is_none());
+}
+
+#[test]
+fn history_requests_round_trip_for_exact_views() {
+    let sid = id(7);
+    for (direction, slot, kind) in [
+        (HistoryDirection::Back, Slot::A, 0),
+        (HistoryDirection::Forward, Slot::B, 1),
+    ] {
+        let request = message(
+            sid,
+            Command::History(RequestId::new(31).unwrap(), view(slot, 9), direction),
+        );
+        let mut wire = Vec::new();
+        split::write_command(&mut wire, &request).unwrap();
+        assert_eq!(&wire[..5], b"h\x12\0\0\0");
+        assert_eq!(wire.last(), Some(&kind));
+        let mut stream = &wire[..];
+        assert_eq!(
+            split::read_command(&mut stream, sid).unwrap(),
+            Some(request)
+        );
+        assert!(stream.is_empty());
+    }
 }
 
 #[test]

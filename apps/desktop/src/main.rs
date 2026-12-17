@@ -18,16 +18,20 @@ fn main() {
     }
     let tab = TabId::new(1).expect("initial tab ID must be nonzero");
     #[cfg(feature = "native-ui")]
-    match resolve_engine_host() {
-        Ok(engine_host) => {
-            let left_sidebar_preview = std::env::args_os()
-                .skip(1)
-                .any(|arg| arg == "--left-sidebar-preview");
-            window::run(tab, engine_host, left_sidebar_preview);
-        }
-        Err(error) => {
-            eprintln!("Не удалось подготовить Servo: {error}");
-            std::process::exit(1);
+    {
+        let preview = match aether::sidebar::PreviewSide::from_args(std::env::args_os().skip(1)) {
+            Ok(preview) => preview,
+            Err(_) => {
+                eprintln!("Выберите либо --left-sidebar-preview, либо --right-sidebar-preview.");
+                std::process::exit(1);
+            }
+        };
+        match resolve_engine_host() {
+            Ok(engine_host) => window::run(tab, engine_host, preview),
+            Err(error) => {
+                eprintln!("Не удалось подготовить Servo: {error}");
+                std::process::exit(1);
+            }
         }
     }
     #[cfg(not(feature = "native-ui"))]
