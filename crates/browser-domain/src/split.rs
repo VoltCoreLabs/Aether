@@ -1,5 +1,5 @@
 //! One optional two-tab layout per window, without native views or geometry.
-use super::{BrowserWindow, TabId};
+use super::{BrowserCommand, BrowserState, BrowserWindow, TabId, WindowId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Axis {
@@ -77,6 +77,27 @@ impl VisibleLayout {
     /// Geometry settings only for a pair that is currently visible.
     pub fn split(self) -> Option<Split> {
         self.split
+    }
+    /// Select a zero-based pane for immediate dispatch in the focused window.
+    /// This snapshot must come from the same model and still match the whole
+    /// current layout. The selected pane itself may already be active.
+    ///
+    /// Equality here is not a generation check: changing away and back to
+    /// the identical layout does not invalidate this value. Do not queue the
+    /// returned command across model or window focus changes.
+    pub fn activation_command(
+        self,
+        state: &BrowserState,
+        window_id: WindowId,
+        pane: usize,
+    ) -> Option<BrowserCommand> {
+        if state.focused_window() != Some(window_id)
+            || state.window(window_id)?.visible_layout()? != self
+        {
+            return None;
+        }
+        let &tab_id = self.tabs().get(pane)?;
+        (tab_id != self.focused_tab()).then_some(BrowserCommand::ActivateTab { window_id, tab_id })
     }
 }
 
