@@ -1,5 +1,12 @@
 //! The native command palette lists only available browser actions.
 
+const SIDE_INSET: f32 = 8.;
+const DIALOG_WIDTH: f32 = 640.;
+
+fn dialog_width(viewport_width: f32) -> f32 {
+    (viewport_width - 2. * SIDE_INSET).clamp(0., DIALOG_WIDTH)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Command {
     Reload,
@@ -78,6 +85,16 @@ mod tests {
     }
 
     #[test]
+    fn dialog_caps_regular_width_and_leaves_insets_when_narrow() {
+        assert_eq!(dialog_width(960.), 640.);
+        assert_eq!(dialog_width(656.), 640.);
+        assert_eq!(dialog_width(655.), 639.);
+        assert_eq!(dialog_width(420.), 404.);
+        assert_eq!(dialog_width(16.), 0.);
+        assert_eq!(dialog_width(8.), 0.);
+    }
+
+    #[test]
     fn filter_is_local_unicode_and_matches_each_search_word() {
         assert_eq!(commands("  МАСШТАБ   УВЕЛ  ", live(100)), [Command::ZoomIn]);
         assert_eq!(commands("СТРАНИЦ", live(100)), [Command::Reload]);
@@ -136,7 +153,7 @@ pub(super) use ui::CommandPalette;
 #[cfg(feature = "native-ui")]
 mod ui {
     use super::super::{ContentSurface, StartPage, density::ToolbarMetrics};
-    use super::{Command, PageActions, commands, step};
+    use super::{Command, PageActions, SIDE_INSET, commands, dialog_width, step};
     use aether::omnibox::{EditKey, Editor};
     use aether::theme::Palette;
     use gpui::{
@@ -146,6 +163,9 @@ mod ui {
     use render_bridge::control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM};
 
     const QUERY_LIMIT: usize = 128;
+    const ROW_HEIGHT: f32 = 44.;
+    const ROW_RADIUS: f32 = 11.;
+    const DIALOG_RADIUS: f32 = 18.;
 
     pub(crate) struct CommandPalette {
         open: bool,
@@ -438,9 +458,9 @@ mod ui {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .min_h(px(36.))
+                    .min_h(px(ROW_HEIGHT))
                     .px(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .hover(|style| style.bg(rgb(colors.hover)))
@@ -465,7 +485,7 @@ mod ui {
                 .flex()
                 .items_start()
                 .justify_center()
-                .px(px(8.))
+                .px(px(SIDE_INSET))
                 .pt(px(metrics.height + 8.))
                 .pb(px(8.))
                 .bg(gpui::rgba((colors.window << 8) | 0x68))
@@ -477,11 +497,11 @@ mod ui {
                         .id("commands-dialog")
                         .role(Role::Dialog)
                         .aria_label("Палитра команд")
-                        .w_full()
-                        .max_w(px(448.))
+                        .w(px(dialog_width(window.viewport_size().width.into())))
+                        .max_w_full()
                         .max_h_full()
                         .overflow_y_scroll()
-                        .rounded(px(16.))
+                        .rounded(px(DIALOG_RADIUS))
                         .border_1()
                         .border_color(rgb(colors.border))
                         .p(px(8.))
