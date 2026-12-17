@@ -2,6 +2,7 @@
 mod command_palette;
 #[path = "engine_session.rs"]
 mod engine_session;
+pub use engine_session::EngineLaunch;
 #[path = "frame_trace.rs"]
 mod frame_trace;
 #[path = "retained_tab.rs"]
@@ -11,6 +12,7 @@ mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
+use aether::sidebar::{self, TabRowStyle};
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
@@ -80,11 +82,13 @@ struct StartPage {
     zoom_focus: FocusHandle,
     address: String,
     address_input: Editor,
+    history: HistoryAvailability,
     local_origin: Option<url::Url>,
     page_title: String,
     title_changed: bool,
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
+    left_sidebar_preview: bool,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -97,7 +101,7 @@ struct StartPage {
     closed: bool,
     use_inter: bool,
     theme: Theme,
-    engine_host: std::path::PathBuf,
+    engine_host: EngineLaunch,
     restart_focus: FocusHandle,
     restart_ready: bool,
 }
@@ -138,6 +142,68 @@ fn is_fullscreen_shortcut(key: &gpui::Keystroke, macos: bool) -> bool {
         && !mods.alt
         && !mods.shift
         && !mods.function
+}
+
+// History availability only describes the current opted-in stock AE01 route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HistoryAvailability {
+    #[default]
+    Unknown,
+    Snapshot {
+        back: bool,
+        forward: bool,
+    },
+}
+
+impl HistoryAvailability {
+    fn report(&mut self, value: &str) {
+        *self = match value {
+            "00" => Self::Snapshot {
+                back: false,
+                forward: false,
+            },
+            "10" => Self::Snapshot {
+                back: true,
+                forward: false,
+            },
+            "01" => Self::Snapshot {
+                back: false,
+                forward: true,
+            },
+            "11" => Self::Snapshot {
+                back: true,
+                forward: true,
+            },
+            // "?" means there is no visible snapshot, not that the
+            // latest concrete snapshot for this route is invalid.
+            _ => return,
+        };
+    }
+
+    fn allows(self, command: &Control) -> bool {
+        match (self, command) {
+            (Self::Snapshot { back, .. }, Control::Back) => back,
+            (Self::Snapshot { forward, .. }, Control::Forward) => forward,
+            _ => true,
+        }
+    }
+}
+
+fn send_control(
+    sender: Option<&std::sync::mpsc::SyncSender<Control>>,
+    closed: bool,
+    history: HistoryAvailability,
+    command: Control,
+) {
+    // All toolbar and WebContent routes go through this last check, including
+    // events queued by the previous GPUI frame before a button became inactive.
+    if matches!(command, Control::Back | Control::Forward) && (closed || !history.allows(&command))
+    {
+        return;
+    }
+    if let Some(sender) = sender {
+        let _ = sender.try_send(command);
+    }
 }
 
 fn history_shortcut(key: &gpui::Keystroke) -> Option<Control> {
@@ -289,7 +355,7 @@ impl Render for StartPage {
         let toolbar = self.toolbar_density.metrics();
         let content = self.content_surface();
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
-        div()
+        let chrome = div()
             .id("browser")
             .relative()
             .capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
@@ -452,8 +518,9 @@ impl Render for StartPage {
                             .child(self.status.clone()),
                     )
                 },
-            )
-            .when(content == ContentSurface::Unavailable, |root| {
+            );
+        let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
             })
             .when_some(
@@ -585,11 +652,32 @@ impl Render for StartPage {
                     )
                 },
             )
-            .when(self.command_palette.is_open(), |root| {
-                root.child(command_palette::CommandPalette::overlay(
-                    self, colors, toolbar, window, cx,
-                ))
-            })
+        };
+        let chrome = if let Some(width) = self.left_sidebar_width(window) {
+            let web_column = div()
+                .id("preview-web-column")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0();
+            chrome.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.left_sidebar(width, colors, cx))
+                    .child(render_page(web_column, cx)),
+            )
+        } else {
+            render_page(chrome, cx)
+        };
+        chrome.when(self.command_palette.is_open(), |root| {
+            root.child(command_palette::CommandPalette::overlay(
+                self, colors, toolbar, window, cx,
+            ))
+        })
     }
 }
 
@@ -600,7 +688,9 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
-pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
+pub fn run(tab: TabId, engine_host: EngineLaunch, left_sidebar_preview: bool) {
+    // Regular bundled/self-built AE01 only, not an override or a demo fixture.
+    let left_sidebar_preview = left_sidebar_preview && engine_host.report_history;
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);
@@ -624,7 +714,11 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
+            cx.new(|cx| {
+                let mut page = StartPage::new(tab, engine_host, window, cx);
+                page.left_sidebar_preview = left_sidebar_preview;
+                page
+            })
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -638,6 +732,87 @@ pub fn run(tab: TabId, engine_host: std::path::PathBuf) {
 }
 
 impl StartPage {
+    fn left_sidebar_width(&self, window: &Window) -> Option<u16> {
+        if !self.left_sidebar_preview {
+            return None;
+        }
+        let viewport = self
+            .viewport
+            .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
+        sidebar::left_preview_width(f32::from(window.viewport_size().width), viewport.inset)
+    }
+
+    fn left_sidebar(
+        &self,
+        width: u16,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
+        let interactive =
+            self.content_surface() == ContentSurface::Live && !self.command_palette.is_open();
+        sidebar::column(width, colors)
+            .id("left-sidebar-preview")
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Вкладки"),
+            )
+            .child(
+                div()
+                    .id("stock-tabs-preview")
+                    .role(gpui::Role::TabList)
+                    .aria_orientation(gpui::Orientation::Vertical)
+                    .aria_label("Вертикальные вкладки")
+                    .flex()
+                    .flex_col()
+                    .when_some(active, |panel, tab| {
+                        panel.child(
+                            sidebar::tab_row(
+                                "stock-preview-tab",
+                                sidebar::confirmed_tab_title(&self.page_title).into(),
+                                TabRowStyle {
+                                    selected: true,
+                                    interactive,
+                                    show_title: true,
+                                    height: sidebar::STANDARD_ROW_HEIGHT,
+                                    icon: None,
+                                },
+                                colors,
+                            )
+                            .when(interactive, |row| {
+                                // GPUI routes Enter and Space on a focused
+                                // clickable row through this same listener.
+                                row.focusable().tab_stop(true).on_click(cx.listener(
+                                    move |page, _, window, cx| {
+                                        if page.left_sidebar_width(window).is_some()
+                                            && sidebar::single_preview_tab(
+                                                &page.browser,
+                                                page.window_id,
+                                                page.tab,
+                                            ) == Some(tab)
+                                            && !page.command_palette.is_open()
+                                            && page.content_surface() == ContentSurface::Live
+                                        {
+                                            window.focus(&page.focus, cx);
+                                        }
+                                    },
+                                ))
+                            }),
+                        )
+                    })
+                    .when(active.is_none(), |panel| {
+                        panel.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(colors.secondary))
+                                .child("Нет открытых вкладок"),
+                        )
+                    }),
+            )
+    }
+
     fn address_value(&self) -> &str {
         self.address_input.value(&self.address)
     }
@@ -723,9 +898,28 @@ impl StartPage {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
-        if !self.address_focus.is_focused(window)
-            || (key.modifiers.modified() && key.modifiers != gpui::Modifiers::shift())
-        {
+        if !self.address_focus.is_focused(window) {
+            return;
+        }
+        if key.modifiers == gpui::Modifiers::control() {
+            if key.key.eq_ignore_ascii_case("c") {
+                if !event.is_held {
+                    omnibox::clipboard::copy(&self.address_input, &self.address, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if key.key.eq_ignore_ascii_case("v") {
+                if !event.is_held
+                    && omnibox::clipboard::paste(&mut self.address_input, &self.address, cx)
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key.modifiers.modified() && key.modifiers != gpui::Modifiers::shift() {
             return;
         }
 
@@ -767,9 +961,7 @@ impl StartPage {
     }
 
     fn send(&self, c: Control) {
-        if let Some(tx) = &self.input {
-            let _ = tx.try_send(c);
-        }
+        send_control(self.input.as_ref(), self.closed, self.history, c);
     }
     fn can_change_zoom(&self) -> bool {
         can_change_zoom(self.closed, self.frame.is_some(), self.input.is_some())
@@ -1028,7 +1220,7 @@ impl StartPage {
 
     fn new(
         tab: TabId,
-        engine_host: std::path::PathBuf,
+        engine_host: impl Into<EngineLaunch>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1052,6 +1244,7 @@ impl StartPage {
             zoom_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
             address_input: Editor::default(),
+            history: HistoryAvailability::default(),
             local_origin: None,
             page_title: String::new(),
             title_changed: true,
@@ -1059,6 +1252,7 @@ impl StartPage {
             toolbar_density: density::ToolbarDensity::from_preference(
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
+            left_sidebar_preview: false,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
@@ -1070,7 +1264,7 @@ impl StartPage {
             closed: false,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
-            engine_host,
+            engine_host: engine_host.into(),
             restart_focus: cx.focus_handle().tab_stop(true),
             restart_ready: false,
         };
@@ -1088,6 +1282,7 @@ impl StartPage {
     }
 
     fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
+        self.history = HistoryAvailability::Unknown;
         // The receive task owns the trace; the retired stream cannot keep it alive.
         let trace =
             std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
@@ -1128,6 +1323,10 @@ impl StartPage {
                                     this.loading = load != "Complete";
                                     if this.loading && !this.closed {
                                         this.status.clear();
+                                    }
+                                } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
+                                    if this.engine_host.report_history {
+                                        this.history.report(value);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
                                     if let Ok(percent) = value.parse::<u16>()
@@ -1174,6 +1373,7 @@ impl StartPage {
                         return None;
                     }
                     this.input = None;
+                    this.history = HistoryAvailability::Unknown;
                     this.restart_ready = false;
                     this.local_origin = None;
                     this.address.clear();
@@ -1310,6 +1510,75 @@ fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
         "RowResize" => G::ResizeRow,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod history_availability_tests {
+    use super::*;
+    use std::sync::mpsc::{self, TryRecvError};
+
+    #[test]
+    fn availability_only_uses_exact_servo_snapshots() {
+        let mut history = HistoryAvailability::default();
+        for (wire, back, forward) in [
+            ("?", true, true),
+            ("00", false, false),
+            ("10", true, false),
+            ("01", false, true),
+            ("11", true, true),
+        ] {
+            history.report(wire);
+            assert_eq!(history.allows(&Control::Back), back);
+            assert_eq!(history.allows(&Control::Forward), forward);
+        }
+        history.report("10");
+        for malformed in [" 00", "1", "10 ", "2?", ""] {
+            history.report(malformed);
+            assert!(history.allows(&Control::Back));
+            assert!(!history.allows(&Control::Forward));
+        }
+    }
+
+    #[test]
+    fn retained_view_keeps_its_snapshot_through_a_delayed_unknown_report() {
+        let mut history = HistoryAvailability::default();
+        history.report("01");
+        history.report("?"); // Hide: same route, no visible snapshot.
+        let (send, receive) = mpsc::sync_channel(4);
+        send_control(Some(&send), true, history, Control::Forward);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+
+        let closed = false; // Restore; an older hidden report arrives afterwards.
+        history.report("?");
+        send_control(Some(&send), closed, history, Control::Back);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+        send_control(Some(&send), closed, history, Control::Forward);
+        assert_eq!(receive.try_recv(), Ok(Control::Forward));
+
+        history.report("10");
+        send_control(Some(&send), closed, history, Control::Back);
+        assert_eq!(receive.try_recv(), Ok(Control::Back));
+        send_control(Some(&send), closed, history, Control::Forward);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+
+        let mut restarted = HistoryAvailability::default();
+        restarted.report("?");
+        assert_eq!(restarted, HistoryAvailability::Unknown);
+        send_control(Some(&send), closed, restarted, Control::Forward);
+        assert_eq!(receive.try_recv(), Ok(Control::Forward));
+    }
+
+    #[test]
+    fn only_history_controls_use_this_queue_gate() {
+        let mut history = HistoryAvailability::default();
+        history.report("00");
+        let (send, receive) = mpsc::sync_channel(4);
+        send_control(Some(&send), false, history, Control::Back);
+        send_control(Some(&send), false, history, Control::Forward);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+        send_control(Some(&send), false, history, Control::Reload);
+        assert_eq!(receive.try_recv(), Ok(Control::Reload));
+    }
 }
 
 #[cfg(test)]

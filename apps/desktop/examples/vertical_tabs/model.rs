@@ -1,3 +1,4 @@
+use aether::sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_PAGE_WIDTH, MIN_WIDTH, STANDARD_ROW_HEIGHT};
 use browser_domain::{
     BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
     presentation::{Activation, FrameStamp, Presentation},
@@ -13,19 +14,19 @@ pub(super) struct Sidebar {
 
 impl Sidebar {
     // The local Servo document is 320 px wide with 8 px of padding on each side.
-    pub const CONTENT_WIDTH: u16 = 336;
+    pub const CONTENT_WIDTH: u16 = MIN_PAGE_WIDTH + 16;
     pub const STEP: u16 = 8;
-    pub const MIN: u16 = 180;
-    const MAX: u16 = 420;
+    pub const MIN: u16 = MIN_WIDTH;
+    const MAX: u16 = MAX_WIDTH;
 
     pub fn new(width: Option<u16>, density: Option<&str>) -> Self {
         let (height, gap) = match density {
             Some("compact") => (32, 2),
             Some("airy") => (44, 6),
-            _ => (38, 4),
+            _ => (STANDARD_ROW_HEIGHT, 4),
         };
         Self {
-            expanded: width.unwrap_or(256).clamp(Self::MIN, Self::MAX),
+            expanded: width.unwrap_or(DEFAULT_WIDTH).clamp(Self::MIN, Self::MAX),
             collapsed: false,
             height,
             gap,
