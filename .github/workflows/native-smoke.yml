@@ -588,10 +588,8 @@ jobs:
             command -v import
             command -v xvfb-run
           fi
-          cargo build --locked -p aether --features native-ui --example ae02_split_gpui_smoke \
-            --message-format=json-render-diagnostics \
-            | tee "$evidence/aether-ae02-desktop.jsonl" \
-            | "$py" -X utf8 -u -c '
+          show_cargo_diagnostics() {
+            "$py" -X utf8 -u -c '
           import json, sys
           for line in sys.stdin:
               if line.startswith("{"):
@@ -601,6 +599,21 @@ jobs:
               else:
                   sys.stdout.write(line)
           '
+          }
+          cargo build --locked -p aether --features native-ui --example ae02_split_gpui_smoke \
+            --message-format=json-render-diagnostics \
+            | tee "$evidence/aether-ae02-desktop.jsonl" | show_cargo_diagnostics
+          (
+            cd apps/engine-host
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+                build --locked --features split-v2 --example ae02_visual_fixture \
+                --message-format=json-render-diagnostics
+            else
+              cargo build --locked --features split-v2 --example ae02_visual_fixture \
+                --message-format=json-render-diagnostics
+            fi
+          ) | tee "$evidence/aether-ae02-fixture.jsonl" | show_cargo_diagnostics
           "$py" -X utf8 -u - <<'PY'
           import hashlib
           import json
@@ -639,7 +652,7 @@ jobs:
               if Path(record["manifest_path"]).resolve(strict=True) != (root / manifest):
                   raise SystemExit(f"Unexpected manifest for {name}")
               exe = Path(record["executable"]).resolve(strict=True)
-              target = root / ("apps/engine-host/target" if kind == "bin" else "target")
+              target = root / ("apps/engine-host/target" if manifest == "apps/engine-host/Cargo.toml" else "target")
               if not exe.is_relative_to(target) or not exe.is_file() or exe.stat().st_size == 0:
                   raise SystemExit(f"Unexpected Cargo output for {name}")
               return exe
@@ -652,19 +665,35 @@ jobs:
               return checksum.hexdigest()
 
           host_data = records("aether-ae02-host.jsonl")
+          fixture_data = records("aether-ae02-fixture.jsonl")
+          if any(r.get("reason") == "compiler-artifact" and r["target"]["name"] == "aether-engine-host"
+                 and r["target"]["kind"] == ["bin"] for r in fixture_data):
+              raise SystemExit("The fixture Cargo invocation must not replace the exact stock host")
           host = product(host_data, "aether-engine-host", "bin", "split-v2", "apps/engine-host/Cargo.toml")
+          fixture = product(fixture_data, "ae02_visual_fixture", "example", "split-v2",
+                            "apps/engine-host/Cargo.toml")
           smoke = product(records("aether-ae02-desktop.jsonl"), "ae02_split_gpui_smoke",
                           "example", "native-ui", "apps/desktop/Cargo.toml")
+          suffix = ".exe" if windows else ""
+          expected = (
+              root / f"target/debug/examples/ae02_split_gpui_smoke{suffix}",
+              root / f"apps/engine-host/target/debug/aether-engine-host{suffix}",
+              root / f"apps/engine-host/target/debug/examples/ae02_visual_fixture{suffix}",
+          )
+          if (smoke, host, fixture) != expected:
+              raise SystemExit("Unexpected paths for the exact split Cargo products")
           checkout = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
           pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
           print(f"Aether AE02 pr_head_sha={pr_head} checkout_sha={checkout}")
-          print(f"Aether AE02 host_sha256={digest(host)} example_sha256={digest(smoke)}")
+          print(f"Aether AE02 stock_host_sha256={digest(host)} visual_fixture_sha256={digest(fixture)} "
+                f"example_sha256={digest(smoke)}")
 
           def stage_windows(host, stage, host_data):
               out = [Path(r["out_dir"]).resolve(strict=True) for r in host_data
                      if r.get("reason") == "build-script-executed" and r["package_id"] ==
                      "registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1"]
-              if len(out) != 1 or not out[0].is_dir() or not out[0].is_relative_to(host.parent):
+              build = root / "apps/engine-host/target/debug/build"
+              if len(out) != 1 or not out[0].is_dir() or not out[0].is_relative_to(build):
                   raise SystemExit("Expected the matching Cargo mozangle 0.7.1 output")
               pair = [(out[0] / name).resolve(strict=True) for name in ("libEGL.dll", "libGLESv2.dll")]
               if any(dll.parent != out[0] or not dll.is_file() or dll.stat().st_size == 0 for dll in pair):
@@ -690,19 +719,35 @@ jobs:
           if output.exists() or output.is_symlink():
               raise SystemExit("The split proof output must be new")
           if not windows:
-              expected = (root / "target/debug/examples/ae02_split_gpui_smoke",
-                          root / "apps/engine-host/target/debug/aether-engine-host")
-              if (smoke, host) != expected:
-                  raise SystemExit("Unexpected paths for the exact Linux split Cargo products")
               env = dict(os.environ, AETHER_AE02_EXAMPLE_SHA256=digest(smoke),
-                         AETHER_AE02_HOST_SHA256=digest(host))
-              command = [sys.executable, "-X", "utf8", "-u", str(helper_path), "--split-preview"]
-              result = subprocess.run(command, env=env, timeout=82, text=True, encoding="utf-8",
+                         AETHER_AE02_HOST_SHA256=digest(fixture), AETHER_AE02_STOCK_HOST_SHA256=digest(host))
+              command = [sys.executable, "-X", "utf8", "-u", str(helper_path), "--split-preview-fixture"]
+              result = subprocess.run(command, env=env, timeout=142, text=True, encoding="utf-8",
                                       errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               print(result.stdout, end="")
-              if result.returncode or result.stdout.splitlines().count("Aether AE02 GPUI check passed") != 1:
-                  raise SystemExit("The native-window AE02 GPUI-dispatch and owned Linux PNG check did not pass")
+              lines = result.stdout.splitlines()
+              if (result.returncode or lines.count("Aether: stock AE02 host GPUI check passed (no capture)") != 1
+                      or lines.count("Aether AE02 GPUI check passed") != 1):
+                  raise SystemExit("The stock AE02 GPUI or owned fixture Linux PNG check did not pass")
           else:
+              # Preserve the real stock AE02 GUI/lifecycle check separately from the capture.
+              with tempfile.TemporaryDirectory(prefix="aether-ae02-stock-", dir=temp) as stock_stage:
+                  stock = stage_windows(host, Path(stock_stage), host_data)
+                  stock_env = dict(os.environ)
+                  stock_env.pop("AETHER_AE02_CAPTURE_DIR", None)
+                  stock_result = subprocess.run(
+                      [str(smoke), "--check", str(stock)], env=stock_env, timeout=60, text=True,
+                      encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  )
+                  if not 0 < len(stock_result.stdout) <= 131072:
+                      raise SystemExit("Unexpected stock AE02 smoke log size")
+                  stock_lines = stock_result.stdout.splitlines()
+                  for line in stock_lines:
+                      print(f"AE02 stock: {line}")
+                  if stock_result.returncode or stock_lines.count("Aether AE02 GPUI check passed") != 1:
+                      raise SystemExit("The exact stock AE02 Windows GPUI and Stop/EOF check did not pass")
+                  print("Aether: stock AE02 host GPUI check passed (no capture)")
+
               # Reuse the exact WGC example built by the earlier stock sidebar step.
               capturer = root / "target/debug/examples/owned_windows_sidebar_capture.exe"
               if capturer.resolve(strict=True) != capturer or not capturer.is_file() or capturer.stat().st_size == 0:
@@ -812,11 +857,11 @@ jobs:
           """
               with tempfile.TemporaryDirectory(prefix="aether-ae02-", dir=temp) as stage:
                   stage = Path(stage)
-                  host = stage_windows(host, stage, host_data)
+                  visual = stage_windows(fixture, stage, fixture_data)
                   script = stage / "own-split-window.ps1"
                   script.write_text(launcher, encoding="utf-8")
                   env = dict(os.environ, AETHER_AE02_CAPTURE_DIR=str(stage), AETHER_AE02_EXAMPLE=str(smoke),
-                             AETHER_AE02_HOST=str(host), AETHER_AE02_WGC=str(capturer))
+                             AETHER_AE02_HOST=str(visual), AETHER_AE02_WGC=str(capturer))
                   result = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)],
                                           env=env, timeout=82, text=True, encoding="utf-8", errors="replace",
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -831,7 +876,8 @@ jobs:
                   pid, hwnd = int(pair[1]), pair[2].decode("ascii")
                   receipt = helper.split_receipt(stage / "split.receipt", pid)
                   png = stage / "ae02-final-split.png"
-                  hashes = dict(example_sha256=digest(smoke), host_sha256=digest(host),
+                  hashes = dict(example_sha256=digest(smoke), host_sha256=digest(visual),
+                                stock_host_sha256=digest(host), visual_fixture_sha256=digest(visual),
                                 wgc_sha256=digest(capturer),
                                 libegl_sha256=digest(stage / "libEGL.dll"),
                                 libglesv2_sha256=digest(stage / "libGLESv2.dll"))

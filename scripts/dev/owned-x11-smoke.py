@@ -429,27 +429,65 @@ def split_pixels(png, receipt, timeout):
     return None
 
 
-def run_split(directory, output, pr_head, checkout):
+def focus_split_window(child, began):
+    title = "Aether • AE02 local split"
+    xid = wait_owned(child, lambda: owned_window(child.pid, title),
+                      "a single mapped PID window", began + 15, "split")
+    sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=5, check=True)
+    if (sp.check_output(["xdotool", "getwindowfocus", "-f"], text=True, timeout=3).strip() != xid
+            or owned_window(child.pid, title) != xid):
+        raise RuntimeError("could not confirm focus on mapped own split XID")
+    print("AE02 Xvfb: one owned mapped window, exact title and focus confirmed", flush=True)
+    return title, xid
+
+
+def run_stock_split_in_private_display(directory, app, host):
+    env = dict(os.environ, GPUI_X11_SCALE_FACTOR="1")
+    env.pop("AETHER_AE02_CAPTURE_DIR", None)
+    log = directory / "stock-split.log"
+    with log.open("xb") as stream:
+        child = sp.Popen([str(app), "--check", str(host)], env=env,
+                         stdout=stream, stderr=sp.STDOUT)
+        try:
+            began = time.monotonic()
+            focus_split_window(child, began)
+            status = child.wait(timeout=max(1, began + 54 - time.monotonic()))
+        finally:
+            stop_owned(child)
+    if not 0 < log.stat().st_size <= 131072:
+        raise RuntimeError("unexpected stock split smoke log size")
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in lines:
+        print(f"AE02 stock: {line}", flush=True)
+    if status or lines.count("Aether AE02 GPUI check passed") != 1:
+        raise RuntimeError("exact stock AE02 GPUI smoke did not prove Stop/EOF")
+    print("Aether: stock AE02 host GPUI check passed (no capture)", flush=True)
+
+
+def run_split(directory, output, pr_head, checkout, *, fixture=False):
     private_display(directory)
     root = Path.cwd().resolve()
     app = exact_product(root / "target/debug/examples/ae02_split_gpui_smoke")
-    host = exact_product(root / "apps/engine-host/target/debug/aether-engine-host")
+    engine = root / "apps/engine-host/target/debug"
+    host = exact_product(engine / ("examples/ae02_visual_fixture" if fixture else "aether-engine-host"))
     hashes = {"example_sha256": digest(app), "host_sha256": digest(host)}
     if (hashes["example_sha256"] != os.environ["AETHER_AE02_EXAMPLE_SHA256"]
             or hashes["host_sha256"] != os.environ["AETHER_AE02_HOST_SHA256"]):
         raise RuntimeError("exact split Cargo products differ from the checked digests")
+    if fixture:
+        stock = exact_product(engine / "aether-engine-host")
+        hashes["stock_host_sha256"] = digest(stock)
+        if hashes["stock_host_sha256"] != os.environ["AETHER_AE02_STOCK_HOST_SHA256"]:
+            raise RuntimeError("exact stock split Cargo product differs from the checked digest")
+        run_stock_split_in_private_display(directory, app, stock)
+        if digest(host) != hashes["host_sha256"] or digest(app) != hashes["example_sha256"]:
+            raise RuntimeError("fixture capture products changed during the stock smoke")
+        hashes["visual_fixture_sha256"] = hashes["host_sha256"]
     env = dict(os.environ, AETHER_AE02_CAPTURE_DIR=str(directory), GPUI_X11_SCALE_FACTOR="1")
     child = sp.Popen([str(app), "--check", str(host)], env=env)
     try:
-        title = "Aether • AE02 local split"
         began = time.monotonic()
-        xid = wait_owned(child, lambda: owned_window(child.pid, title),
-                          "a single mapped PID window", began + 15, "split")
-        sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=5, check=True)
-        if (sp.check_output(["xdotool", "getwindowfocus", "-f"], text=True, timeout=3).strip() != xid
-                or owned_window(child.pid, title) != xid):
-            raise RuntimeError("could not confirm focus on mapped own split XID")
-        print("AE02 Xvfb: one owned mapped window, exact title and focus confirmed", flush=True)
+        title, xid = focus_split_window(child, began)
 
         marker = directory / "split.receipt"
         receipt = wait_owned(child, lambda: split_receipt(marker, child.pid)
@@ -516,12 +554,17 @@ def publish_split(png, output, pr_head, checkout, receipt, hashes, source, owner
 
 def main(argv):
     sidebar = argv == ["--sidebar-preview"]
-    split = argv == ["--split-preview"]
-    if len(argv) == 5 and argv[0] in ("--inside", "--sidebar-inside", "--split-inside"):
+    fixture = argv == ["--split-preview-fixture"]
+    split = argv == ["--split-preview"] or fixture
+    modes = {"--inside": run_owned, "--sidebar-inside": run_sidebar, "--split-inside": run_split}
+    if len(argv) == 5:
         mode, directory, output, pr_head, checkout = argv
-        run = {"--sidebar-inside": run_sidebar, "--split-inside": run_split, "--inside": run_owned}[mode]
-        run(Path(directory), Path(output), pr_head, checkout)
-        return
+        if mode == "--split-fixture-inside":
+            run_split(Path(directory), Path(output), pr_head, checkout, fixture=True)
+            return
+        if mode in modes:
+            modes[mode](Path(directory), Path(output), pr_head, checkout)
+            return
     if ((argv and not (sidebar or split)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
@@ -557,7 +600,12 @@ def main(argv):
                          "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
                 env[name] = os.environ[name]
         inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside"}[profile]
-        sp.run(["timeout", "--kill-after=4s", "78s" if split else "65s", "xvfb-run", "-a", "-f", str(auth), "-s",
+        if fixture:
+            inner = "--split-fixture-inside"
+            env["AETHER_AE02_STOCK_HOST_SHA256"] = os.environ["AETHER_AE02_STOCK_HOST_SHA256"]
+        # The added stock smoke has its own deadline; the capture keeps its original limits.
+        limit = "136s" if fixture else "78s" if split else "65s"
+        sp.run(["timeout", "--kill-after=4s", limit, "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
                 inner,
                 str(directory), str(output), pr_head, checkout], env=env, check=True)
