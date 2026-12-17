@@ -315,6 +315,8 @@ mod split {
         count >= 24
     }
 
+    mod one_pane;
+
     #[test]
     fn incomplete_hello_is_rejected_without_a_reply() {
         let mut host = OwnedHost::start(&["--stream", "--split-v2"]);
