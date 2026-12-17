@@ -567,11 +567,198 @@ def publish_split(png, output, pr_head, checkout, receipt, hashes, source, owner
     (output / "evidence.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
+_TOOLBAR_PROOF = "Aether: first-frame toolbar focus and AE01 input gates passed"
+_TOOLBAR_PHASES = (
+    ("held", "Aether · toolbar fixture: held input audit passed"),
+    ("ready", "Aether · toolbar fixture: ready input audit passed"),
+)
+
+
+def toolbar_receipt(path, pid, phase):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected a regular toolbar readiness receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(
+        rb"toolbar-v1 ([1-9][0-9]{0,9}) (held|ready) "
+        rb"([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3}) "
+        rb"([0-9]{1,3}) ([0-9]{1,2}) ([0-9a-f]{6}) ([0-9a-f]{6})\n",
+        raw,
+    )
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("toolbar readiness receipt mismatches the owned stage")
+    width, height, *points, row, radius = map(int, match.groups()[2:9])
+    if not (320 <= width <= 1250 and 240 <= height <= 750 and 4 <= radius <= 24
+            and radius <= row <= 90 and all(radius <= x <= 200 and x + radius < width for x in points)
+            and all(right > left + 2 * radius for left, right in zip(points, points[1:]))
+            and match[10] != match[11]):
+        raise RuntimeError("toolbar readiness receipt has invalid viewport landmarks")
+    return width, height, points, row, radius, bytes.fromhex(match[10].decode()), bytes.fromhex(match[11].decode())
+
+
+def toolbar_x11_pixels(png, receipt, phase, timeout):
+    width, height, points, row, radius, secondary, text = receipt
+    actual_w, actual_h, pixels = window_pixels(png, timeout)
+    if (actual_w, actual_h) != (width, height):
+        raise RuntimeError("owned X11 toolbar client size does not match the full PNG")
+    held = phase == "held"
+    tone = secondary if held else text
+
+    def color_at(x, y, color, tolerance):
+        offset = (y * width + x) * 3
+        return all(abs(left - right) <= tolerance
+                   for left, right in zip(pixels[offset:offset + 3], color))
+
+    body = all(color_at(width // 2 + k, height // 2 + k, (40, 60, 80), 8) for k in (0, 8, 16))
+    if body == held:
+        raise RuntimeError("owned toolbar PNG did not show the expected held/ready body")
+    for center in points:
+        tile = [(x, y) for x in range(center - radius, center + radius + 1)
+                for y in range(row - radius, row + radius + 1)]
+        if (sum(color_at(x, y, tone, 18) for x, y in tile) < 2
+                or held and any(color_at(x, y, text, 12) for x, y in tile)):
+            raise RuntimeError("owned toolbar PNG did not show all three expected control tints")
+
+
+def toolbar_windows_handle(child, budget):
+    # Refresh only the process the launcher started; the WGC worker also
+    # verifies the returned exact HWND's owner and visibility before readback.
+    code = (f"$p=Get-Process -Id {child.pid} -ErrorAction Stop; $p.Refresh(); "
+            "[Console]::Write($p.MainWindowHandle.ToInt64().ToString('x'))")
+    value = sp.check_output(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", code],
+                            timeout=budget()).strip()
+    if value == b"0":
+        return None
+    if not re.fullmatch(rb"[1-9a-f][0-9a-f]{0,15}", value):
+        raise RuntimeError("invalid HWND for owned toolbar process")
+    return value.decode("ascii")
+
+
+def require_toolbar_host(platform):
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != platform
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        raise RuntimeError("owned toolbar capture requires a GitHub-hosted job")
+
+
+def run_toolbar(directory, output, pr_head, checkout, windows=False):
+    require_toolbar_host("Windows" if windows else "Linux")
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    directory = directory.resolve(strict=True)
+    if (directory == temp or not directory.is_relative_to(temp)
+            or output != temp / "aether-owned-toolbar-startup"
+            or output.exists() or output.is_symlink()):
+        raise RuntimeError("owned toolbar capture requires new paths below runner temp")
+    run_id, attempt, job = (os.environ[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
+    if not (re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt)
+            and re.fullmatch(r"[A-Za-z0-9_-]+", job)
+            and re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head)
+            and re.fullmatch(r"[a-f0-9]{40}", checkout)):
+        raise RuntimeError("invalid owned toolbar checkout provenance")
+    commit = sp.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD"], text=True, timeout=3).split()
+    if (not commit or commit[0] != checkout
+            or pr_head not in ("not-a-pr", checkout) and (len(commit) != 3 or commit[2] != pr_head)):
+        raise RuntimeError("owned toolbar checkout does not contain the stated PR head")
+    if not windows:
+        private_display(directory)
+    scratch = directory / "toolbar"
+    scratch.mkdir(mode=0o700)
+    root = Path.cwd().resolve()
+    examples = root / "target/debug/examples"
+    smoke = exact_product(examples / ("toolbar_smoke.exe" if windows else "toolbar_smoke"))
+    wgc = exact_product(examples / "owned_windows_sidebar_capture.exe") if windows else None
+    figures = {smoke: digest(smoke)}
+    if wgc:
+        figures[wgc] = digest(wgc)
+    env = dict(os.environ, AETHER_STARTUP_CAPTURE_DIR=str(scratch), AETHER_THEME="light",
+               AETHER_TOOLBAR_DENSITY="standard")
+    for name in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_OWN_WINDOW_CAPTURE_DIR",
+                 "AETHER_VIEWPORT"):
+        env.pop(name, None)
+    report = directory / "startup.log"
+    phases, locked_window = {}, None
+    deadline = time.monotonic() + 22
+
+    def budget(maximum=3):
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            raise RuntimeError("owned toolbar capture expired within its original deadline")
+        return min(maximum, remain)
+
+    with report.open("xb") as log:
+        child = sp.Popen([str(smoke), "--startup-toolbar-capture-ci"], env=env, stdout=log,
+                         stderr=sp.STDOUT)
+        try:
+            for phase, title in _TOOLBAR_PHASES:
+                ready, png, ack = (scratch / (phase + ext) for ext in (".ready", ".png", ".ack"))
+                wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
+                           phase, deadline, "startup toolbar")
+                receipt = toolbar_receipt(ready, child.pid, phase)
+
+                def own_window():
+                    return (toolbar_windows_handle(child, budget) if windows
+                            else owned_window(child.pid, title, budget))
+
+                window = wait_owned(child, own_window, f"{phase} own window", deadline, "startup toolbar")
+                if locked_window is None:
+                    locked_window = window
+                if window != locked_window:
+                    raise RuntimeError("owned toolbar window changed between held and ready")
+                if windows:
+                    sp.run([str(wgc), "--toolbar-startup", str(child.pid), window, phase],
+                           env=env, check=True, timeout=budget(8))
+                else:
+                    sp.run(["import", "-quiet", "-window", window, str(png)], check=True, timeout=budget(4))
+                    toolbar_x11_pixels(png, receipt, phase, budget(4))
+                if child.poll() is not None or own_window() != locked_window:
+                    raise RuntimeError("owned toolbar window changed while capturing")
+                if png.is_symlink():
+                    raise RuntimeError("invalid owned toolbar PNG path")
+                width, height = png_extent(png)
+                phases[phase] = dict(name=png.name, sha256=digest(png), width=width, height=height,
+                                     view_width=receipt[0], view_height=receipt[1])
+                pending = ack.with_suffix(".ack.pending")
+                with pending.open("xb") as signal:
+                    signal.write(b"captured\n")
+                pending.rename(ack)
+            if child.wait(timeout=budget(22)):
+                raise RuntimeError("native toolbar focus/FIFO/EOF did not pass after capture")
+        finally:
+            stop_owned(child)
+    if report.stat().st_size > 65536:
+        raise RuntimeError("unexpected verbose toolbar test output")
+    text = report.read_text(encoding="utf-8")
+    print(text, end="")
+    if text.splitlines().count(_TOOLBAR_PROOF) != 1 or any(digest(path) != value for path, value in figures.items()):
+        raise RuntimeError("missing focus/FIFO/EOF result or changed owned capture executable")
+    if (phases["held"]["sha256"] == phases["ready"]["sha256"]
+            or (phases["held"]["width"], phases["held"]["height"]) != (phases["ready"]["width"], phases["ready"]["height"])):
+        raise RuntimeError("owned toolbar phases did not produce distinct images of the same extent")
+    record = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture="WGC" if windows else "private Xvfb/X11",
+                  run_id=run_id, run_attempt=attempt, job=job, pid=child.pid,
+                  window=locked_window, example_sha256=figures[smoke],
+                  capture_sha256=figures[wgc] if wgc else None, phases=phases)
+    output.mkdir(mode=0o700)
+    for item in phases.values():
+        shutil.copyfile(scratch / item["name"], output / item["name"])
+    (output / "evidence.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    print("Aether: captured held and ready startup toolbar in one owned native window")
+
+
 def main(argv):
+    toolbar = argv == ["--startup-toolbar"]
+    if argv == ["--startup-toolbar-windows"]:
+        require_toolbar_host("Windows")
+        runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
+        pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
+        with tempfile.TemporaryDirectory(prefix="aether-startup-toolbar-", dir=runner_temp) as temp:
+            run_toolbar(Path(temp), runner_temp / "aether-owned-toolbar-startup", pr_head, checkout, windows=True)
+        return
     sidebar = argv == ["--sidebar-preview"]
     fixture = argv == ["--split-preview-fixture"]
     split = argv == ["--split-preview"] or fixture
-    modes = {"--inside": run_owned, "--sidebar-inside": run_sidebar, "--split-inside": run_split}
+    modes = {"--inside": run_owned, "--sidebar-inside": run_sidebar, "--split-inside": run_split,
+             "--startup-toolbar-inside": run_toolbar}
     if len(argv) == 5:
         mode, directory, output, pr_head, checkout = argv
         if mode == "--split-fixture-inside":
@@ -580,19 +767,22 @@ def main(argv):
         if mode in modes:
             modes[mode](Path(directory), Path(output), pr_head, checkout)
             return
-    if ((argv and not (sidebar or split)) or os.environ.get("GITHUB_ACTIONS") != "true"
+    if ((argv and not (sidebar or split or toolbar)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
+    if toolbar:
+        require_toolbar_host("Linux")
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     output = (Path.cwd().resolve() / "target/servo-evidence/sidebar-preview"
-              if sidebar else runner_temp / ("aether-owned-ae02-split" if split else "aether-history-screens"))
+              if sidebar else runner_temp / ("aether-owned-toolbar-startup" if toolbar else
+                                             "aether-owned-ae02-split" if split else "aether-history-screens"))
     if output.exists() or output.is_symlink():
         raise RuntimeError("capture destination must not already exist")
     checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     if not re.fullmatch(r"[a-f0-9]{40}", checkout) or not re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head):
         raise RuntimeError("invalid stock window checkout provenance")
-    profile = "sidebar" if sidebar else "split" if split else "history"
+    profile = "startup-toolbar" if toolbar else "sidebar" if sidebar else "split" if split else "history"
     with tempfile.TemporaryDirectory(prefix=f"aether-stock-{profile}-", dir=runner_temp) as temp:
         directory = Path(temp)
         for name in ("home", "runtime", "cache", "config", "data"):
@@ -614,12 +804,18 @@ def main(argv):
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                          "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
                 env[name] = os.environ[name]
-        inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside"}[profile]
+        if toolbar:
+            for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ENVIRONMENT", "RUNNER_TEMP",
+                         "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
+                env[name] = os.environ[name]
+            env["GPUI_X11_SCALE_FACTOR"] = "1"
+        inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside",
+                 "startup-toolbar": "--startup-toolbar-inside"}[profile]
         if fixture:
             inner = "--split-fixture-inside"
             env["AETHER_AE02_STOCK_HOST_SHA256"] = os.environ["AETHER_AE02_STOCK_HOST_SHA256"]
         # The added stock smoke has its own deadline; the capture keeps its original limits.
-        limit = "136s" if fixture else "78s" if split else "65s"
+        limit = "26s" if toolbar else "136s" if fixture else "78s" if split else "65s"
         sp.run(["timeout", "--kill-after=4s", limit, "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
                 inner,
@@ -631,7 +827,8 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except (OSError, RuntimeError, KeyError, sp.SubprocessError) as error:
         # Never publish an unverified image; this step must not look green.
-        profile = ("split" if any(arg.startswith("--split-") for arg in sys.argv[1:2]) else
+        profile = ("startup toolbar" if any(arg.startswith("--startup-toolbar") for arg in sys.argv[1:2]) else
+                   "split" if any(arg.startswith("--split-") for arg in sys.argv[1:2]) else
                    "sidebar" if any(arg.startswith("--sidebar-") for arg in sys.argv[1:2]) else "history")
         print(f"Aether: owned {profile} screenshots NOT RUN or not verified ({type(error).__name__})",
               file=sys.stderr)

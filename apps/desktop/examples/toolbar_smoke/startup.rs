@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
+#[path = "startup_capture.rs"]
+mod capture;
 #[path = "startup_fixture.rs"]
 mod fixture;
 
@@ -94,10 +96,12 @@ pub(super) fn try_run() -> bool {
         return true;
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let windows_ci = args
-        .iter()
-        .any(|arg| arg == "--startup-toolbar-navigation-windows-ci");
-    if !windows_ci && !args.iter().any(|arg| arg == "--startup-toolbar-navigation") {
+    let capture_ci = args.iter().any(|arg| arg == "--startup-toolbar-capture-ci");
+    let windows_ci = (capture_ci && cfg!(windows))
+        || args
+            .iter()
+            .any(|arg| arg == "--startup-toolbar-navigation-windows-ci");
+    if !capture_ci && !windows_ci && !args.iter().any(|arg| arg == "--startup-toolbar-navigation") {
         return false;
     }
     assert_eq!(args.len(), 1, "the native startup probe is its own mode");
@@ -118,6 +122,8 @@ pub(super) fn try_run() -> bool {
         "the startup probe only accepts its own fixture child"
     );
 
+    let capture = capture_ci
+        .then(|| capture::WindowCapture::from_hosted_ci().expect("private hosted toolbar capture"));
     let host = EngineLaunch {
         executable: std::env::current_exe().expect("owned toolbar smoke executable"),
         report_history: true,
@@ -137,7 +143,7 @@ pub(super) fn try_run() -> bool {
         };
         // Apply Windows' native placement on open with the default show/focus.
         // Do not call activate_window: GPUI's Windows implementation injects Alt.
-        if !windows_ci {
+        if !windows_ci && capture.is_none() {
             options.show = false;
             options.focus = false;
         }
@@ -146,7 +152,7 @@ pub(super) fn try_run() -> bool {
         });
         cx.spawn(async move |cx| {
             match open.await {
-                Ok(handle) => finished.set(check(handle.into(), cx, windows_ci).await),
+                Ok(handle) => finished.set(check(handle.into(), cx, windows_ci, capture).await),
                 Err(error) => eprintln!("Opening own startup toolbar window failed: {error}"),
             }
             cx.update(|cx| cx.quit());
@@ -261,7 +267,12 @@ fn probe_wait_reasons(window: &Window) {
     println!("Aether startup toolbar: three wait labels found in the real GPUI AccessKit update");
 }
 
-async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, windows_ci: bool) -> bool {
+async fn check(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    windows_ci: bool,
+    mut capture: Option<capture::WindowCapture>,
+) -> bool {
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut stage = Stage::WaitingForHeld;
     let mut route: Option<StreamRoute> = None;
@@ -316,6 +327,13 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, windows_ci: bool) -> 
                 }
                 Stage::CheckingHeld if page.page_title == fixture::PRE_OK => {
                     assert!(page.content_surface() == ContentSurface::AwaitingFrame && page.frame.is_none());
+                    if let Some(capture) = &mut capture
+                        && !capture
+                            .checkpoint(capture::Phase::Held, window, page.toolbar_density.metrics())
+                            .expect("held toolbar capture acknowledgement")
+                    {
+                        return None;
+                    }
                     println!("Aether startup toolbar: no Back/Forward/Reload from held-frame input");
                     page.input.as_ref().expect("same waiting stream")
                         .try_send(Control::Text(fixture::RELEASE)).expect("explicit frame release");
@@ -365,6 +383,16 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, windows_ci: bool) -> 
                     stage = Stage::CheckingReady;
                 }
                 Stage::CheckingReady if page.page_title == fixture::POST_OK => {
+                    if let Some(capture) = &mut capture {
+                        assert!(page.content_surface() == ContentSurface::Live
+                            && page.frame.is_some() && page.history == STOCK_SHAPED_HISTORY);
+                        if !capture
+                            .checkpoint(capture::Phase::Ready, window, page.toolbar_density.metrics())
+                            .expect("ready toolbar capture acknowledgement")
+                        {
+                            return None;
+                        }
+                    }
                     println!("Aether startup toolbar: ready clicks and shortcuts reached the same binding");
                     entity.update(cx, |page, cx| {
                         drop(page.input.take());
