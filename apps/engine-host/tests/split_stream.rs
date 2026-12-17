@@ -501,7 +501,10 @@ mod split {
                 pipe.expect_event_with_credits_held(Event::Applied(id));
             };
 
-            for (selected, size) in [(0, WIDE), (1, WIDE), (1, FIXED), (0, FIXED)] {
+            for (turn, (selected, size)) in [(0, WIDE), (1, WIDE), (1, FIXED), (0, FIXED)]
+                .into_iter()
+                .enumerate()
+            {
                 let peer = 1 - selected;
                 let before = frames[selected].take().unwrap();
                 let before_key = before.key();
@@ -546,7 +549,21 @@ mod split {
                 assert_eq!(unchanged.key().tag.surface, peer_key.tag.surface);
                 assert!(unchanged.key().tag.sequence > peer_key.tag.sequence);
                 assert_eq!(unchanged.extent(), peer_extent);
-                assert!(start_card_layout(&unchanged), "peer CSS layout changed");
+                assert!(
+                    start_card_layout(&unchanged),
+                    "first peer CSS sample failed: turn={} active={:?} peer={:?} extent={}x{} binding={} size={} sequence={}->{} title_unchanged={} class={}",
+                    turn + 1,
+                    before_key.tag.surface.view.slot,
+                    peer_key.tag.surface.view.slot,
+                    peer_extent.width(),
+                    peer_extent.height(),
+                    peer_key.tag.surface.view.generation.get(),
+                    peer_key.tag.surface.size.get(),
+                    peer_key.tag.sequence.get(),
+                    unchanged.key().tag.sequence.get(),
+                    pipe.title(peer_key.tag.surface.view) == Some(peer_title.as_str()),
+                    failed_peer_pixel_class(unchanged.rgba(), peer_extent),
+                );
                 assert_eq!(
                     pipe.title(peer_key.tag.surface.view),
                     Some(peer_title.as_str())
@@ -572,6 +589,41 @@ mod split {
         (extent.width(), extent.height()) == FIXED
             && painted(frame)
             && fixed_card_rows(frame.rgba(), extent)
+    }
+
+    // Describe the first rejected CPU frame from our own fixture without
+    // outputting pixels. An alternate signature is not proof of its cause.
+    fn failed_peer_pixel_class(rgba: &[u8], extent: Extent) -> &'static str {
+        let w = extent.width() as usize;
+        let h = extent.height() as usize;
+        let canvas = &rgba[..4];
+        let known_canvas = matches!(canvas, [243, 243, 247, 255] | [247, 243, 243, 255]);
+        if rgba.chunks_exact(4).all(|pixel| pixel == canvas) {
+            return if known_canvas {
+                "canvas-only"
+            } else {
+                "uniform-noncanvas"
+            };
+        }
+        let (outer, inner, rows) = match (extent.width(), extent.height()) {
+            (640, 90) => (28, 35, h * 2 / 3..h - 3),
+            FIXED => (17, 24, h / 3..h * 4 / 5),
+            _ => return "unclassified",
+        };
+        let white = [255; 4];
+        if known_canvas
+            && rows.step_by(4).any(|y| {
+                let pixel = |x: usize| &rgba[(y * w + x) * 4..][..4];
+                pixel(outer) == canvas
+                    && pixel(w - outer - 1) == canvas
+                    && pixel(inner) == white
+                    && pixel(w - inner - 1) == white
+            })
+        {
+            "alternate-edge-signature"
+        } else {
+            "unclassified"
+        }
     }
 
     fn fixed_card_rows(rgba: &[u8], extent: Extent) -> bool {
@@ -604,6 +656,16 @@ mod split {
         };
         assert!(!fixed_card_rows(&card(20), extent));
         assert!(fixed_card_rows(&card(16), extent));
+        assert_eq!(
+            failed_peer_pixel_class(&card(20), extent),
+            "alternate-edge-signature"
+        );
+        let blank = [243, 243, 247, 255].repeat(extent.rgba_bytes() / 4);
+        assert_eq!(failed_peer_pixel_class(&blank, extent), "canvas-only");
+        let mut clear = vec![0; extent.rgba_bytes()];
+        assert_eq!(failed_peer_pixel_class(&clear, extent), "uniform-noncanvas");
+        clear[8] = 1;
+        assert_eq!(failed_peer_pixel_class(&clear, extent), "unclassified");
     }
 
     fn next_frame(pipe: &mut Pipe) -> Frame {
@@ -649,6 +711,10 @@ mod split {
         };
         assert!(!reflowed_card_rows(&card(32), extent));
         assert!(reflowed_card_rows(&card(40), extent));
+        assert_eq!(
+            failed_peer_pixel_class(&card(32), extent),
+            "alternate-edge-signature"
+        );
     }
 
     #[test]
