@@ -168,6 +168,20 @@ impl Registry {
     pub fn for_tab(&self, tab: TabId) -> Option<Binding> {
         self.by_tab.get(&tab).copied()
     }
+    /// Resolve a live binding for a zero-based pane in the model's current
+    /// display order, using the same model passed to [`Self::bind`].
+    /// An empty or unbound pane has no target; another pane never fills it.
+    /// This does not activate a view or prove it is ready to paint.
+    pub fn visible_binding(
+        &self,
+        state: &BrowserState,
+        window: WindowId,
+        pane: usize,
+    ) -> Option<Binding> {
+        let tab = *state.window(window)?.visible_layout()?.tabs().get(pane)?;
+        self.for_tab(tab).filter(|binding| binding.window == window)
+    }
+
     /// A newer navigation supersedes the pending one for this tab only.
     pub fn navigate(&mut self, binding: Binding) -> Result<Navigation, RegistryError> {
         if self.lookup(binding.view) != Some(binding) {
