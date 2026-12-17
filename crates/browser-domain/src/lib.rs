@@ -995,6 +995,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod folders;
+pub mod history;
 pub mod presentation;
 pub mod profile_storage_id;
 pub mod registry;
