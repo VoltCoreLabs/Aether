@@ -1,4 +1,4 @@
-//! Experimental AE02 host transport. It owns a fixed-size software pair on
+//! Experimental AE02 host transport. It owns a bounded software pair on
 //! the Servo thread. The two pipe workers move only bounded wire data; no
 //! WebView or rendering context leaves its owner.
 use crate::page_server::PageServer;
@@ -9,10 +9,12 @@ use render_bridge::control::Control;
 use render_bridge::split::{
     self, BindingGeneration, Change, Command, Event, Extent, Focus, FocusGate, FrameCredits,
     FrameKey, FrameSequence, FrameTag, Message, PageEvent, PageField, RequestId, RoutedInput,
-    SessionId, SizeGeneration, Slot, Surface, View,
+    SessionId, SizeGeneration, Slot, Surface, View, Viewport,
 };
+use std::cell::RefCell;
 use std::io::{self, BufReader, Read, Write};
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,6 +27,7 @@ const QUEUE_LIMIT: usize = 64;
 const IDLE_WAIT: Duration = Duration::from_secs(60);
 // A safety cutoff for a stalled pipe, not a frame, resize, or load deadline.
 const PIPE_LIMIT: Duration = Duration::from_secs(5);
+const RESIZE_LIMIT: Duration = Duration::from_secs(10);
 
 type Wake = Box<dyn Fn() + Send>;
 
@@ -39,10 +42,8 @@ fn other(slot: Slot) -> Slot {
     }
 }
 
-fn extent() -> Extent {
-    // engine_servo::create's software surface. Do not resize a published
-    // surface until Servo can prove which layout produced its pixels.
-    Extent::new(320, 180).expect("fixed software viewport")
+fn initial_extent() -> Extent {
+    Extent::new(320, 180).expect("initial software viewport")
 }
 
 fn surface(view: View) -> Surface {
@@ -67,8 +68,8 @@ pub(super) fn run() -> io::Result<()> {
     let engine = engine_servo::create();
     let writer_wake = Box::new(engine.notifier());
     let reader_wake = Box::new(engine.notifier());
-    // An opt-in pair budgets only its two known fixed-size RGBA payloads.
-    let bytes = NonZeroUsize::new(SLOTS.len() * extent().rgba_bytes()).unwrap();
+    // Resized slots still fit the original allocation for two RGBA payloads.
+    let bytes = NonZeroUsize::new(SLOTS.len() * initial_extent().rgba_bytes()).unwrap();
     let mut host = Host::new(input.session, pages.port(), engine, bytes);
     let output = OutputPipe::start(input.session, bytes, writer_wake);
 
@@ -227,7 +228,31 @@ fn remaining(since: Option<Instant>, reason: &'static str) -> io::Result<Duratio
 
 struct Captured {
     key: FrameKey,
+    extent: Extent,
     pixels: Vec<u8>,
+}
+
+type ResizeReply = Rc<RefCell<Option<io::Result<Captured>>>>;
+
+struct PendingResize {
+    surface: Surface,
+    extent: Extent,
+    deadline: Instant,
+    reply: Option<ResizeReply>,
+}
+
+impl PendingResize {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remain = self.deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "AE02 resize did not produce a frame",
+            ))
+        } else {
+            Ok(remain)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -397,7 +422,7 @@ fn write_records(
         for lane in &frames {
             if let Ok(frame) = lane.try_recv() {
                 let key = frame.key;
-                split::write_frame(&mut out, &mut encoder, key, extent(), &frame.pixels)?;
+                split::write_frame(&mut out, &mut encoder, key, frame.extent, &frame.pixels)?;
                 out.flush()?;
                 drop(frame);
                 // Only the encoder's local accounting is released here.
@@ -462,7 +487,15 @@ impl Views {
         Ok(events)
     }
 
-    fn pixels(&mut self, slot: Slot) -> io::Result<Option<Vec<u8>>> {
+    fn resize_selected(&mut self, extent: Extent) -> bool {
+        if let Self::Pair { pair, .. } = self {
+            pair.resize(extent.width(), extent.height(), 1.)
+        } else {
+            false
+        }
+    }
+
+    fn pixels(&mut self, slot: Slot, extent: Extent) -> io::Result<Option<Vec<u8>>> {
         match self {
             Self::Single { engine, .. } => Ok(engine.take_frame()),
             Self::Pair { first, pair } => {
@@ -470,10 +503,10 @@ impl Views {
                 let frame = pair.take_slot_frame(requested).map_err(io::Error::other)?;
                 if let Some(frame) = frame {
                     if frame.slot != requested
-                        || frame.width != extent().width()
-                        || frame.height != extent().height()
+                        || frame.width != extent.width()
+                        || frame.height != extent.height()
                     {
-                        return Err(io::Error::other("AE02 slot or fixed extent changed"));
+                        return Err(io::Error::other("AE02 slot or configured extent changed"));
                     }
                     Ok(Some(frame.rgba))
                 } else {
@@ -512,11 +545,17 @@ struct Lease {
     writer_done: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Binding {
+    surface: Surface,
+    extent: Extent,
+}
+
 struct Host {
     session: SessionId,
     port: NonZeroU16,
     views: Option<Views>,
-    bound: [Option<View>; 2],
+    bound: [Option<Binding>; 2],
     generation: [Option<BindingGeneration>; 2],
     sequence: [u64; 2],
     request: Option<RequestId>,
@@ -525,6 +564,8 @@ struct Host {
     waiting_focus: Option<Focus>,
     credits: FrameCredits,
     leases: [Option<Lease>; 2],
+    split: bool,
+    resize: Option<PendingResize>,
 }
 
 impl Host {
@@ -542,6 +583,8 @@ impl Host {
             waiting_focus: None,
             credits: FrameCredits::new(session, bytes),
             leases: [None, None],
+            split: false,
+            resize: None,
         }
     }
 
@@ -554,7 +597,7 @@ impl Host {
     }
 
     fn current(&self, view: View) -> bool {
-        self.bound[index(view.slot)] == Some(view)
+        self.bound[index(view.slot)].is_some_and(|binding| binding.surface.view == view)
     }
 
     fn open(&mut self, view: View) -> io::Result<bool> {
@@ -602,7 +645,16 @@ impl Host {
                 return Ok(false);
             }
         });
-        self.bound[i] = Some(view);
+        // A newly staged peer inherits the active context's size. An engine
+        // reopened after all views close also retains its backing extent.
+        let (width, height) = self.views().engine().configured_extent();
+        let extent = Extent::new(width, height)
+            .filter(|extent| extent.rgba_bytes() <= initial_extent().rgba_bytes())
+            .ok_or_else(|| io::Error::other("AE02 inherited extent exceeds its slot budget"))?;
+        self.bound[i] = Some(Binding {
+            surface: surface(view),
+            extent,
+        });
         self.generation[i] = Some(view.generation);
         Ok(true)
     }
@@ -631,6 +683,7 @@ impl Host {
         });
         // Do not free its old lease: the peer can still own the pixels.
         self.bound[index(view.slot)] = None;
+        self.split = false;
         Ok(())
     }
 
@@ -639,7 +692,54 @@ impl Host {
         self.views().engine().focus(false);
     }
 
+    fn resize(&mut self, previous: Surface, viewport: Viewport) -> bool {
+        let slot = previous.view.slot;
+        let i = index(slot);
+        let Some(binding) = self.bound[i] else {
+            return false;
+        };
+        let extent = viewport.extent();
+        if previous != binding.surface
+            || !self.split
+            || self.views().selected() != Some(slot)
+            || viewport.scale() != 1.
+            || extent == binding.extent
+            || extent.rgba_bytes() > initial_extent().rgba_bytes()
+        {
+            return false;
+        }
+        let Some(size) = previous
+            .size
+            .get()
+            .checked_add(1)
+            .and_then(SizeGeneration::new)
+        else {
+            return false;
+        };
+        if !self.views_mut().resize_selected(extent) {
+            return false;
+        }
+        self.clear_focus();
+        let surface = Surface {
+            view: previous.view,
+            size,
+        };
+        self.bound[i] = Some(Binding { surface, extent });
+        self.resize = Some(PendingResize {
+            surface,
+            extent,
+            deadline: Instant::now() + RESIZE_LIMIT,
+            reply: None,
+        });
+        true
+    }
+
     fn change(&mut self, change: Change) -> io::Result<bool> {
+        // Keep the selected context and binding stable until the screenshot
+        // resolves. ACKs and the other slot's event/frame lanes keep moving.
+        if self.resize.is_some() {
+            return Ok(false);
+        }
         match change {
             Change::Open(view) => self.open(view),
             Change::Close(view) if self.current(view) => {
@@ -657,13 +757,15 @@ impl Host {
             Change::SetSplit(split) => {
                 if let Views::Pair { pair, .. } = self.views_mut() {
                     pair.set_split(split).map_err(io::Error::other)?;
+                    self.split = split;
                     Ok(true)
                 } else {
                     Ok(!split)
                 }
             }
-            // Applied is not a layout fence. No new size generation is issued.
-            Change::Close(_) | Change::Select(_) | Change::Resize(..) => Ok(false),
+            // Applied means the resize was requested, not that it painted.
+            Change::Resize(previous, viewport) => Ok(self.resize(previous, viewport)),
+            Change::Close(_) | Change::Select(_) => Ok(false),
         }
     }
 
@@ -674,7 +776,7 @@ impl Host {
         self.clear_focus();
         let event = match focus.target {
             None => Event::FocusConfirmed(focus),
-            Some(target) if self.current(target) => {
+            Some(target) if self.resize.is_none() && self.current(target) => {
                 self.views_mut().select(target.slot)?;
                 self.views().engine().focus(true);
                 // This was an explicit focus request, not merely a selection.
@@ -702,8 +804,8 @@ impl Host {
         let view = input.surface.view;
         if !self.focus_valid
             || self.views().selected() != Some(view.slot)
-            || !self.current(view)
-            || input.surface != surface(view)
+            || self.resize.is_some()
+            || self.bound[index(view.slot)].is_none_or(|binding| input.surface != binding.surface)
             || !self.focused.permits(self.session, &input)
         {
             return;
@@ -785,23 +887,93 @@ impl Host {
         }
     }
 
-    fn capture(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
-        let i = index(slot);
-        let Some(view) = self.bound[i] else {
-            return Ok(());
-        };
-        let next = self.sequence[i]
+    fn next_key(&self, surface: Surface) -> io::Result<FrameKey> {
+        let i = index(surface.view.slot);
+        let sequence = self.sequence[i]
             .checked_add(1)
             .and_then(FrameSequence::new)
             .ok_or_else(|| io::Error::other("AE02 frame sequence exhausted"))?;
-        let key = FrameKey {
+        Ok(FrameKey {
             session: self.session,
-            tag: FrameTag {
-                surface: surface(view),
-                sequence: next,
-            },
+            tag: FrameTag { surface, sequence },
+        })
+    }
+
+    fn publish(&mut self, output: &OutputPipe, frame: Captured) -> io::Result<()> {
+        let key = frame.key;
+        let i = index(key.tag.surface.view.slot);
+        self.sequence[i] = key.tag.sequence.get();
+        self.leases[i] = Some(Lease {
+            key,
+            peer_ack: false,
+            writer_done: false,
+        });
+        output.frame(frame)
+    }
+
+    fn capture_resized(&mut self, output: &OutputPipe) -> io::Result<()> {
+        let mut resize = self.resize.take().expect("pending resize");
+        resize.remaining()?;
+        if resize.reply.is_none() {
+            let key = self.next_key(resize.surface)?;
+            let extent = resize.extent;
+            if let Err(error) = self.credits.reserve(key, extent) {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    self.resize = Some(resize);
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            // Account for the one asynchronous readback under the existing
+            // budget. Until published it has no ACK-able output lease.
+            let reply = ResizeReply::default();
+            let sink = Rc::clone(&reply);
+            if !self
+                .views()
+                .engine()
+                .request_ready_screenshot(move |image| {
+                    let frame = image
+                        .filter(|image| image.dimensions() == (extent.width(), extent.height()))
+                        .map(|image| Captured {
+                            key,
+                            extent,
+                            pixels: image.into_raw(),
+                        })
+                        .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
+                    sink.replace(Some(frame));
+                })
+            {
+                return Err(io::Error::other("AE02 selected view cannot capture resize"));
+            }
+            resize.reply = Some(reply);
+        }
+        self.views().engine().paint_pending_screenshot();
+        let completed = resize
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.borrow_mut().take());
+        if let Some(frame) = completed {
+            // Publish the exact pixels that passed Servo's screenshot fence.
+            self.publish(output, frame?)
+        } else {
+            self.resize = Some(resize);
+            Ok(())
+        }
+    }
+
+    fn capture(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
+        if self
+            .resize
+            .as_ref()
+            .is_some_and(|resize| resize.surface.view.slot == slot)
+        {
+            return self.capture_resized(output);
+        }
+        let Some(Binding { surface, extent }) = self.bound[index(slot)] else {
+            return Ok(());
         };
-        if let Err(error) = self.credits.check(key, extent()) {
+        let key = self.next_key(surface)?;
+        if let Err(error) = self.credits.check(key, extent) {
             return if error.kind() == io::ErrorKind::WouldBlock {
                 Ok(())
             } else {
@@ -810,20 +982,21 @@ impl Host {
         }
         // Never read back a frame to wait in a queue. Servo coalesces its own
         // ready notification while this slot or the shared budget is busy.
-        let Some(pixels) = self.views_mut().pixels(slot)? else {
+        let Some(pixels) = self.views_mut().pixels(slot, extent)? else {
             return Ok(());
         };
-        if pixels.len() != extent().rgba_bytes() {
+        if pixels.len() != extent.rgba_bytes() {
             return Err(io::Error::other("AE02 software frame byte count changed"));
         }
-        self.credits.reserve(key, extent())?;
-        self.sequence[i] = next.get();
-        self.leases[i] = Some(Lease {
-            key,
-            peer_ack: false,
-            writer_done: false,
-        });
-        output.frame(Captured { key, pixels })
+        self.credits.reserve(key, extent)?;
+        self.publish(
+            output,
+            Captured {
+                key,
+                extent,
+                pixels,
+            },
+        )
     }
 
     fn page_event(&self, view: View, event: ServoEvent) -> io::Result<Option<Message<Event>>> {
@@ -881,9 +1054,9 @@ impl Host {
 
             let events = self.views_mut().tick()?;
             for (slot, events) in SLOTS.into_iter().zip(events) {
-                if let Some(view) = self.bound[index(slot)] {
+                if let Some(binding) = self.bound[index(slot)] {
                     for event in events {
-                        if let Some(event) = self.page_event(view, event)? {
+                        if let Some(event) = self.page_event(binding.surface.view, event)? {
                             output.event(event)?;
                         }
                     }
@@ -891,7 +1064,10 @@ impl Host {
                 self.capture(output, slot)?;
             }
 
-            let wait = input.wait_limit()?.min(output.wait_limit()?);
+            let mut wait = input.wait_limit()?.min(output.wait_limit()?);
+            if let Some(resize) = &self.resize {
+                wait = wait.min(resize.remaining()?);
+            }
             // A coalesced wake is enough while the command lane has work; do
             // not wait for a new wake after deliberately yielding a full batch.
             if processed < QUEUE_LIMIT {
