@@ -34,12 +34,12 @@ fn main() {
 }
 
 #[cfg(feature = "native-ui")]
-fn resolve_engine_host() -> Result<PathBuf, String> {
+fn resolve_engine_host() -> Result<window::EngineLaunch, String> {
     for variable in ["AETHER_ENGINE_HOST", "AETHER_WEBVIEW"] {
         if let Some(path) = std::env::var_os(variable) {
             let path = PathBuf::from(path);
             if path.is_file() {
-                return Ok(path);
+                return Ok(path.into());
             }
             return Err(format!(
                 "исполняемый файл из {variable} не найден: {}",
@@ -60,7 +60,10 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
     {
         #[cfg(windows)]
         check_windows_engine_bundle(&sibling)?;
-        return Ok(sibling);
+        return Ok(window::EngineLaunch {
+            executable: sibling,
+            report_history: true,
+        });
     }
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -96,7 +99,10 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
     }
     #[cfg(windows)]
     check_windows_engine_bundle(&path)?;
-    Ok(path)
+    Ok(window::EngineLaunch {
+        executable: path,
+        report_history: true,
+    })
 }
 
 #[cfg(any(test, all(windows, feature = "native-ui")))]

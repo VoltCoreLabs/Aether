@@ -1,6 +1,6 @@
 //! Navigation controls for the native GPUI window.
 
-use super::{StartPage, density::ToolbarMetrics};
+use super::{HistoryAvailability, StartPage, density::ToolbarMetrics};
 use aether::theme::Palette;
 use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
@@ -24,6 +24,7 @@ pub(super) struct ShortcutContext {
     connected: bool,
     has_frame: bool,
     web_focused: bool,
+    history: HistoryAvailability,
 }
 
 impl ShortcutContext {
@@ -33,6 +34,7 @@ impl ShortcutContext {
             connected: page.input.is_some() && page.registry.for_tab(page.tab).is_some(),
             has_frame: page.frame.is_some(),
             web_focused: page.focus.is_focused(window),
+            history: page.history,
         }
     }
 }
@@ -45,8 +47,16 @@ impl Action {
         let ready = !context.closed && context.connected && context.has_frame;
         match self {
             // Alt+arrows are handled by WebContent, not by the address field.
-            Self::Back if ready && context.web_focused => Some("Alt+ArrowLeft"),
-            Self::Forward if ready && context.web_focused => Some("Alt+ArrowRight"),
+            Self::Back
+                if ready && context.web_focused && context.history.allows(&Control::Back) =>
+            {
+                Some("Alt+ArrowLeft")
+            }
+            Self::Forward
+                if ready && context.web_focused && context.history.allows(&Control::Forward) =>
+            {
+                Some("Alt+ArrowRight")
+            }
             Self::Reload if ready => Some("Control+R F5"),
             Self::Close if !context.closed => Some("Control+W"),
             Self::Restore if context.closed && context.connected => Some("Control+Shift+T"),
@@ -92,6 +102,23 @@ impl Action {
         }
     }
 
+    fn unavailable_history_hint(self, history: HistoryAvailability) -> Option<&'static str> {
+        match self {
+            Self::Back if !history.allows(&Control::Back) => Some("Назад: нет предыдущей страницы"),
+            Self::Forward if !history.allows(&Control::Forward) => {
+                Some("Вперёд: нет следующей страницы")
+            }
+            _ => None,
+        }
+    }
+
+    fn history_badge(self, context: ShortcutContext) -> bool {
+        !context.closed
+            && context.connected
+            && context.has_frame
+            && self.unavailable_history_hint(context.history).is_some()
+    }
+
     fn icon(self, color: u32, metrics: ToolbarMetrics) -> gpui::Stateful<gpui::Div> {
         div()
             .id(self.id())
@@ -118,10 +145,39 @@ impl Action {
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        if let Some(hint) = self.inactive_hint(context.closed) {
+        if let Some(hint) = self
+            .inactive_hint(context.closed)
+            .or_else(|| self.unavailable_history_hint(context.history))
+        {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
+                .when(self.history_badge(context), |icon| {
+                    // Inset from the 2px control border, extending 3px
+                    // past the arrow box without moving the arrow.
+                    let inset = px((metrics.button - metrics.icon) / 2. - 5.);
+                    icon.relative().child(
+                        div()
+                            .absolute()
+                            .right(inset)
+                            .bottom(inset)
+                            .size(px(8.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(colors.secondary))
+                            .bg(rgb(colors.window))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(4.))
+                                    .h(px(1.))
+                                    .rounded(px(1.))
+                                    .bg(rgb(colors.secondary)),
+                            ),
+                    )
+                })
                 .role(Role::Image)
                 .aria_label(hint)
                 .cursor_not_allowed()
@@ -257,6 +313,7 @@ mod tests {
             connected: true,
             has_frame: true,
             web_focused: true,
+            history: HistoryAvailability::Unknown,
         };
         let address = ShortcutContext {
             web_focused: false,
@@ -310,6 +367,37 @@ mod tests {
         }
         assert_eq!(Action::Close.inactive_hint(false), None);
         assert_eq!(Action::Restore.inactive_hint(true), None);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn known_unavailable_history_is_named_and_does_not_advertise_a_shortcut() {
+        let context = ShortcutContext {
+            closed: false,
+            connected: true,
+            has_frame: true,
+            web_focused: true,
+            history: HistoryAvailability::Snapshot {
+                back: false,
+                forward: true,
+            },
+        };
+        assert_eq!(Action::Back.shortcuts(context), None);
+        assert!(
+            Action::Back
+                .unavailable_history_hint(context.history)
+                .unwrap()
+                .contains("предыдущей страницы")
+        );
+        assert_eq!(Action::Forward.shortcuts(context), Some("Alt+ArrowRight"));
+        assert_eq!(
+            Action::Forward.unavailable_history_hint(context.history),
+            None
+        );
+        assert_eq!(
+            Action::Reload.unavailable_history_hint(context.history),
+            None
+        );
     }
 
     #[test]

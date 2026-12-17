@@ -599,7 +599,288 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
     false
 }
 
+// Real stock-only UI coverage: traverse actual focus stops and use the same
+// address field, history shortcuts and retained-tab actions as the browser.
+fn history_press(window: &mut Window, cx: &mut App, key: &'static str, data: Option<String>) {
+    let mut keystroke = gpui::Keystroke::parse(key).unwrap();
+    if let Some(text) = data {
+        keystroke.key_char = Some(text);
+    }
+    window.dispatch_keystroke(keystroke.clone(), cx);
+    window.dispatch_event(
+        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+        cx,
+    );
+}
+
+fn history_tab_stops(window: &mut Window, cx: &mut App, address: &FocusHandle) -> Option<usize> {
+    window.focus(address, cx);
+    (1..=16).find(|_| {
+        history_press(window, cx, "tab", None);
+        address.is_focused(window)
+    })
+}
+
+// The history capture is attached to the live AE01 route, not merely to
+// Load(Complete) and an image of any age or size.
+fn history_capture_viewport(
+    page: &StartPage,
+    scale: f32,
+    after_image: Option<gpui::ImageId>,
+) -> Option<[u32; 4]> {
+    let route = StreamRoute {
+        binding: page.registry.for_tab(page.tab)?,
+        epoch: page.registry.engine_epoch(),
+    };
+    if page.content_surface() != ContentSurface::Live || !route.current(&page.registry, page.tab) {
+        return None;
+    }
+    let frame = page.frame.as_ref()?;
+    if after_image.is_some_and(|previous| frame.id.0 <= previous.0) {
+        return None;
+    }
+    let bounds = page.bounds.get();
+    // Exactly the same extent rounding as the regular Resize dispatch.
+    let physical = |value| (f32::from(value) * scale).round();
+    let x = physical(bounds.origin.x);
+    let y = physical(bounds.origin.y);
+    let width = physical(bounds.size.width);
+    let height = physical(bounds.size.height);
+    if ![x, y].into_iter().all(|v| (0. ..=4096.).contains(&v))
+        || ![width, height]
+            .into_iter()
+            .all(|v| (1. ..=4096.).contains(&v))
+    {
+        return None;
+    }
+    let (width, height) = (width as u32, height as u32);
+    let frame_size = frame.size(0);
+    if (u32::from(frame_size.width), u32::from(frame_size.height)) != (width, height)
+        || page.last_size.get() != (width, height, scale.to_bits())
+    {
+        return None;
+    }
+    Some([x as u32, y as u32, width, height])
+}
+
+// Optional test-only handoff. The callback announces a matching frame, not
+// a GPU fence: the X11 observer must still confirm the actual page pixels.
+fn history_capture_ready(
+    directory: Option<&std::path::Path>,
+    label: &'static str,
+    scheduled: &mut Option<[u32; 4]>,
+    page: &StartPage,
+    after_image: Option<gpui::ImageId>,
+    window: &mut Window,
+) -> std::io::Result<bool> {
+    let Some(directory) = directory else {
+        return Ok(true);
+    };
+    if !window.is_visible() || (label == "about-10" && after_image.is_none()) {
+        return Ok(false);
+    }
+    let Some(viewport) = history_capture_viewport(page, window.scale_factor(), after_image) else {
+        return Ok(false);
+    };
+    if scheduled.is_some_and(|original| original != viewport) {
+        return Err(std::io::Error::other(
+            "owned history viewport changed during capture",
+        ));
+    }
+    match std::fs::read(directory.join(format!("{label}.ack"))) {
+        Ok(receipt) if receipt == b"captured\n" => return Ok(scheduled.is_some()),
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "invalid owned-window capture receipt",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if scheduled.is_none() {
+        let marker = directory.join(format!("{label}.ready"));
+        let [x, y, width, height] = viewport;
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                use std::io::Write;
+                let pending = marker.with_extension("pending");
+                let result = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&pending)
+                    .and_then(|mut file| writeln!(file, "ready {x} {y} {width} {height}"))
+                    .and_then(|()| std::fs::rename(pending, marker));
+                if result.is_err() {
+                    eprintln!("History controls smoke couldn't publish the window capture marker");
+                }
+            });
+            window.refresh();
+        });
+        *scheduled = Some(viewport);
+        window.refresh();
+    }
+    Ok(false)
+}
+
+async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+    let stock = |back, forward| HistoryAvailability::Snapshot { back, forward };
+    let deadline = Instant::now() + Duration::from_secs(22);
+    let mut stage = 0;
+    let mut empty_tab_stops = None;
+    let mut retained = None;
+    let capture_dir =
+        std::env::var_os("AETHER_OWN_WINDOW_CAPTURE_DIR").map(std::path::PathBuf::from);
+    let mut capture_scheduled = [None; 2];
+    let mut image_before_about = None;
+    while Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        let result = handle.update(cx, |view, window, cx| {
+            window.draw(cx).clear(cx);
+            let entity = view.downcast::<StartPage>().unwrap();
+            let page = entity.read(cx);
+            if stage == 10 {
+                return (page.restart_ready
+                    && page.input.is_none()
+                    && page.frame.is_none()
+                    && page.registry.for_tab(page.tab).is_none())
+                .then_some(true);
+            }
+            let origin = page.local_origin.as_ref()?;
+            let about = origin.join("about").expect("built-in About path");
+            if page.loading || page.frame.is_none() {
+                return None;
+            }
+            if let Some(route) = retained {
+                assert!(StreamRoute::current(route, &page.registry, page.tab));
+            }
+            let key = match stage {
+                0 if page.address == origin.as_str() && page.history == stock(false, false) => {
+                    match history_capture_ready(
+                        capture_dir.as_deref(),
+                        "start-00",
+                        &mut capture_scheduled[0],
+                        page,
+                        None,
+                        window,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(_) => return Some(false),
+                    }
+                    let address = page.address_focus.clone();
+                    retained = Some(StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("live stock stream"),
+                        epoch: page.registry.engine_epoch(),
+                    });
+                    empty_tab_stops = Some(
+                        history_tab_stops(window, cx, &address).expect("basic toolbar focus cycle"),
+                    );
+                    "escape"
+                }
+                1 if page.focus.is_focused(window) => {
+                    // Neither disabled history shortcut moves away from the start page.
+                    history_press(window, cx, "alt-left", None);
+                    history_press(window, cx, "alt-right", None);
+                    "ctrl-l"
+                }
+                2 if page.address_focus.is_focused(window)
+                    && page.address == origin.as_str()
+                    && page.history == stock(false, false) =>
+                {
+                    history_press(window, cx, "text", Some(about.to_string()));
+                    stage += 1;
+                    return None;
+                }
+                3 if page.address_value() == about.as_str() => {
+                    if capture_dir.is_some() {
+                        image_before_about = page.frame.as_ref().map(|frame| frame.id);
+                    }
+                    "enter"
+                }
+                4 if page.address == about.as_str() && page.history == stock(true, false) => {
+                    match history_capture_ready(
+                        capture_dir.as_deref(),
+                        "about-10",
+                        &mut capture_scheduled[1],
+                        page,
+                        image_before_about,
+                        window,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(_) => return Some(false),
+                    }
+                    let address = page.address_focus.clone();
+                    assert_eq!(
+                        history_tab_stops(window, cx, &address),
+                        empty_tab_stops.map(|n| n + 1)
+                    );
+                    "escape"
+                }
+                5 if page.focus.is_focused(window) => "alt-left",
+                6 if page.address == origin.as_str() && page.history == stock(false, true) => {
+                    let address = page.address_focus.clone();
+                    assert_eq!(
+                        history_tab_stops(window, cx, &address),
+                        empty_tab_stops.map(|n| n + 1)
+                    );
+                    "ctrl-w"
+                }
+                7 if page.closed && page.history == stock(false, true) => "ctrl-shift-t",
+                8 if !page.closed
+                    && page.focus.is_focused(window)
+                    && page.address == origin.as_str()
+                    && page.history == stock(false, true) =>
+                {
+                    "alt-right"
+                }
+                9 if page.address == about.as_str() && page.history == stock(true, false) => {
+                    entity.update(cx, |page, cx| {
+                        // Closing the test command pipe uses normal EOF and
+                        // waits for the real stop receipt before success.
+                        drop(page.input.take());
+                        cx.notify();
+                    });
+                    stage += 1;
+                    return None;
+                }
+                _ => return None,
+            };
+            history_press(window, cx, key, None);
+            stage += 1;
+            None
+        });
+        match result {
+            Ok(Some(passed)) => return passed,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("History controls smoke could not update its own window: {error}");
+                return false;
+            }
+        }
+    }
+    eprintln!("History controls smoke timed out at stage {stage}");
+    false
+}
+
 fn main() {
+    let history_controls = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--history-controls");
+    if history_controls {
+        assert_eq!(
+            std::env::args_os().skip(1).count(),
+            1,
+            "history controls is a separate smoke mode"
+        );
+        assert!(
+            std::env::var_os("AETHER_ENGINE_HOST").is_none()
+                && std::env::var_os("AETHER_WEBVIEW").is_none(),
+            "history controls requires the built default stock host, not an override"
+        );
+    }
     let command_palette = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--command-palette");
@@ -631,10 +912,19 @@ fn main() {
                 ))
         });
     assert!(host.is_file(), "Build apps/engine-host in debug mode first");
+    let host = if history_controls {
+        EngineLaunch {
+            executable: host,
+            report_history: true,
+        }
+    } else {
+        host.into()
+    };
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
     let address_passed = passed.clone();
     let palette_passed = passed.clone();
+    let history_passed = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
@@ -675,7 +965,7 @@ fn main() {
                 })
                 .detach();
             }
-            if !edit_address && !command_palette {
+            if !edit_address && !command_palette && !history_controls {
                 KeyboardProbe {
                     page: page.clone(),
                     stage: 0,
@@ -694,6 +984,10 @@ fn main() {
             page
         });
         cx.spawn(async move |cx| match open.await {
+            Ok(handle) if history_controls => {
+                history_passed.set(check_history_controls(handle.into(), cx).await);
+                cx.update(|cx| cx.quit());
+            }
             Ok(handle) if edit_address => {
                 address_passed.set(check_address_editor(handle.into(), cx).await);
                 cx.update(|cx| cx.quit());
@@ -712,7 +1006,9 @@ fn main() {
         .detach();
     });
     assert!(passed.get(), "GPUI smoke failed");
-    if edit_address {
+    if history_controls {
+        println!("Aether: stock history controls, Tab stops, and retained navigation passed");
+    } else if edit_address {
         println!("Aether: address editing, empty draft, local navigation and focus passed");
     } else if command_palette {
         println!("Aether: command palette search, focus isolation and actual Servo zoom passed");
