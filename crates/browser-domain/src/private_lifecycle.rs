@@ -31,7 +31,10 @@ impl BrowserState {
         self.folder_order
             .retain(|(workspace, _), _| !owned.contains(workspace));
         for id in owned {
-            self.workspaces.remove(&id);
+            if self.workspaces.remove(&id).is_some() {
+                // Keep only the numeric identity for this runtime.
+                self.retired_workspaces.insert(id);
+            }
         }
         self.profiles.remove(&profile_id);
         self.retired_private_profiles.insert(profile_id);

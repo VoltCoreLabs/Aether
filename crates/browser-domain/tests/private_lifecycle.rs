@@ -3,8 +3,8 @@ use browser_domain::{
         CloseWindow, CreateFolder, CreatePrivateProfile, CreateProfile, CreateWorkspace, OpenTab,
         OpenWindow, ReportWindowFocus,
     },
-    BrowserError::{DuplicateProfileId, ProfileNotFound, WindowNotFound},
-    BrowserEvent::{PrivateProfileCreated, ProfileCreated, WindowClosed},
+    BrowserError::{DuplicateProfileId, DuplicateWorkspaceId, ProfileNotFound, WindowNotFound},
+    BrowserEvent::{PrivateProfileCreated, ProfileCreated, WindowClosed, WorkspaceCreated},
     BrowserState, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
 };
 
@@ -211,4 +211,66 @@ fn a_finished_private_profile_does_not_accept_old_ids_or_events() {
         Err(ProfileNotFound)
     );
     assert_eq!(state, before);
+}
+
+#[test]
+fn retired_private_workspace_ids_cannot_be_reused_in_this_runtime() {
+    let mut state = setup();
+    let mut replay = state.clone();
+    let new_private = profile(4);
+    for command in [
+        CloseWindow {
+            window_id: window(11),
+        },
+        CloseWindow {
+            window_id: window(12),
+        },
+        CreatePrivateProfile {
+            id: new_private,
+            name: "Later".into(),
+        },
+    ] {
+        for event in state.dispatch(command).unwrap() {
+            replay.reduce(event).unwrap();
+        }
+    }
+    assert_eq!(state, replay);
+
+    for model in [&mut state, &mut replay] {
+        let before = model.clone();
+        for id in [space(11), space(12)] {
+            assert!(model.workspace(id).is_none());
+            assert_eq!(
+                model.dispatch(CreateWorkspace {
+                    id,
+                    profile_id: profile(2),
+                    name: "Space".into(),
+                }),
+                Err(DuplicateWorkspaceId)
+            );
+            assert_eq!(*model, before);
+            assert_eq!(
+                model.reduce(WorkspaceCreated {
+                    id,
+                    profile_id: new_private,
+                    name: "Space".into(),
+                }),
+                Err(DuplicateWorkspaceId)
+            );
+            assert_eq!(*model, before);
+        }
+        assert_owner_retained(model, 2, 21);
+        assert_owner_retained(model, 3, 31);
+    }
+    for event in state
+        .dispatch(CreateWorkspace {
+            id: space(41),
+            profile_id: new_private,
+            name: "Fresh".into(),
+        })
+        .unwrap()
+    {
+        replay.reduce(event).unwrap();
+    }
+    assert_eq!(state, replay);
 }
