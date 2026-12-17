@@ -68,6 +68,43 @@ jobs:
           cargo build --locked
           Pop-Location
           ./scripts/dev/pair-smoke.ps1
+      - name: Verify the live Windows command palette
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          AETHER_GPU: '0'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkoutSha = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the Windows palette checkout.' }
+          $prHeadSha = if ($env:AETHER_PR_HEAD_SHA) { $env:AETHER_PR_HEAD_SHA } else { 'not-a-pr' }
+          Write-Output "Aether palette pr_head_sha=$prHeadSha checkout_sha=$checkoutSha"
+
+          # Keep the ordinary host built by the preceding launcher step.
+          $engineHost = (Resolve-Path -LiteralPath 'apps/engine-host/target/debug/aether-engine-host.exe').Path
+          $engineHash = (Get-FileHash -LiteralPath $engineHost -Algorithm SHA256).Hash
+          cargo build --locked -p aether --example toolbar_smoke
+          if ($LASTEXITCODE -ne 0) { throw 'The Windows toolbar_smoke build failed.' }
+          if ((Get-FileHash -LiteralPath $engineHost -Algorithm SHA256).Hash -cne $engineHash) {
+            throw 'The stock Servo host changed during the desktop example build.'
+          }
+          $toolbarSmoke = (Resolve-Path -LiteralPath 'target/debug/examples/toolbar_smoke.exe').Path
+          $smokeHash = (Get-FileHash -LiteralPath $toolbarSmoke -Algorithm SHA256).Hash
+          Write-Output "Aether palette stock_host_sha256=$engineHash toolbar_smoke_sha256=$smokeHash"
+
+          $env:AETHER_ENGINE_HOST = $engineHost
+          $expected = 'Aether: command palette search, focus isolation and actual Servo zoom passed'
+          foreach ($theme in @('light-lavender', 'dark-lavender')) {
+            $env:AETHER_THEME = $theme
+            Write-Output "Aether palette theme=$theme"
+            $lines = @(& $toolbarSmoke '--command-palette')
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -ne 0) { throw "Windows live-host startup or palette smoke failed for $theme (exit=$exitCode)." }
+            if ($lines -cnotcontains $expected) { throw "Missing the Windows palette success marker for $theme." }
+            Write-Output $expected
+          }
       - name: Capture staged Servo frames and verify embedded resources
         if: runner.os == 'Linux'
         timeout-minutes: 3
