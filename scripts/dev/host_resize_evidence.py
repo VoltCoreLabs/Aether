@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 # At 1x, each transition has different CSS margins than a stretched old layout.
 SIZES = ((320, 180), (768, 360), (240, 300), (320, 180))
@@ -38,7 +39,7 @@ def layout_rows(rgba, width, height):
     return matched if matched * 2 >= len(rows) else 0
 
 
-def check_frames(stream, record):
+def check_frames(stream, record, *, resize_started=None, clock=time.monotonic_ns):
     budget = 8192
     while budget:
         line = stream.readline(budget)
@@ -51,7 +52,7 @@ def check_frames(stream, record):
         raise ValueError("Missing AE01 handshake")
 
     address = titled = complete = False
-    for width, height in SIZES:
+    for index, (width, height) in enumerate(SIZES):
         skipped = 0
         while True:
             header = stream.read(5)
@@ -75,23 +76,33 @@ def check_frames(stream, record):
                     complete = data == b"AETHER_LOAD=Complete"
                 continue
 
+            received_ns = clock() if index and resize_started is not None else None
             actual_width, actual_height = struct.unpack_from("<II", data)
             if not (actual_width and actual_height and length == 8 + actual_width * actual_height * 4):
                 raise ValueError("Invalid AE01 frame dimensions")
             if (actual_width, actual_height) == (width, height) and address and titled and complete:
                 rows = layout_rows(memoryview(data)[8:], width, height)
                 if rows:
-                    record({"width": width, "height": height,
-                            "matching_rows": rows, "skipped_frames": skipped})
+                    stage = {"width": width, "height": height,
+                             "matching_rows": rows, "skipped_frames": skipped}
+                    if received_ns is not None:
+                        started_ns = resize_started(index)
+                        if started_ns is None or received_ns < started_ns:
+                            skipped += 1
+                            continue
+                        stage["resize_to_frame_ms"] = (received_ns - started_ns) / 1_000_000
+                    record(stage)
                     break
             skipped += 1
 
 
-def run_probe(binary, directory):
+def run_probe(binary, directory, *, timings=False, clock=time.monotonic_ns):
     env = dict(os.environ, AETHER_GPU="0", AETHER_THEME="light")
     if os.name != "nt":
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
     notices = queue.Queue(maxsize=len(SIZES) + 1)
+    starts = {}
+    starts_lock = threading.Lock()
     host = subprocess.Popen(
         [binary, "--stream"],
         cwd=directory,
@@ -102,9 +113,14 @@ def run_probe(binary, directory):
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
+    def resize_started(index):
+        with starts_lock:
+            return starts.get(index)
+
     def read_stream():
         try:
-            check_frames(host.stdout, notices.put)
+            check_frames(host.stdout, notices.put,
+                         resize_started=resize_started if timings else None, clock=clock)
             # Continue draining while stdin closes; do not save raw output.
             while host.stdout.read(65536):
                 pass
@@ -119,7 +135,11 @@ def run_probe(binary, directory):
     try:
         for index, (width, height) in enumerate(SIZES):
             if index:
-                host.stdin.write(struct.pack("<cIIf", b"R", width, height, 1.0))
+                command = struct.pack("<cIIf", b"R", width, height, 1.0)
+                if timings:
+                    with starts_lock:
+                        starts[index] = clock()
+                host.stdin.write(command)
                 host.stdin.flush()
             try:
                 result = notices.get(timeout=10 if index else 20)
@@ -150,6 +170,8 @@ def run_probe(binary, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--timings", action="store_true",
+                        help="include resize-to-matching-frame milliseconds (not startup or display)")
     args = parser.parse_args()
     if sys.platform not in ("win32", "linux"):
         parser.error("resize evidence requires Windows or Linux")
@@ -159,7 +181,7 @@ def main():
         parser.error(f"--binary must point to a built {name}")
     try:
         with tempfile.TemporaryDirectory(prefix="aether-host-resize-") as directory:
-            results = run_probe(binary, directory)
+            results = run_probe(binary, directory, timings=args.timings)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         message = str(exc) if isinstance(exc, ValueError) else "Cannot open or reap owned host"
         parser.exit(1, message + "\n")

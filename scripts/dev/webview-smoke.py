@@ -1,12 +1,13 @@
 """Run from the repository root after building the fixture example."""
 import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
 import struct
 import subprocess
+import sys
 import threading
 import time
-from pathlib import Path
-import os
-import sys
 
 binary = Path(os.environ.get(
     "AETHER_SMOKE_BINARY", "apps/engine-host/target/debug/examples/fixture"
@@ -14,6 +15,125 @@ binary = Path(os.environ.get(
 if sys.platform == "win32":
     if not binary.suffix:
         binary = binary.with_suffix(".exe")
+
+
+# The smoke process owns this child and its pipes. Read stderr continuously so
+# it cannot block the host, but retain only fixed markers, never raw output.
+STDERR_MARKERS = {
+    b"start local page server:": "page-server-start-failed",
+    b"surface: requiredextensionunavailable": "software-surface-extension-unavailable",
+    b"surface: deviceopenfailed": "software-surface-device-open-failed",
+    b"current surface:": "make-current-failed",
+    b"panicked at": "panic",
+}
+STDERR_CHUNK_BYTES = 1024
+STDERR_TAIL_BYTES = max(map(len, STDERR_MARKERS)) - 1
+DIAGNOSTIC_WAIT = 0.25
+
+
+class StderrSummary:
+    def __init__(self, stream):
+        self._lock = threading.Lock()
+        self._seen = False
+        self._markers = set()
+        self._read_failed = False
+        self._reader = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+        self._reader.start()
+
+    def _drain(self, stream):
+        tail = b""
+        try:
+            with stream:
+                while chunk := stream.read1(STDERR_CHUNK_BYTES):
+                    window = tail + chunk.lower()
+                    with self._lock:
+                        self._seen = True
+                        self._markers.update(
+                            marker for token, marker in STDERR_MARKERS.items() if token in window
+                        )
+                    tail = window[-STDERR_TAIL_BYTES:]
+        except (OSError, ValueError):
+            with self._lock:
+                self._read_failed = True
+
+    def finish(self):
+        self._reader.join(DIAGNOSTIC_WAIT)
+
+    def describe(self, *, wait):
+        if wait:
+            self.finish()
+        with self._lock:
+            markers = ",".join(sorted(self._markers))
+            if not markers:
+                markers = "unclassified" if self._seen else "none-seen"
+            return markers + (",read-error" if self._read_failed else "")
+
+
+def spawn_host(command):
+    return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+
+
+@contextmanager
+def monitor_host(host, *, timeout=20):
+    # The reader is the sole owner, including after communicate().
+    stream, host.stderr = host.stderr, None
+    stderr = StderrSummary(stream)
+    deadline = threading.Event()
+
+    def stop_at_deadline():
+        if host.poll() is None:
+            deadline.set()
+            host.kill()
+
+    watchdog = threading.Timer(timeout, stop_at_deadline)
+    watchdog.start()
+    try:
+        yield stderr, deadline
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        if host.poll() is None:
+            host.kill()
+        host.wait()
+        stderr.finish()
+
+
+def host_failure(host, stderr, deadline, *, eof):
+    status = host.poll()
+    if status is None and eof:
+        # EOF can precede the exit status briefly. Inspect it before cleanup
+        # can terminate the child; only the existing watchdog may act here.
+        try:
+            status = host.wait(timeout=DIAGNOSTIC_WAIT)
+        except subprocess.TimeoutExpired:
+            pass
+    return (
+        f"exit={status if status is not None else 'not-observed'} "
+        f"deadline_kill_requested={'yes' if deadline.is_set() else 'no'} "
+        f"stderr={stderr.describe(wait=status is not None)}"
+    )
+
+
+def read_handshake(host, stderr, deadline):
+    reads, wgl_notice, crlf_marker = 0, False, False
+    reason = "preamble-limit"
+    for _ in range(8):
+        line = host.stdout.readline(1024)
+        if line == b"AE01\n":
+            return
+        if not line:
+            reason = "stdout-eof"
+            break
+        reads += 1
+        wgl_notice |= line.startswith(b"surfman: Could not find the NVIDIA")
+        crlf_marker |= line == b"AE01\r\n"
+    details = host_failure(host, stderr, deadline, eof=reason == "stdout-eof")
+    raise RuntimeError(
+        f"Missing handshake (stage=ae01-handshake reason={reason} stdout_reads={reads} "
+        f"stdout_wgl_notice={'yes' if wgl_notice else 'no'} "
+        f"stdout_crlf_marker={'yes' if crlf_marker else 'no'}; {details})"
+    )
 
 
 def check_error_history(address, stream, packets):
@@ -143,18 +263,16 @@ def check(edit_keys=False, error_history=False, *, request_history=False, requir
     command = [binary, "--stream"]
     if request_history:
         command.append("--history-availability")
-    with subprocess.Popen(command, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as host:
+    with spawn_host(command) as host:
         def packet():
             while True:
                 tag = host.stdout.read(1)
                 if not tag and require_history is not None:
                     return
                 if tag not in (b"E", b"F"):
-                    error = host.stderr.read().decode("utf-8", "replace")
-                    raise RuntimeError(
-                        f"Unexpected end of Servo stream (exit={host.poll()}): {error}"
-                    )
+                    details = host_failure(host, stderr, deadline, eof=not tag)
+                    reason = "invalid-tag" if tag else "stdout-eof"
+                    raise RuntimeError(f"Unexpected end of Servo stream (reason={reason}; {details})")
                 size = int.from_bytes(host.stdout.read(4), "little")
                 if size > 67_108_872:
                     raise ValueError("Oversized packet")
@@ -185,14 +303,8 @@ def check(edit_keys=False, error_history=False, *, request_history=False, requir
                     print(f"Servo frame: {width}x{height}")
                     return
 
-        timer = threading.Timer(20, host.kill)
-        timer.start()
-        try:
-            for _ in range(8):
-                if host.stdout.readline(1024) == b"AE01\n":
-                    break
-            else:
-                raise RuntimeError("Missing handshake")
+        with monitor_host(host) as (stderr, deadline):
+            read_handshake(host, stderr, deadline)
             address = wait_for(b"AETHER_URL=").decode().split("=", 1)[1]
             if require_history is not None:
                 check_history_stream(host, address, packets, require_history)
@@ -266,10 +378,7 @@ def check(edit_keys=False, error_history=False, *, request_history=False, requir
             host.communicate(timeout=5)
             if host.returncode != 0:
                 raise RuntimeError(f"Shutdown failed: {host.returncode}")
-        finally:
-            timer.cancel()
-            if host.poll() is None:
-                host.kill()
+
 
 
 if __name__ == "__main__":

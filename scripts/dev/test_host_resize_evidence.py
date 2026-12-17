@@ -1,11 +1,13 @@
+import contextlib
 import io
+import json
 import queue
 import subprocess
 import struct
 import unittest
 from unittest.mock import Mock, patch
 
-from host_resize_evidence import SIZES, check_frames, layout_rows, run_probe
+from host_resize_evidence import SIZES, check_frames, layout_rows, main, run_probe
 
 CANVAS = bytes((247, 243, 243, 255))
 WHITE = bytes((255, 255, 255, 255))
@@ -45,6 +47,56 @@ class HostResizeEvidenceTest(unittest.TestCase):
         check_frames(io.BytesIO(good_sequence()), rows.append)
         self.assertEqual([(row["width"], row["height"]) for row in rows], list(SIZES))
         self.assertTrue(all(row["matching_rows"] >= 3 for row in rows))
+        self.assertTrue(all(set(row) == {
+            "width", "height", "matching_rows", "skipped_frames"
+        } for row in rows))
+
+    def test_times_only_post_command_layout_frames_in_milliseconds(self):
+        rows = []
+        payload = (
+            ready()
+            + frame(320, 180)
+            + frame(768, 360)  # Matches the new layout, but arrives before send.
+            + frame(768, 360, margin=38)
+            + frame(768, 360)
+            + frame(240, 300) + frame(320, 180)
+        )
+        starts = {1: 10_000_000, 2: 20_000_000, 3: 30_000_000}
+        clock = Mock(side_effect=(9_000_000, 10_500_000, 11_250_000, 22_500_000, 34_000_000))
+        check_frames(io.BytesIO(payload), rows.append, resize_started=starts.get, clock=clock)
+        self.assertNotIn("resize_to_frame_ms", rows[0])
+        self.assertEqual([row["resize_to_frame_ms"] for row in rows[1:]], [1.25, 2.5, 4.0])
+        self.assertEqual([row["skipped_frames"] for row in rows], [0, 2, 0, 0])
+
+    def test_matching_size_before_command_is_not_a_timing_sample(self):
+        rows = []
+        clock = Mock(return_value=4)
+        with self.assertRaisesRegex(ValueError, "ended before layout at 768x360"):
+            check_frames(io.BytesIO(ready() + frame(320, 180) + frame(768, 360)),
+                         rows.append, resize_started=lambda _: None, clock=clock)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("resize_to_frame_ms", rows[0])
+
+    def test_cli_timings_is_opt_in(self):
+        for extra in ([], ["--timings"]):
+            with (
+                self.subTest(extra=extra),
+                patch("host_resize_evidence.sys.platform", "linux"),
+                patch("host_resize_evidence.sys.argv", [
+                    "host_resize_evidence.py", "--binary", "aether-engine-host", *extra
+                ]),
+                patch("host_resize_evidence.Path.is_file", return_value=True),
+                patch("host_resize_evidence.os.access", return_value=True),
+                patch("host_resize_evidence.tempfile.TemporaryDirectory",
+                      return_value=contextlib.nullcontext("empty-fixture")),
+                patch("host_resize_evidence.run_probe", return_value=[]) as probe,
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                main()
+            self.assertEqual(probe.call_args.kwargs, {"timings": bool(extra)})
+            self.assertEqual(json.loads(output.getvalue()), {
+                "mode": "local_software_light", "scale": 1, "stages": []
+            })
 
     def test_stretched_old_layout_fails_at_all_three_transitions(self):
         for (old_width, _), (width, height) in zip(SIZES, SIZES[1:]):

@@ -20,6 +20,10 @@ cargo run --locked
 
 Обычная команда выбирает desktop через `default-members` и включает фичу `native-ui`. Для явного включения всех фич desktop используйте `cargo run --locked --all-features`. Закройте окно крестиком или Alt+F4 в Windows. Автотест `window_smoke`, в отличие от приложения, намеренно закрывает окно после кадра. Для консольной проверки без окна: `cargo run --locked -p aether --no-default-features`.
 
+Для первой сборки из исходников на Windows x64 дополнительно нужны PowerShell 7
+и установленный MSVC v143 14.44 x64; см. [настройку Windows](docs/development-setup.md#windows-x86_64).
+Обычный `cargo run --locked` использует те же сборку и подготовку DLL, что и CI.
+
 На Linux установите собранное приложение вместе с desktop entry и значками для Wayland/X11: `./scripts/dev/install-linux.sh target/debug/aether`. Это добавит Aether в меню приложений и позволит панели задач найти значок по app ID.
 
 ### Оформление и клавиатура
@@ -93,11 +97,26 @@ cargo run --locked -p aether --example window_smoke
 Для локальной диагностики без сверки с реестром есть `--locked`.
 В Windows используйте Git Bash. [Версии, нативные зависимости и причины разделения](docs/architecture/ADR-001.md).
 
-Для диагностики связи двух собранных бинарников на Windows: соберите
-`aether` и `aether-engine-host`, затем выполните
-`./scripts/dev/pair-smoke.ps1`. Он проверит дочерний процесс Servo и запишет
-размеры, SHA-256 и измерения в `target/pair-smoke.txt`. Это не отображает
-страницу Servo в окне, но подтверждает запуск дочернего процесса.
+Для обычной Windows-сборки движка с его DLL из корня проекта в PowerShell 7:
+
+```powershell
+cargo build --locked -p aether
+./scripts/dev/build-windows-engine.ps1
+./scripts/dev/pair-smoke.ps1
+```
+
+Скрипт подготовки собирает Servo с MSVC v143 14.44 и кладёт его
+`libEGL.dll` и `libGLESv2.dll` из одной сборки Cargo рядом с
+`apps/engine-host/target/debug/aether-engine-host.exe`. Глобальный PATH
+не меняется. Для release соберите desktop с `--release`, а скрипт
+вызовите с `-Release`. Для запуска готового комплекта держите
+`aether.exe`, `aether-engine-host.exe` и обе DLL одного профиля в одной папке.
+PowerShell и Rust на машине с готовым комплектом для запуска не нужны;
+системная среда MSVC должна быть доступна.
+
+`pair-smoke.ps1` проверяет запуск дочернего процесса и пишет размеры,
+SHA-256 и измерения в `target/pair-smoke.txt`, но не показывает его страницу в окне.
+
 
 ## Работа с Git
 
@@ -142,12 +161,13 @@ PNG сохраняются в `target/servo-evidence`. В Linux CI они и eng
 
 ### Экспериментальный GPU-рендеринг Servo на Linux и Windows
 
-По умолчанию Servo использует программный rendering context. Для opt-in
-аппаратного OpenGL контекста задайте `AETHER_GPU=1` в Linux или
-`$env:AETHER_GPU = "1"` в PowerShell на Windows. Пересоберите fixture и
-запустите Aether по инструкции выше. В stderr ищите `Aether GPU renderer:` и
-имя адаптера; если аппаратный контекст недоступен, host пишет причину и
-возвращается к прежнему пути. Linux поддерживает Wayland и X11.
+По умолчанию Servo использует программный rendering context. На Windows
+это ANGLE с D3D11 WARP. Для opt-in аппаратного контекста задайте
+`AETHER_GPU=1` в Linux (OpenGL) или `$env:AETHER_GPU = "1"` в PowerShell
+на Windows (ANGLE/D3D11). Пересоберите fixture и запустите Aether по
+инструкции выше. В stderr ищите `Aether GPU renderer:` и имя адаптера;
+если аппаратный контекст недоступен, host пишет причину и возвращается
+к программному режиму. Linux поддерживает Wayland и X11.
 
 Проверка Linux без GPUI окна: `AETHER_GPU=1 AETHER_SMOKE_BINARY=apps/engine-host/target/debug/examples/fixture python3 -B scripts/dev/webview-smoke.py`.
 Для CPU readback сравнения из `apps/engine-host` используйте
