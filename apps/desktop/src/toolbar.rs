@@ -112,6 +112,13 @@ impl Action {
         }
     }
 
+    fn history_badge(self, context: ShortcutContext) -> bool {
+        !context.closed
+            && context.connected
+            && context.has_frame
+            && self.unavailable_history_hint(context.history).is_some()
+    }
+
     fn icon(self, color: u32, metrics: ToolbarMetrics) -> gpui::Stateful<gpui::Div> {
         div()
             .id(self.id())
@@ -145,6 +152,32 @@ impl Action {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
+                .when(self.history_badge(context), |icon| {
+                    // Inset from the 2px control border, extending 3px
+                    // past the arrow box without moving the arrow.
+                    let inset = px((metrics.button - metrics.icon) / 2. - 5.);
+                    icon.relative().child(
+                        div()
+                            .absolute()
+                            .right(inset)
+                            .bottom(inset)
+                            .size(px(8.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(colors.secondary))
+                            .bg(rgb(colors.window))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(4.))
+                                    .h(px(1.))
+                                    .rounded(px(1.))
+                                    .bg(rgb(colors.secondary)),
+                            ),
+                    )
+                })
                 .role(Role::Image)
                 .aria_label(hint)
                 .cursor_not_allowed()
