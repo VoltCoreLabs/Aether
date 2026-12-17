@@ -171,6 +171,38 @@ jobs:
           path: ${{ runner.temp }}/aether-history-screens/
           retention-days: 7
           if-no-files-found: error
+      - name: Verify native toolbar input before its first frame
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP"
+          case "$RUNNER_OS" in
+            Windows)
+              evidence=$(cygpath -u "$evidence")
+              smoke=target/debug/examples/toolbar_smoke.exe
+              ;;
+            Linux)
+              smoke=target/debug/examples/toolbar_smoke
+              ;;
+            *) echo 'Toolbar startup smoke requires a supported native runner'; exit 1 ;;
+          esac
+          test -f "$smoke" && test -s "$smoke"
+          echo "Aether startup toolbar pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          sha256sum "$smoke"
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
+          report="$evidence/aether-toolbar-startup.log"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$smoke" --startup-toolbar-navigation-windows-ci | tee "$report"
+          else
+            xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+              "$smoke" --startup-toolbar-navigation | tee "$report"
+          fi
+          expected='Aether: first-frame toolbar focus and AE01 input gates passed'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
       - name: Verify both stock sidebar positions in native GPUI
         timeout-minutes: 5
         env:
@@ -409,6 +441,29 @@ jobs:
             ${{ runner.temp }}/aether-owned-sidebar-windows/evidence.json
             ${{ runner.temp }}/aether-owned-sidebar-windows/right/right-sidebar-start.png
             ${{ runner.temp }}/aether-owned-sidebar-windows/right/evidence.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Capture the held and ready first-frame toolbar
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) python -X utf8 scripts/dev/owned-x11-smoke.py --startup-toolbar-windows ;;
+            Linux) python3 -X utf8 scripts/dev/owned-x11-smoke.py --startup-toolbar ;;
+            *) echo 'Owned startup toolbar requires a native Windows/Linux runner'; exit 1 ;;
+          esac
+      - name: Upload the owned first-frame toolbar captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-toolbar-startup-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-toolbar-startup/held.png
+            ${{ runner.temp }}/aether-owned-toolbar-startup/ready.png
+            ${{ runner.temp }}/aether-owned-toolbar-startup/evidence.json
           retention-days: 7
           if-no-files-found: error
       - name: Capture staged Servo frames and verify embedded resources

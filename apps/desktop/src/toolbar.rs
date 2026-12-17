@@ -1,6 +1,6 @@
 //! Navigation controls for the native GPUI window.
 
-use super::{HistoryAvailability, StartPage, density::ToolbarMetrics};
+use super::{Binding, HistoryAvailability, StartPage, density::ToolbarMetrics};
 use aether::theme::Palette;
 use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
@@ -8,20 +8,16 @@ use std::time::Duration;
 
 #[path = "motion.rs"]
 mod motion;
+#[path = "toolbar_navigation.rs"]
+mod navigation;
 
-#[derive(Clone, Copy)]
-pub(super) enum Action {
-    Back,
-    Forward,
-    Reload,
-    Close,
-    Restore,
-}
+pub(super) use navigation::Action;
+use navigation::NavigationState;
 
 #[derive(Clone, Copy)]
 pub(super) struct ShortcutContext {
     closed: bool,
-    connected: bool,
+    binding: Option<Binding>,
     has_frame: bool,
     web_focused: bool,
     history: HistoryAvailability,
@@ -31,11 +27,18 @@ impl ShortcutContext {
     pub(super) fn for_page(page: &StartPage, window: &Window) -> Self {
         Self {
             closed: page.closed,
-            connected: page.input.is_some() && page.registry.for_tab(page.tab).is_some(),
+            binding: page
+                .registry
+                .for_tab(page.tab)
+                .filter(|_| page.input.is_some()),
             has_frame: page.frame.is_some(),
             web_focused: page.focus.is_focused(window),
             history: page.history,
         }
+    }
+
+    fn navigation_state(self) -> NavigationState {
+        NavigationState::from_view(self.closed, self.binding.is_some(), self.has_frame)
     }
 }
 
@@ -44,7 +47,7 @@ impl Action {
         if !cfg!(any(target_os = "windows", target_os = "linux")) {
             return None;
         }
-        let ready = !context.closed && context.connected && context.has_frame;
+        let ready = context.navigation_state() == NavigationState::Ready;
         match self {
             // Alt+arrows are handled by WebContent, not by the address field.
             Self::Back
@@ -59,7 +62,7 @@ impl Action {
             }
             Self::Reload if ready => Some("Control+R F5"),
             Self::Close if !context.closed => Some("Control+W"),
-            Self::Restore if context.closed && context.connected => Some("Control+Shift+T"),
+            Self::Restore if context.closed && context.binding.is_some() => Some("Control+Shift+T"),
             _ => None,
         }
     }
@@ -93,29 +96,27 @@ impl Action {
         }
     }
 
-    fn inactive_hint(self, closed: bool) -> Option<&'static str> {
-        match (self, closed) {
-            (Self::Back, true) => Some("Назад: вкладка закрыта"),
-            (Self::Forward, true) => Some("Вперёд: вкладка закрыта"),
-            (Self::Reload, true) => Some("Обновить страницу нельзя: вкладка закрыта"),
-            _ => None,
+    fn history_allows(self, history: HistoryAvailability) -> bool {
+        match self {
+            Self::Back => history.allows(&Control::Back),
+            Self::Forward => history.allows(&Control::Forward),
+            _ => true,
         }
+    }
+
+    fn disabled_hint(self, context: ShortcutContext) -> Option<&'static str> {
+        self.unavailable(
+            context.navigation_state(),
+            self.history_allows(context.history),
+        )
     }
 
     fn unavailable_history_hint(self, history: HistoryAvailability) -> Option<&'static str> {
-        match self {
-            Self::Back if !history.allows(&Control::Back) => Some("Назад: нет предыдущей страницы"),
-            Self::Forward if !history.allows(&Control::Forward) => {
-                Some("Вперёд: нет следующей страницы")
-            }
-            _ => None,
-        }
+        self.unavailable(NavigationState::Ready, self.history_allows(history))
     }
 
     fn history_badge(self, context: ShortcutContext) -> bool {
-        !context.closed
-            && context.connected
-            && context.has_frame
+        context.navigation_state() == NavigationState::Ready
             && self.unavailable_history_hint(context.history).is_some()
     }
 
@@ -145,10 +146,7 @@ impl Action {
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        if let Some(hint) = self
-            .inactive_hint(context.closed)
-            .or_else(|| self.unavailable_history_hint(context.history))
-        {
+        if let Some(hint) = self.disabled_hint(context) {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
@@ -196,22 +194,32 @@ impl Action {
             .active(|style| style.bg(rgb(colors.active)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .tooltip(move |_, cx| cx.new(|_| Hint(self.label(), colors)).into())
-            .on_click(cx.listener(move |page, _, window, cx| match self {
-                // An event from the previous frame may arrive after closing.
-                _ if self.inactive_hint(page.closed).is_some() => {}
-                Self::Back => page.send(Control::Back),
-                Self::Forward => page.send(Control::Forward),
-                Self::Reload => page.send(Control::Reload),
-                Self::Close => {
-                    page.close_tab(cx);
-                    if page.closed {
-                        window.focus(&page.address_focus, cx);
-                    }
+            .on_click(cx.listener(move |page, _, window, cx| {
+                let current = ShortcutContext::for_page(page, window);
+                // Old toolbar elements must not dispatch into a new binding, even if it is ready.
+                if !self.permits_click(
+                    current.navigation_state(),
+                    self.history_allows(current.history),
+                    context.binding,
+                    current.binding,
+                ) {
+                    return;
                 }
-                Self::Restore => {
-                    page.restore_tab(cx);
-                    if !page.closed && page.frame.is_some() {
-                        window.focus(&page.focus, cx);
+                match self {
+                    Self::Back => page.send(Control::Back),
+                    Self::Forward => page.send(Control::Forward),
+                    Self::Reload => page.send(Control::Reload),
+                    Self::Close => {
+                        page.close_tab(cx);
+                        if page.closed {
+                            window.focus(&page.address_focus, cx);
+                        }
+                    }
+                    Self::Restore => {
+                        page.restore_tab(cx);
+                        if !page.closed && page.frame.is_some() {
+                            window.focus(&page.focus, cx);
+                        }
                     }
                 }
             }))
@@ -302,15 +310,24 @@ pub(super) fn loading_indicator(colors: Palette) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    use super::super::{Registry, StreamRoute, TabId};
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn active_binding() -> Binding {
+        let tab = TabId::new(1).unwrap();
+        let (browser, owner) = StartPage::initial_browser(tab);
+        StreamRoute::attach(&mut Registry::default(), &browser, owner, tab).binding
+    }
 
     #[test]
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn shortcut_metadata_tracks_focus_and_view_availability() {
         let open = ShortcutContext {
             closed: false,
-            connected: true,
+            binding: Some(active_binding()),
             has_frame: true,
             web_focused: true,
             history: HistoryAvailability::Unknown,
@@ -328,7 +345,7 @@ mod tests {
             ..open
         };
         let offline = ShortcutContext {
-            connected: false,
+            binding: None,
             ..open
         };
 
@@ -343,7 +360,7 @@ mod tests {
         assert_eq!(Action::Restore.shortcuts(closed), Some("Control+Shift+T"));
         assert_eq!(
             Action::Restore.shortcuts(ShortcutContext {
-                connected: false,
+                binding: None,
                 ..closed
             }),
             None
@@ -358,15 +375,21 @@ mod tests {
     #[test]
     fn only_navigation_loses_its_actions_when_the_tab_closes() {
         for action in [Action::Back, Action::Forward, Action::Reload] {
-            assert_eq!(action.inactive_hint(false), None);
+            assert_eq!(action.unavailable(NavigationState::Ready, true), None);
             let reason = action
-                .inactive_hint(true)
+                .unavailable(NavigationState::Closed, false)
                 .expect("explain the inactive icon");
             assert!(reason.contains(action.label()));
             assert!(reason.contains("вкладка закрыта"));
         }
-        assert_eq!(Action::Close.inactive_hint(false), None);
-        assert_eq!(Action::Restore.inactive_hint(true), None);
+        assert_eq!(
+            Action::Close.unavailable(NavigationState::Ready, true),
+            None
+        );
+        assert_eq!(
+            Action::Restore.unavailable(NavigationState::Closed, false),
+            None
+        );
     }
 
     #[test]
@@ -374,7 +397,7 @@ mod tests {
     fn known_unavailable_history_is_named_and_does_not_advertise_a_shortcut() {
         let context = ShortcutContext {
             closed: false,
-            connected: true,
+            binding: Some(active_binding()),
             has_frame: true,
             web_focused: true,
             history: HistoryAvailability::Snapshot {
