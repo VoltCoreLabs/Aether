@@ -466,6 +466,17 @@ impl Views {
         }
     }
 
+    fn visible_extent(&self, slot: Slot) -> Option<(u32, u32)> {
+        match self {
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot => engine.visible_local_extent(),
+            Self::Pair { first, pair } => pair.visible_slot_extent(engine_slot(*first, slot)),
+            Self::Single { .. } => None,
+        }
+    }
+
     fn select(&mut self, slot: Slot) -> io::Result<()> {
         if let Self::Pair { first, pair } = self {
             pair.select(engine_slot(*first, slot))
@@ -1086,7 +1097,8 @@ impl Host {
         }
         self.pending_reveal = Some(PendingReveal::new(
             mark,
-            Instant::now() + RESIZE_LIMIT,
+            Instant::now(),
+            RESIZE_LIMIT,
             reply,
         ));
         self.progress_reveal(output)
@@ -1099,9 +1111,11 @@ impl Host {
         let binding = pending.mark.binding;
         let slot = binding.surface.view.slot;
         let retained = self.bound[index(slot)] == Some(binding);
-        let visible = retained && (self.split || self.views().selected() == Some(slot));
-        let current = self.reveal.filter(|_| visible);
-        match pending.advance(Instant::now(), current, |publishing| {
+        let visible = (retained
+            && self.views().visible_extent(slot)
+                == Some((binding.extent.width(), binding.extent.height())))
+        .then_some(binding);
+        match pending.advance(Instant::now(), visible, self.reveal, |publishing| {
             if publishing {
                 self.views().paint_pending_screenshot(slot)
             } else if retained {

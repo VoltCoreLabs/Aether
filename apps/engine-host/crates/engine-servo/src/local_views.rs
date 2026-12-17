@@ -50,6 +50,13 @@ pub struct LocalViewPair {
     split: bool,
 }
 
+impl Engine {
+    /// Backing extent only when the local WebView can actually be painted.
+    pub fn visible_local_extent(&self) -> Option<(u32, u32)> {
+        self.visible_view().map(|_| self.size)
+    }
+}
+
 impl LocalViewPair {
     /// Like `create()`, start one Servo in a fresh host process.
     pub fn open(port: NonZeroU16) -> Result<Self, &'static str> {
@@ -163,6 +170,15 @@ impl LocalViewPair {
 
     pub fn selected(&self) -> Slot {
         self.selected
+    }
+
+    /// Read the visibility set by the same adapter that issues Show/Hide.
+    pub fn visible_slot_extent(&self, slot: Slot) -> Option<(u32, u32)> {
+        if slot == self.selected {
+            self.engine.visible_local_extent()
+        } else {
+            (!self.parked.probe.hidden.get()).then_some(self.parked.size)
+        }
     }
 
     pub fn focused(&self, slot: Slot) -> bool {

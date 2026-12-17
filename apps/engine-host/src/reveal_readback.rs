@@ -25,6 +25,8 @@ enum Phase {
     Current,
     CancelledDraining,
     Quarantined,
+    VisibleRecovery { deadline: Instant },
+    RecoveryExhausted,
 }
 
 pub(super) enum RevealStep<T> {
@@ -39,15 +41,17 @@ pub(super) enum RevealStep<T> {
 pub(super) struct Readback<T> {
     pub(super) mark: RevealMark,
     deadline: Instant,
+    recovery_limit: Duration,
     reply: Reply<T>,
     phase: Phase,
 }
 
 impl<T> Readback<T> {
-    pub(super) fn new(mark: RevealMark, deadline: Instant, reply: Reply<T>) -> Self {
+    pub(super) fn new(mark: RevealMark, now: Instant, limit: Duration, reply: Reply<T>) -> Self {
         Self {
             mark,
-            deadline,
+            deadline: now + limit,
+            recovery_limit: limit,
             reply,
             phase: Phase::Current,
         }
@@ -60,26 +64,54 @@ impl<T> Readback<T> {
     }
 
     pub(super) fn next_wake(&self, now: Instant) -> Option<Duration> {
-        (self.phase != Phase::Quarantined).then(|| self.deadline.saturating_duration_since(now))
+        let deadline = match self.phase {
+            Phase::Current | Phase::CancelledDraining => self.deadline,
+            Phase::VisibleRecovery { deadline } => deadline,
+            Phase::Quarantined | Phase::RecoveryExhausted => return None,
+        };
+        Some(deadline.saturating_duration_since(now))
     }
 
     pub(super) fn advance(
         &mut self,
         now: Instant,
+        visible: Option<Binding>,
         visible_mark: Option<RevealMark>,
         paint: impl FnOnce(bool) -> io::Result<()>,
     ) -> io::Result<RevealStep<T>> {
-        if self.phase == Phase::Current && visible_mark != Some(self.mark) {
+        let exact_visible = visible == Some(self.mark.binding);
+        if self.phase == Phase::Current && (!exact_visible || visible_mark != Some(self.mark)) {
             self.phase = Phase::CancelledDraining;
         }
         let current = self.phase == Phase::Current;
         let awaiting_pixels = self.reply.borrow().is_none();
-        if self.phase != Phase::Quarantined
-            && now < self.deadline
-            && awaiting_pixels
-            && Rc::strong_count(&self.reply) > 1
-        {
-            paint(current)?;
+        let mut entered_quarantine = false;
+        if awaiting_pixels && Rc::strong_count(&self.reply) > 1 {
+            if self.phase == Phase::CancelledDraining && now >= self.deadline {
+                self.phase = Phase::Quarantined;
+                entered_quarantine = true;
+            }
+            if self.phase == Phase::Quarantined && exact_visible {
+                // A returning WebView needs one chance to service the old
+                // producer. No later visibility event can renew this budget.
+                self.phase = Phase::VisibleRecovery {
+                    deadline: now + self.recovery_limit,
+                };
+                entered_quarantine = false;
+            }
+            let can_paint = match self.phase {
+                Phase::Current | Phase::CancelledDraining => now < self.deadline,
+                Phase::VisibleRecovery { deadline } if now >= deadline => {
+                    self.phase = Phase::RecoveryExhausted;
+                    entered_quarantine = true;
+                    false
+                }
+                Phase::VisibleRecovery { .. } => exact_visible,
+                Phase::Quarantined | Phase::RecoveryExhausted => false,
+            };
+            if can_paint {
+                paint(current)?;
+            }
         }
         if let Some(result) = self.reply.borrow_mut().take() {
             return Ok(if current {
@@ -96,14 +128,11 @@ impl<T> Readback<T> {
                 RevealStep::Retired
             });
         }
-        if now >= self.deadline {
-            if current {
-                return Ok(RevealStep::Expired);
-            }
-            if self.phase == Phase::CancelledDraining {
-                self.phase = Phase::Quarantined;
-                return Ok(RevealStep::Quarantined);
-            }
+        if current && now >= self.deadline {
+            return Ok(RevealStep::Expired);
+        }
+        if entered_quarantine {
+            return Ok(RevealStep::Quarantined);
         }
         Ok(RevealStep::Pending)
     }
@@ -144,10 +173,10 @@ mod tests {
         let pair_limit = 2 * resized_a;
         let reply = Reply::default();
         let producer = Rc::clone(&reply);
-        let mut pending = Readback::new(a, now + limit, reply);
+        let mut pending = Readback::new(a, now, limit, reply);
         assert!(matches!(
             pending
-                .advance(now, Some(a), |current| {
+                .advance(now, Some(a.binding), Some(a), |current| {
                     assert!(current);
                     Ok(())
                 })
@@ -156,7 +185,7 @@ mod tests {
         ));
         assert!(matches!(
             pending
-                .advance(now, None, |current| {
+                .advance(now, None, None, |current| {
                     assert!(!current);
                     Ok(())
                 })
@@ -166,7 +195,9 @@ mod tests {
         assert_eq!(pending.next_wake(now), Some(limit));
         assert!(matches!(
             pending
-                .advance(now + limit, None, |_| panic!("no paint beyond deadline"))
+                .advance(now + limit, None, None, |_| panic!(
+                    "no paint beyond deadline"
+                ))
                 .unwrap(),
             RevealStep::Quarantined
         ));
@@ -176,35 +207,59 @@ mod tests {
         assert!(!pending.blocks_frame(b.binding, 0, pair_limit));
 
         let next_show = mark(Slot::A, 2);
-        assert!(matches!(
-            pending
-                .advance(now + limit, Some(next_show), |_| panic!(
-                    "no pump or restart in quarantine"
-                ))
-                .unwrap(),
-            RevealStep::Pending
-        ));
+        let replacement = Binding {
+            surface: Surface {
+                view: View {
+                    generation: BindingGeneration::new(2).unwrap(),
+                    ..a.binding.surface.view
+                },
+                ..a.binding.surface
+            },
+            ..a.binding
+        };
+        let wrong_extent = Binding {
+            extent: b.binding.extent,
+            ..a.binding
+        };
+        for wrong_binding in [b.binding, replacement, wrong_extent] {
+            assert!(matches!(
+                pending
+                    .advance(now + limit, Some(wrong_binding), Some(next_show), |_| {
+                        panic!("a different slot, binding or extent cannot drain A")
+                    })
+                    .unwrap(),
+                RevealStep::Pending
+            ));
+        }
         producer.replace(Some(10));
         drop(producer);
         assert!(matches!(
             pending
-                .advance(now + limit, Some(next_show), |_| panic!(
-                    "already retired by producer"
-                ))
+                .advance(
+                    now + limit,
+                    Some(next_show.binding),
+                    Some(next_show),
+                    |_| panic!("already retired by producer")
+                )
                 .unwrap(),
             RevealStep::Retired
         ));
 
         let fresh = Reply::default();
         let fresh_producer = Rc::clone(&fresh);
-        let mut new_request = Readback::new(next_show, now + 2 * limit, fresh);
+        let mut new_request = Readback::new(next_show, now + limit, limit, fresh);
         assert!(matches!(
             new_request
-                .advance(now + limit, Some(next_show), |current| {
-                    assert!(current);
-                    fresh_producer.replace(Some(20));
-                    Ok(())
-                })
+                .advance(
+                    now + limit,
+                    Some(next_show.binding),
+                    Some(next_show),
+                    |current| {
+                        assert!(current);
+                        fresh_producer.replace(Some(20));
+                        Ok(())
+                    }
+                )
                 .unwrap(),
             RevealStep::Ready(20)
         ));
@@ -217,18 +272,87 @@ mod tests {
             let a = mark(Slot::A, 1);
             let reply = Reply::<io::Result<()>>::default();
             let producer = Rc::clone(&reply);
-            let mut pending = Readback::new(a, now + Duration::from_secs(10), reply);
+            let mut pending = Readback::new(a, now, Duration::from_secs(10), reply);
             if completes_with_error {
                 producer.replace(Some(Err(io::Error::other("old readback"))));
             }
             drop(producer);
             assert!(matches!(
                 pending
-                    .advance(now, None, |_| panic!("callback is already gone"))
+                    .advance(now, None, None, |_| panic!("callback is already gone"))
                     .unwrap(),
                 RevealStep::Retired
             ));
         }
+    }
+
+    #[test]
+    fn exact_visibility_gets_one_recovery_deadline_without_a_show_mark() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(10);
+        let a = mark(Slot::A, 1);
+        let reply = Reply::<()>::default();
+        let producer = Rc::clone(&reply);
+        let mut pending = Readback::new(a, start, limit, reply);
+        let expired = start + limit;
+        assert!(matches!(
+            pending
+                .advance(expired, None, None, |_| panic!("hidden past deadline"))
+                .unwrap(),
+            RevealStep::Quarantined
+        ));
+
+        let visible = expired + limit;
+        let mut recovery_paints = 0;
+        assert!(matches!(
+            pending
+                .advance(visible, Some(a.binding), None, |publishing| {
+                    assert!(!publishing);
+                    recovery_paints += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            RevealStep::Pending
+        ));
+        assert_eq!(recovery_paints, 1);
+        assert_eq!(pending.next_wake(visible), Some(limit));
+        let hidden_again = visible + limit / 2;
+        assert!(matches!(
+            pending
+                .advance(hidden_again, None, None, |_| panic!(
+                    "no hidden recovery extension"
+                ))
+                .unwrap(),
+            RevealStep::Pending
+        ));
+        assert_eq!(pending.next_wake(hidden_again), Some(limit / 2));
+        let spent = visible + limit;
+        assert!(matches!(
+            pending
+                .advance(spent, Some(a.binding), Some(mark(Slot::A, 3)), |_| {
+                    panic!("another Show cannot renew the deadline")
+                })
+                .unwrap(),
+            RevealStep::Quarantined
+        ));
+        assert!(matches!(
+            pending
+                .advance(spent + limit, Some(a.binding), None, |_| panic!(
+                    "already spent"
+                ))
+                .unwrap(),
+            RevealStep::Pending
+        ));
+        assert_eq!(pending.next_wake(spent + limit), None);
+        drop(producer);
+        assert!(matches!(
+            pending
+                .advance(spent + limit, None, None, |_| panic!(
+                    "producer dropped on close"
+                ))
+                .unwrap(),
+            RevealStep::Retired
+        ));
     }
 
     #[test]
@@ -237,17 +361,19 @@ mod tests {
         let a = mark(Slot::A, 1);
         let reply = Reply::<()>::default();
         let producer = Rc::clone(&reply);
-        let mut pending = Readback::new(a, now, reply);
+        let mut pending = Readback::new(a, now, Duration::ZERO, reply);
         assert!(matches!(
             pending
-                .advance(now, Some(a), |_| panic!("expired"))
+                .advance(now, Some(a.binding), Some(a), |_| panic!("expired"))
                 .unwrap(),
             RevealStep::Expired
         ));
         drop(producer);
         assert!(matches!(
             pending
-                .advance(now, Some(a), |_| panic!("producer dropped"))
+                .advance(now, Some(a.binding), Some(a), |_| panic!(
+                    "producer dropped"
+                ))
                 .unwrap(),
             RevealStep::Lost
         ));
