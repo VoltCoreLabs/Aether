@@ -171,6 +171,232 @@ jobs:
           path: ${{ runner.temp }}/aether-history-screens/
           retention-days: 7
           if-no-files-found: error
+      - name: Verify the stock left sidebar in native GPUI
+        timeout-minutes: 5
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
+          echo "Aether stock sidebar pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          case "$RUNNER_OS" in
+            Linux)
+              cargo build --locked -p aether --bin aether
+              test -x apps/engine-host/target/debug/aether-engine-host
+              test -x target/debug/examples/toolbar_smoke
+              test ! -e target/debug/aether-engine-host && test ! -L target/debug/aether-engine-host
+              ln apps/engine-host/target/debug/aether-engine-host target/debug/aether-engine-host
+              trap 'rm -f -- target/debug/aether-engine-host' EXIT
+              report="$RUNNER_TEMP/aether-stock-sidebar.log"
+              python3 -X utf8 scripts/dev/owned-x11-smoke.py --sidebar-preview | tee "$report"
+              test -s target/servo-evidence/sidebar-preview/left-sidebar-start.png
+              test -s target/servo-evidence/sidebar-preview/evidence.json
+              ;;
+            Windows)
+              evidence=$(cygpath -u "$RUNNER_TEMP")
+              report="$evidence/aether-stock-sidebar.log"
+              app=target/debug/aether.exe
+              smoke=target/debug/examples/toolbar_smoke.exe
+              for name in aether-engine-host.exe libEGL.dll libGLESv2.dll; do
+                source="apps/engine-host/target/debug/$name"
+                bundled="target/debug/$name"
+                test -s "$source"
+                test -s "$bundled"
+                cmp -s "$source" "$bundled"
+                sha256sum "$bundled"
+              done
+              test -s "$app"
+              test -s "$smoke"
+              sha256sum "$app" "$smoke"
+              python -c 'import subprocess,sys; subprocess.run([sys.argv[1], "--left-sidebar-preview"], check=True, timeout=30)' "$(cygpath -aw "$smoke")" | tee "$report"
+              cargo build --locked --no-default-features -p aether --example owned_windows_sidebar_capture || {
+                echo 'Aether sidebar WGC BLOCKED: locked capture worker build failed'
+                exit 1
+              }
+              probe="$evidence/aether-sidebar-own-window.ps1"
+              cat > "$probe" <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows') {
+              throw 'Aether sidebar WGC BLOCKED: hosted Windows CI only'
+          }
+          Add-Type -Namespace AetherSmoke -Name SidebarWindow -MemberDefinition @'
+          [StructLayout(LayoutKind.Sequential)]
+          public struct FrameBounds { public int Left, Top, Right, Bottom; }
+          [DllImport("user32.dll")]
+          public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
+          [DllImport("user32.dll")]
+          [return: MarshalAs(UnmanagedType.Bool)]
+          public static extern bool IsWindowVisible(IntPtr handle);
+          [DllImport("user32.dll")]
+          [return: MarshalAs(UnmanagedType.Bool)]
+          public static extern bool IsIconic(IntPtr handle);
+          [DllImport("user32.dll")]
+          public static extern uint GetDpiForWindow(IntPtr handle);
+          [DllImport("user32.dll", ExactSpelling = true)]
+          [return: MarshalAs(UnmanagedType.Bool)]
+          public static extern bool PostMessageW(IntPtr handle, uint msg, UIntPtr wParam, IntPtr lParam);
+          [DllImport("dwmapi.dll")]
+          public static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out FrameBounds rect, uint bytes);
+          '@
+          function Test-OwnedSidebar([Diagnostics.Process]$process, [IntPtr]$hwnd) {
+              $process.Refresh()
+              if ($process.HasExited -or $hwnd -eq [IntPtr]::Zero) { return $false }
+              [uint32]$owner = 0
+              return ([AetherSmoke.SidebarWindow]::GetWindowThreadProcessId($hwnd, [ref]$owner) -ne 0 -and
+                      $owner -eq $process.Id -and [AetherSmoke.SidebarWindow]::IsWindowVisible($hwnd) -and
+                      ![AetherSmoke.SidebarWindow]::IsIconic($hwnd))
+          }
+          function Get-OwnedExtent([IntPtr]$hwnd) {
+              $extent = [AetherSmoke.SidebarWindow+FrameBounds]::new()
+              # DWMWA_EXTENDED_FRAME_BOUNDS is the visible physical window, not the invisible resize margins.
+              $result = [AetherSmoke.SidebarWindow]::DwmGetWindowAttribute($hwnd, 9, [ref]$extent, 16)
+              if ($result -ne 0) { throw "Aether sidebar WGC BLOCKED: DWM extent HRESULT=$($result.ToString('x8'))" }
+              return [ordered]@{
+                  width = $extent.Right - $extent.Left
+                  height = $extent.Bottom - $extent.Top
+                  dpi = [AetherSmoke.SidebarWindow]::GetDpiForWindow($hwnd)
+              }
+          }
+          $app = (Resolve-Path -LiteralPath 'target/debug/aether.exe').Path
+          $capture = (Resolve-Path -LiteralPath 'target/debug/examples/owned_windows_sidebar_capture.exe').Path
+          $checkout = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkout -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid checkout SHA' }
+          $prHead = if ($env:AETHER_PR_HEAD_SHA) { $env:AETHER_PR_HEAD_SHA } else { 'not-a-pr' }
+          if ($prHead -cnotmatch '^(?:[a-f0-9]{40}|not-a-pr)$' -or $env:GITHUB_RUN_ID -notmatch '^[0-9]+$' -or
+              $env:GITHUB_RUN_ATTEMPT -notmatch '^[0-9]+$' -or $env:GITHUB_JOB -notmatch '^[a-zA-Z0-9_-]+$') {
+              throw 'Invalid Windows WGC CI provenance'
+          }
+          $pending = Join-Path $env:RUNNER_TEMP aether-sidebar-wgc.pending.png
+          $output = Join-Path $env:RUNNER_TEMP aether-owned-sidebar-windows
+          if ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $output)) {
+              throw 'Windows WGC output paths must be new'
+          }
+          $env:AETHER_THEME = 'light'
+          Remove-Item Env:AETHER_VIEWPORT,Env:AETHER_TOOLBAR_DENSITY -ErrorAction SilentlyContinue
+          $own = [IntPtr]::Zero
+          $worker = $null
+          $child = Start-Process -FilePath $app -ArgumentList '--left-sidebar-preview' -PassThru
+          try {
+              try {
+                  $null = $child.Handle
+                  $deadline = [Diagnostics.Stopwatch]::StartNew()
+                  while ($deadline.Elapsed.TotalSeconds -lt 12) {
+                      $child.Refresh()
+                      if ($child.HasExited) { throw 'Aether sidebar WGC BLOCKED: stock CLI exited before mapping' }
+                      # The existing process-scoped lookup only; no title search.
+                      $candidate = $child.MainWindowHandle
+                      if ($candidate -ne [IntPtr]::Zero) {
+                          if (!(Test-OwnedSidebar $child $candidate)) {
+                              throw 'Aether sidebar WGC BLOCKED: initial HWND ownership or visibility'
+                          }
+                          $own = $candidate
+                          break
+                      }
+                      Start-Sleep -Milliseconds 80
+                  }
+                  if ($own -eq [IntPtr]::Zero) { throw 'Aether sidebar WGC BLOCKED: no visible HWND for own PID' }
+                  $extent = Get-OwnedExtent $own
+                  $hwnd = $own.ToInt64().ToString('x')
+                  $targetId = $child.Id
+                  Write-Output 'Aether: Windows stock CLI mapped an owned HWND'
+                  if (!(Test-OwnedSidebar $child $own)) { throw 'Aether sidebar WGC BLOCKED: pre-capture owner changed' }
+                  $params = @("$targetId", $hwnd, "$($extent.width)", "$($extent.height)", "$($extent.dpi)")
+                  $worker = Start-Process -FilePath $capture -ArgumentList $params -NoNewWindow -PassThru
+                  $null = $worker.Handle
+                  $deadline.Restart()
+                  while (!$worker.WaitForExit(100)) {
+                      if (!(Test-OwnedSidebar $child $own)) {
+                          throw 'Aether sidebar WGC BLOCKED: capture target exited or changed'
+                      }
+                      if ($deadline.Elapsed.TotalSeconds -ge 18) {
+                          throw 'Aether sidebar WGC BLOCKED: WGC start/readback/real paint/stop deadline'
+                      }
+                  }
+                  if ($worker.ExitCode -ne 0) { throw "Aether sidebar WGC BLOCKED: worker exit=$($worker.ExitCode), see phase above" }
+                  if (!(Test-OwnedSidebar $child $own)) { throw 'Aether sidebar WGC BLOCKED: post-readback owner changed' }
+                  $after = Get-OwnedExtent $own
+                  if ($after.width -ne $extent.width -or $after.height -ne $extent.height -or $after.dpi -ne $extent.dpi) {
+                      throw 'Aether sidebar WGC BLOCKED: post-readback visible extent changed'
+                  }
+                  if (!(Test-OwnedSidebar $child $own)) { throw 'Aether sidebar WGC BLOCKED: lost exact HWND before validation' }
+                  $file = Get-Item -LiteralPath $pending
+                  if ($file.Length -lt 45 -or $file.Length -gt 12582912 -or
+                      ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                      throw 'Aether sidebar WGC BLOCKED: invalid bounded capture file'
+                  }
+                  $png = [IO.File]::ReadAllBytes($pending)
+                  if ([Convert]::ToHexString($png, 0, 16) -cne '89504E470D0A1A0A0000000D49484452' -or
+                      [Convert]::ToHexString($png, $png.Length - 12, 12) -cne '0000000049454E44AE426082') {
+                      throw 'Aether sidebar WGC BLOCKED: incomplete PNG'
+                  }
+                  $w = $png[16] * 16777216 + $png[17] * 65536 + $png[18] * 256 + $png[19]
+                  $h = $png[20] * 16777216 + $png[21] * 65536 + $png[22] * 256 + $png[23]
+                  if ($w -ne $extent.width -or $h -ne $extent.height) {
+                      throw 'Aether sidebar WGC BLOCKED: PNG does not match the whole owned window'
+                  }
+                  $files = [ordered]@{}
+                  foreach ($name in @('aether.exe', 'aether-engine-host.exe', 'libEGL.dll', 'libGLESv2.dll',
+                                     'examples/toolbar_smoke.exe', 'examples/owned_windows_sidebar_capture.exe')) {
+                      $files[$name] = (Get-FileHash -LiteralPath (Join-Path 'target/debug' $name) -Algorithm SHA256).Hash
+                  }
+                  $record = [ordered]@{
+                      pr_head_sha=$prHead; checkout_sha=$checkout; run_id=$env:GITHUB_RUN_ID
+                      run_attempt=$env:GITHUB_RUN_ATTEMPT; job=$env:GITHUB_JOB; host='x86_64-pc-windows-msvc'
+                      capture='Windows.Graphics.Capture CreateForWindow, hardware D3D11 only'
+                      command='aether --left-sidebar-preview'; theme='light'
+                      owned_pid=$targetId; owned_hwnd_hex=$hwnd; width=$w; height=$h; dpi=$extent.dpi
+                      validation='full DWM extent, selected row, centered Start card'
+                      binaries_sha256=$files
+                      images=@{'left-sidebar-start.png'=(Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash}
+                  }
+              } finally {
+                  try {
+                      if ($null -ne $worker) {
+                          if (!$worker.HasExited) {
+                              $worker.Kill()
+                              if (!$worker.WaitForExit(5000)) { throw 'Owned WGC worker did not exit' }
+                          }
+                          $worker.Dispose()
+                      }
+                  } finally {
+                      if (Test-OwnedSidebar $child $own) {
+                          if ([AetherSmoke.SidebarWindow]::PostMessageW($own, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) {
+                              $null = $child.WaitForExit(3000)
+                          }
+                      }
+                      if (!$child.HasExited) {
+                          $child.Kill()
+                          if (!$child.WaitForExit(5000)) { throw 'Owned stock sidebar CLI did not exit' }
+                      }
+                      $child.Dispose()
+                  }
+              }
+              New-Item -ItemType Directory -Path $output | Out-Null
+              $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output evidence.json) -Encoding utf8NoBOM
+              Move-Item -LiteralPath $pending -Destination (Join-Path $output left-sidebar-start.png)
+              Write-Output "Aether: captured the full owned stock sidebar and Start window (Windows WGC $($w)x$h)"
+          } finally {
+              if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
+          }
+          POWERSHELL
+              pwsh -NoLogo -NoProfile -NonInteractive -File "$(cygpath -aw "$probe")"
+              ;;
+            *) echo 'Stock sidebar smoke requires a supported native runner'; exit 1 ;;
+          esac
+          expected='Aether: stock sidebar click, Tab+Enter, retained tab and narrow viewport passed'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+      - name: Upload the owned Windows sidebar capture
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-sidebar-windows
+          path: |
+            ${{ runner.temp }}/aether-owned-sidebar-windows/left-sidebar-start.png
+            ${{ runner.temp }}/aether-owned-sidebar-windows/evidence.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Capture staged Servo frames and verify embedded resources
         if: runner.os == 'Linux'
         timeout-minutes: 3
