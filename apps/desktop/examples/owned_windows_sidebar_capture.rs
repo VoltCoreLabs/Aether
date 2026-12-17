@@ -23,7 +23,25 @@ mod evidence {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Side {
+        Left,
+        Right,
+    }
+
+    #[cfg(windows)]
     pub(super) fn check(extent: Extent, bgra: &[u8]) -> Result<(), &'static str> {
+        // The literal stock launcher sets this only on its own capture worker.
+        // Leave the shared WGC command, ownership and other profiles untouched.
+        let side = match std::env::var("AETHER_STOCK_SIDEBAR_CAPTURE_SIDE").as_deref() {
+            Ok("left") | Err(std::env::VarError::NotPresent) => Side::Left,
+            Ok("right") => Side::Right,
+            _ => return Err("invalid-stock-sidebar-capture-side"),
+        };
+        check_side(extent, bgra, side)
+    }
+
+    fn check_side(extent: Extent, bgra: &[u8], side: Side) -> Result<(), &'static str> {
         if !extent.allowed() || bgra.len() != extent.width as usize * extent.height as usize * 4 {
             return Err("unmatched-window-extent-or-readback");
         }
@@ -43,18 +61,46 @@ mod evidence {
         // Locate chrome inside the visible DWM frame, not at screen coordinates.
         let panel = [0xed, 0xed, 0xf3];
         let middle = height / 2;
-        let left = (0..px(16))
-            .find(|&x| matches(x, middle, panel) && matches(x + px(248), middle, panel))
-            .ok_or("missing-left-column")?;
-        let right = (left + px(252)..=left + px(260))
-            .find(|&x| !matches(x, middle, panel))
-            .ok_or("incorrect-left-column-width")?;
+        let (left, right) = match side {
+            Side::Left => {
+                let left = (0..px(16))
+                    .find(|&x| matches(x, middle, panel) && matches(x + px(248), middle, panel))
+                    .ok_or("missing-left-column")?;
+                let right = (left + px(252)..=left + px(260))
+                    .find(|&x| !matches(x, middle, panel))
+                    .ok_or("incorrect-left-column-width")?;
+                (left, right)
+            }
+            Side::Right => {
+                if matches(px(4), middle, panel) {
+                    return Err("unexpected-left-column");
+                }
+                let right = (width - px(16)..=width)
+                    .rev()
+                    .find(|&x| {
+                        matches(x - 1, middle, panel) && matches(x - 1 - px(248), middle, panel)
+                    })
+                    .ok_or("missing-right-column")?;
+                let left = (right - px(260)..=right - px(252))
+                    .rev()
+                    .find(|&x| matches(x, middle, panel) && !matches(x - 1, middle, panel))
+                    .ok_or("incorrect-right-column-width")?;
+                (left, right)
+            }
+        };
         let top = (px(40)..px(130))
             .find(|&y| matches(left + px(4), y, panel) && matches(right - px(6), y, panel))
-            .ok_or("missing-left-column-top")?;
+            .ok_or(match side {
+                Side::Left => "missing-left-column-top",
+                Side::Right => "missing-right-column-top",
+            })?;
         if !matches(left + px(4), height - px(18), panel) {
-            return Err("clipped-left-column");
+            return Err(match side {
+                Side::Left => "clipped-left-column",
+                Side::Right => "clipped-right-column",
+            });
         }
+        // The row is left-aligned within its own column in either position.
         let rows = top + px(24)..top + px(92);
         let stripe = [0x80, 0x63, 0xc9];
         let active = [0xe8, 0xe1, 0xfa];
@@ -79,8 +125,10 @@ mod evidence {
 
         // Exclude the rounded chrome edge only for measurement. Save the whole
         // source frame. A blank or a top-left Servo fragment has no centered card.
-        let x0 = right + px(24);
-        let x1 = width - px(24);
+        let (x0, x1) = match side {
+            Side::Left => (right + px(24), width - px(24)),
+            Side::Right => (px(24), left - px(24)),
+        };
         let y0 = top + px(24);
         let y1 = height - px(24);
         let (mut l, mut r, mut t, mut b) = (x1, x0, y1, y0);
@@ -135,30 +183,71 @@ mod evidence {
         }
 
         #[test]
+        fn right_window_requires_right_column_and_the_same_row_alignment() {
+            let mut data = vec![0; SIZE.width as usize * SIZE.height as usize * 4];
+            paint(&mut data, [0, 0, 960, 640], [0xf3, 0xf3, 0xf7]);
+            paint(&mut data, [704, 52, 960, 640], [0xed, 0xed, 0xf3]);
+            paint(&mut data, [712, 88, 952, 126], [0xe8, 0xe1, 0xfa]);
+            // A mirrored accent/label does not count: row content remains LTR.
+            paint(&mut data, [944, 100, 947, 114], [0x80, 0x63, 0xc9]);
+            paint(&mut data, [927, 101, 934, 110], [0x25, 0x24, 0x2c]);
+            assert_eq!(
+                check_side(SIZE, &data, Side::Right),
+                Err("missing-selected-row")
+            );
+            paint(&mut data, [712, 88, 952, 126], [0xe8, 0xe1, 0xfa]);
+            paint(&mut data, [716, 100, 719, 114], [0x80, 0x63, 0xc9]);
+            paint(&mut data, [730, 101, 737, 110], [0x25, 0x24, 0x2c]);
+            assert_eq!(
+                check_side(SIZE, &data, Side::Right),
+                Err("blank-clipped-or-off-center-start-card")
+            );
+            paint(&mut data, [72, 239, 632, 453], [255, 255, 255]);
+            assert_eq!(check_side(SIZE, &data, Side::Right), Ok(()));
+            assert_eq!(
+                check_side(SIZE, &data, Side::Left),
+                Err("missing-left-column")
+            );
+        }
+
+        #[test]
         fn window_content_requires_selected_row_and_centered_start() {
             let mut data = vec![0; SIZE.width as usize * SIZE.height as usize * 4];
             paint(&mut data, [0, 0, 960, 640], [0xf3, 0xf3, 0xf7]);
-            assert_eq!(check(SIZE, &data), Err("missing-left-column"));
+            assert_eq!(
+                check_side(SIZE, &data, Side::Left),
+                Err("missing-left-column")
+            );
             paint(&mut data, [0, 52, 256, 640], [0xed, 0xed, 0xf3]);
             paint(&mut data, [8, 88, 248, 126], [0xe8, 0xe1, 0xfa]);
-            assert_eq!(check(SIZE, &data), Err("missing-selected-row"));
+            assert_eq!(
+                check_side(SIZE, &data, Side::Left),
+                Err("missing-selected-row")
+            );
             paint(&mut data, [12, 100, 15, 114], [0x80, 0x63, 0xc9]);
-            assert_eq!(check(SIZE, &data), Err("missing-selected-row-label"));
+            assert_eq!(
+                check_side(SIZE, &data, Side::Left),
+                Err("missing-selected-row-label")
+            );
             paint(&mut data, [26, 101, 33, 110], [0x25, 0x24, 0x2c]);
             assert_eq!(
-                check(SIZE, &data),
+                check_side(SIZE, &data, Side::Left),
                 Err("blank-clipped-or-off-center-start-card")
             );
             paint(&mut data, [280, 76, 424, 180], [255, 255, 255]);
             assert_eq!(
-                check(SIZE, &data),
+                check_side(SIZE, &data, Side::Left),
                 Err("blank-clipped-or-off-center-start-card")
             );
             paint(&mut data, [280, 76, 424, 180], [0xf3, 0xf3, 0xf7]);
             paint(&mut data, [328, 239, 888, 453], [255, 255, 255]);
-            assert_eq!(check(SIZE, &data), Ok(()));
+            assert_eq!(check_side(SIZE, &data, Side::Left), Ok(()));
             assert_eq!(
-                check(SIZE, &data[..data.len() - 4]),
+                check_side(SIZE, &data, Side::Right),
+                Err("unexpected-left-column")
+            );
+            assert_eq!(
+                check_side(SIZE, &data[..data.len() - 4], Side::Left),
                 Err("unmatched-window-extent-or-readback")
             );
         }

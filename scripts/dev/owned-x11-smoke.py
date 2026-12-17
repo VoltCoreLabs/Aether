@@ -245,7 +245,7 @@ def run_owned(directory, output, pr_head, checkout):
     print("Aether: captured Start 00 and About 10 in the owned Xvfb window")
 
 
-def sidebar_viewport(width, height, pixels):
+def sidebar_viewport(width, height, pixels, side):
     if (width, height) != (960, 640):
         return None, "unexpected-stock-window-extent"
 
@@ -256,59 +256,55 @@ def sidebar_viewport(width, height, pixels):
     # The private display uses the stock Light tokens at 1x, 256 px and Soft
     # (8 px) page inset. Observe the actual sidebar start, not a crop or titlebar.
     sidebar = (0xed, 0xed, 0xf3)
-    top = next((y for y in range(44, 104) if matches(4, y, sidebar)), None)
-    if (top is None or not all(matches(250, y, sidebar) and not matches(258, y, sidebar)
+    panel_x = 0 if side == "left" else width - 256
+    outside = 258 if side == "left" else panel_x - 2
+    top = next((y for y in range(44, 104) if matches(panel_x + 4, y, sidebar)), None)
+    if (top is None or not all(matches(panel_x + 250, y, sidebar) and not matches(outside, y, sidebar)
                                for y in (top + 100, height // 2, height - 12))):
-        return None, "missing-left-column"
+        return None, f"missing-{side}-column"
+    if side == "right" and matches(4, height // 2, sidebar):
+        return None, "unexpected-left-column"
     active = (0xe8, 0xe1, 0xfa)
     accent = (0x80, 0x63, 0xc9)
     rows = range(top + 24, top + 92)
-    stripe = [(x, y) for y in rows for x in range(8, 24) if matches(x, y, accent)]
+    stripe = [(x, y) for y in rows for x in range(8, 24) if matches(panel_x + x, y, accent)]
     if not stripe:
         return None, "missing-selected-row-marker"
     xs, ys = zip(*stripe)
     if (not 1 <= max(xs) - min(xs) <= 5 or not 10 <= max(ys) - min(ys) <= 16
-            or sum(matches(168, y, active) for y in rows) < 20):
+            or sum(matches(panel_x + 168, y, active) for y in rows) < 20):
         return None, "incomplete-selected-row"
     center = (min(ys) + max(ys)) // 2
-    if sum(matches(x, y, (0x25, 0x24, 0x2c)) for y in range(center - 9, center + 10)
+    if sum(matches(panel_x + x, y, (0x25, 0x24, 0x2c)) for y in range(center - 9, center + 10)
            for x in range(22, 112)) < 8:
         return None, "missing-selected-row-label"
-    return (264, top + 8, width - 272, height - top - 16), None
+    page_x = 264 if side == "left" else 8
+    return (page_x, top + 8, width - 272, height - top - 16), None
 
 
-def sidebar_body(png, timeout):
+def sidebar_body(png, timeout, side):
     width, height, pixels = window_pixels(png, timeout)
-    viewport, problem = sidebar_viewport(width, height, pixels)
+    viewport, problem = sidebar_viewport(width, height, pixels, side)
     if problem is not None:
         return None, problem
     body, problem = card_body(width, height, pixels, viewport)
     if problem is not None:
         return None, problem
     observed = hashlib.sha256(body)
+    panel_x = 0 if side == "left" else width - 256
     for y in range(viewport[1] - 8, viewport[1] + 88):
-        start = y * width * 3
+        start = (y * width + panel_x) * 3
         observed.update(pixels[start:start + 256 * 3])
     return observed.digest(), None
 
 
-def run_sidebar(directory, output, pr_head, checkout):
-    private_display(directory)
-    root = Path.cwd().resolve()
-    app = exact_product(root / "target/debug/aether")
-    smoke = exact_product(root / "target/debug/examples/toolbar_smoke")
-    host = exact_product(root / "target/debug/aether-engine-host")
-    canonical = exact_product(root / "apps/engine-host/target/debug/aether-engine-host")
-    host_hash = digest(host)
-    if host_hash != digest(canonical):
-        raise RuntimeError("staged sidebar host differs from its ordinary Cargo executable")
-    probes = {"app_sha256": digest(app), "example_sha256": digest(smoke), "host_sha256": host_hash}
-    env = dict(os.environ, AETHER_THEME="light", GPUI_X11_SCALE_FACTOR="1")
-    sp.run([str(smoke), "--left-sidebar-preview"], env=env, check=True, timeout=30)
-    child = sp.Popen([str(app), "--left-sidebar-preview"], env=env)
+def capture_sidebar(directory, app, smoke, env, side):
+    flag = f"--{side}-sidebar-preview"
+    sp.run([str(smoke), flag], env=env, check=True, timeout=30)
+    child = sp.Popen([str(app), flag], env=env)
     try:
         deadline = time.monotonic() + 18
-        png = directory / "left-sidebar-start.png"
+        png = directory / f"{side}-sidebar-start.png"
         locked_window = None
         last_body = None
         last_problem = "no-mapped-window"
@@ -330,7 +326,7 @@ def run_sidebar(directory, output, pr_head, checkout):
                    check=True, timeout=budget())
             if child.poll() is not None or owned_window(child.pid, "Aether", budget) != xid:
                 raise RuntimeError("owned mapped sidebar window changed during capture")
-            body, problem = sidebar_body(png, budget())
+            body, problem = sidebar_body(png, budget(), side)
             if problem is not None:
                 last_body = None
                 last_problem = problem
@@ -342,24 +338,43 @@ def run_sidebar(directory, output, pr_head, checkout):
             return None
 
         try:
-            wait_owned(child, observe, "full Start with selected sidebar row", deadline, "sidebar")
+            wait_owned(child, observe, f"full Start with selected {side} sidebar row",
+                       deadline, "sidebar")
         except RuntimeError:
-            print(f"Aether: last owned sidebar observation: {last_problem}", file=sys.stderr)
+            print(f"Aether: last owned {side} sidebar observation: {last_problem}", file=sys.stderr)
             raise
         if child.poll() is not None or owned_window(child.pid, "Aether", budget) != locked_window:
             raise RuntimeError("owned mapped sidebar window changed before publication")
-        image_hash = digest(png)
+        width, height = png_extent(png)
+        return png, dict(command=f"aether {flag}", owned_pid=child.pid, owned_xid=locked_window,
+                         width=width, height=height, images={png.name: digest(png)})
     finally:
         stop_owned(child)
 
-    metadata = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture="owned X11 window only",
-                    command="aether --left-sidebar-preview", theme="light", scale=1,
-                    validation="selected row and stable centered Start card in the whole window",
-                    images={png.name: image_hash}, **probes)
-    output.mkdir(parents=True, mode=0o700)
-    shutil.copyfile(png, output / png.name)
-    (output / "evidence.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    print("Aether: captured the full owned stock sidebar and Start window (Linux Xvfb)")
+
+def run_sidebar(directory, output, pr_head, checkout):
+    private_display(directory)
+    root = Path.cwd().resolve()
+    app = exact_product(root / "target/debug/aether")
+    smoke = exact_product(root / "target/debug/examples/toolbar_smoke")
+    host = exact_product(root / "target/debug/aether-engine-host")
+    canonical = exact_product(root / "apps/engine-host/target/debug/aether-engine-host")
+    host_hash = digest(host)
+    if host_hash != digest(canonical):
+        raise RuntimeError("staged sidebar host differs from its ordinary Cargo executable")
+    probes = {"app_sha256": digest(app), "example_sha256": digest(smoke), "host_sha256": host_hash}
+    env = dict(os.environ, AETHER_THEME="light", GPUI_X11_SCALE_FACTOR="1")
+    for side, manifest in (("left", "evidence.json"), ("right", "right-evidence.json")):
+        png, observation = capture_sidebar(directory, app, smoke, env, side)
+        metadata = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture="owned X11 window only",
+                        sidebar_side=side, theme="light", scale=1,
+                        validation="selected row and stable centered Start card in the whole window",
+                        **observation, **probes)
+        if side == "left":
+            output.mkdir(parents=True, mode=0o700)
+        shutil.copyfile(png, output / png.name)
+        (output / manifest).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        print(f"Aether: captured the full owned stock {side} sidebar and Start window (Linux Xvfb)")
 
 
 def main(argv):
