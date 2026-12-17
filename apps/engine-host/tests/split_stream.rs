@@ -136,7 +136,7 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
         // AE01 swaps red and blue. Detect the flat, unique About badge
         // fill in either channel order, not font shapes or frame counters.
         const TINT: [[u8; 4]; 2] = [[232, 225, 250, 255], [250, 225, 232, 255]];
-        rgba.chunks_exact(STRIDE).position(|row| {
+        rgba.as_chunks::<STRIDE>().0.iter().position(|row| {
             row[36 * 4..126 * 4]
                 .as_chunks::<4>()
                 .0
