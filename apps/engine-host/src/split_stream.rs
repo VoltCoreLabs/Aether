@@ -1,6 +1,9 @@
 //! Experimental AE02 host transport. It owns a bounded software pair on
 //! the Servo thread. The two pipe workers move only bounded wire data; no
 //! WebView or rendering context leaves its owner.
+#[path = "reveal_readback.rs"]
+mod reveal_readback;
+
 use crate::page_server::PageServer;
 use browser_engine::BrowserEngine;
 use engine_servo::local_views::{LocalViewPair, PeerOpenError, Slot as EngineSlot};
@@ -11,7 +14,7 @@ use render_bridge::split::{
     FrameKey, FrameSequence, FrameTag, Message, PageEvent, PageField, RequestId, RoutedInput,
     SessionId, SizeGeneration, Slot, Surface, View, Viewport,
 };
-use std::cell::RefCell;
+use reveal_readback::{Binding, Readback, Reply, RevealMark, RevealStep};
 use std::io::{self, BufReader, Read, Write};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::rc::Rc;
@@ -232,50 +235,30 @@ struct Captured {
     pixels: Vec<u8>,
 }
 
-type ResizeReply = Rc<RefCell<Option<io::Result<Captured>>>>;
+type FrameReply = Reply<io::Result<Captured>>;
 
 struct PendingResize {
     surface: Surface,
     extent: Extent,
     deadline: Instant,
-    reply: Option<ResizeReply>,
+    reply: Option<FrameReply>,
 }
 
 impl PendingResize {
     fn remaining(&self) -> io::Result<Duration> {
-        frame_fence_remaining(self.deadline, "AE02 resize did not produce a frame")
+        let remain = self.deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "AE02 resize did not produce a frame",
+            ))
+        } else {
+            Ok(remain)
+        }
     }
 }
 
-fn frame_fence_remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
-    let remain = deadline.saturating_duration_since(Instant::now());
-    if remain.is_zero() {
-        Err(io::Error::new(io::ErrorKind::TimedOut, message))
-    } else {
-        Ok(remain)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RevealMark {
-    binding: Binding,
-    visibility: u64,
-}
-
-struct PendingReveal {
-    mark: RevealMark,
-    deadline: Instant,
-    reply: ResizeReply,
-}
-
-impl PendingReveal {
-    fn remaining(&self) -> io::Result<Duration> {
-        frame_fence_remaining(
-            self.deadline,
-            "AE02 re-show did not resolve its frame fence",
-        )
-    }
-}
+type PendingReveal = Readback<io::Result<Captured>>;
 
 #[derive(Default)]
 struct Progress {
@@ -523,7 +506,7 @@ impl Views {
         slot: Slot,
         key: FrameKey,
         extent: Extent,
-        sink: ResizeReply,
+        sink: FrameReply,
     ) -> bool {
         if let Self::Pair { first, pair } = self {
             pair.request_ready_slot_screenshot(engine_slot(*first, slot), move |image| {
@@ -543,20 +526,30 @@ impl Views {
     }
 
     fn paint_pending_screenshot(&self, slot: Slot) -> io::Result<()> {
+        if let Self::Pair { first, pair } = self {
+            pair.paint_pending_slot_screenshot(engine_slot(*first, slot))
+                .map_err(io::Error::other)
+        } else {
+            Err(io::Error::other(
+                "AE02 frame fence lost its local view pair",
+            ))
+        }
+    }
+
+    fn drain_cancelled_screenshot(&self, slot: Slot) -> io::Result<()> {
         match self {
             Self::Pair { first, pair } => pair
-                .paint_pending_slot_screenshot(engine_slot(*first, slot))
+                .drain_slot_screenshot(engine_slot(*first, slot))
                 .map_err(io::Error::other),
-            // A canceled re-show may still have a Servo request after the
-            // other WebView closes. Only drive it on the surviving exact view.
             Self::Single {
                 slot: Some(active),
                 engine,
             } if *active == slot => {
+                // The exact WebView survived closing the other slot.
                 engine.paint_pending_screenshot();
                 Ok(())
             }
-            Self::Single { .. } => Err(io::Error::other("AE02 frame fence lost its local view")),
+            Self::Single { .. } => Ok(()),
         }
     }
 
@@ -608,12 +601,6 @@ struct Lease {
     key: FrameKey,
     peer_ack: bool,
     writer_done: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding {
-    surface: Surface,
-    extent: Extent,
 }
 
 struct Host {
@@ -780,6 +767,9 @@ impl Host {
             || viewport.scale() != 1.
             || extent == binding.extent
             || extent.rgba_bytes() > initial_extent().rgba_bytes()
+            // Reject only a competing fenced operation, before it changes the
+            // backing extent or focus and gains its own completion deadline.
+            || self.pending_reveal.is_some()
         {
             return Ok(false);
         }
@@ -1031,12 +1021,7 @@ impl Host {
     fn capture_resized(&mut self, output: &OutputPipe) -> io::Result<()> {
         let mut resize = self.resize.take().expect("pending resize");
         resize.remaining()?;
-        if self.pending_reveal.is_some() {
-            // Serialize only the asynchronous readback, not ordinary input,
-            // page events or existing frame credits of the other slot.
-            self.resize = Some(resize);
-            return Ok(());
-        }
+        debug_assert!(self.pending_reveal.is_none());
         if resize.reply.is_none() {
             let key = self.next_key(resize.surface)?;
             let extent = resize.extent;
@@ -1049,7 +1034,7 @@ impl Host {
             }
             // Account for the one asynchronous readback under the existing
             // budget. Until published it has no ACK-able output lease.
-            let reply = ResizeReply::default();
+            let reply = FrameReply::default();
             let sink = Rc::clone(&reply);
             if !self
                 .views()
@@ -1090,7 +1075,7 @@ impl Host {
         }
         // No visible lease or sequence exists yet. The active readback owns
         // buffer capacity in pending_reveal until Servo returns or drops it.
-        let reply = ResizeReply::default();
+        let reply = FrameReply::default();
         if !self
             .views()
             .request_ready_screenshot(surface.view.slot, key, extent, Rc::clone(&reply))
@@ -1099,51 +1084,60 @@ impl Host {
                 "AE02 re-show could not request its first frame",
             ));
         }
-        self.pending_reveal = Some(PendingReveal {
+        self.pending_reveal = Some(PendingReveal::new(
             mark,
-            deadline: Instant::now() + RESIZE_LIMIT,
+            Instant::now() + RESIZE_LIMIT,
             reply,
-        });
+        ));
         self.progress_reveal(output)
     }
 
     fn progress_reveal(&mut self, output: &OutputPipe) -> io::Result<()> {
-        let Some(pending) = self.pending_reveal.take() else {
+        let Some(mut pending) = self.pending_reveal.take() else {
             return Ok(());
         };
         let binding = pending.mark.binding;
         let slot = binding.surface.view.slot;
-        let live_view = self.current(binding.surface.view);
-        let visible = live_view && (self.split || self.views().selected() == Some(slot));
-        let current = visible
-            && self.reveal == Some(pending.mark)
-            && self.bound[index(slot)] == Some(binding);
-
-        let reply_empty = pending.reply.borrow().is_none();
-        if visible && reply_empty {
-            // If a visibility change canceled this fence, finish driving it
-            // only while its exact WebView is still visible. Never paint a
-            // hidden or replacement WebView to clean up an old request.
-            self.views().paint_pending_screenshot(slot)?;
-        }
-        let completed = pending.reply.borrow_mut().take();
-        if let Some(frame) = completed {
-            if current {
+        let retained = self.bound[index(slot)] == Some(binding);
+        let visible = retained && (self.split || self.views().selected() == Some(slot));
+        let current = self.reveal.filter(|_| visible);
+        match pending.advance(Instant::now(), current, |publishing| {
+            if publishing {
+                self.views().paint_pending_screenshot(slot)
+            } else if retained {
+                // No route change, public readback or presentation: let only
+                // the retained offscreen WebView retire its old Servo request.
+                self.views().drain_cancelled_screenshot(slot)
+            } else {
+                Ok(())
+            }
+        })? {
+            RevealStep::Ready(frame) => {
                 let frame = frame?;
                 self.credits.reserve(frame.key, frame.extent)?;
                 self.publish(output, frame)?;
                 self.reveal = None;
             }
-        } else if Rc::strong_count(&pending.reply) == 1 {
-            // Servo dropped its callback, for example on closing its view.
-            if current {
+            RevealStep::Retired => {}
+            RevealStep::Pending => self.pending_reveal = Some(pending),
+            RevealStep::Quarantined => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "AE02: cancelled re-show readback did not settle; its capacity remains occupied"
+                );
+                self.pending_reveal = Some(pending);
+            }
+            RevealStep::Lost => {
                 return Err(io::Error::other(
                     "AE02 re-show lost its first frame request",
                 ));
             }
-        } else {
-            pending.remaining()?;
-            self.pending_reveal = Some(pending);
+            RevealStep::Expired => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "AE02 re-show did not resolve its frame fence",
+                ));
+            }
         }
         Ok(())
     }
@@ -1169,11 +1163,11 @@ impl Host {
             return Ok(());
         };
         if let Some(pending) = &self.pending_reveal
-            && (pending.mark.binding.surface.view.slot == slot
-                || self.credits.in_flight_bytes()
-                    + pending.mark.binding.extent.rgba_bytes()
-                    + extent.rgba_bytes()
-                    > self.frame_bytes.get())
+            && pending.blocks_frame(
+                Binding { surface, extent },
+                self.credits.in_flight_bytes(),
+                self.frame_bytes.get(),
+            )
         {
             // Even a canceled unpublished image occupies this slot and part
             // of the same byte budget until its callback is settled.
@@ -1276,8 +1270,12 @@ impl Host {
             if let Some(resize) = &self.resize {
                 wait = wait.min(resize.remaining()?);
             }
-            if let Some(reveal) = &self.pending_reveal {
-                wait = wait.min(reveal.remaining()?);
+            if let Some(remaining) = self
+                .pending_reveal
+                .as_ref()
+                .and_then(|readback| readback.next_wake(Instant::now()))
+            {
+                wait = wait.min(remaining);
             }
             // A coalesced wake is enough while the command lane has work; do
             // not wait for a new wake after deliberately yielding a full batch.

@@ -350,9 +350,34 @@ impl LocalViewPair {
         Ok(())
     }
 
+    /// Drive only an already requested, unpublished screenshot for the
+    /// exact retained slot. This does not show, focus or present a hidden view.
+    /// If the peer cannot be activated but the selected context still works,
+    /// leave the cancelled request with its producer for bounded drain/cleanup.
+    pub fn drain_slot_screenshot(&self, slot: Slot) -> Result<(), &'static str> {
+        if slot == self.selected {
+            self.engine.paint_pending_screenshot();
+            return Ok(());
+        }
+        let peer = &self.parked;
+        if peer.probe.frame.get() == FrameState::Ready {
+            self.with_parked_context_if_available(|| {
+                peer.probe.frame.set(FrameState::Consumed);
+                peer.view.paint();
+            })?;
+        }
+        Ok(())
+    }
+
     fn with_parked_context(&self, work: impl FnOnce()) -> Result<(), &'static str> {
-        let activate = self.parked.context.make_current();
-        if activate.is_ok() {
+        self.with_parked_context_if_available(work)?
+            .then_some(())
+            .ok_or("activate split peer surface")
+    }
+
+    fn with_parked_context_if_available(&self, work: impl FnOnce()) -> Result<bool, &'static str> {
+        let activated = self.parked.context.make_current().is_ok();
+        if activated {
             work();
         }
         // An unsuccessful activation can also leave the selected context
@@ -361,7 +386,7 @@ impl LocalViewPair {
             .context
             .make_current()
             .map_err(|_| "restore selected local surface")?;
-        activate.map_err(|_| "activate split peer surface")
+        Ok(activated)
     }
 
     /// Pump both documents. Drain peer notifications separately so they cannot

@@ -657,3 +657,7 @@ mod split {
     mod peer_reshow;
     mod peer_resize;
 }
+
+#[cfg(feature = "split-v2")]
+#[path = "../src/reveal_readback.rs"]
+mod reveal_readback;
