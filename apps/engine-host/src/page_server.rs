@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_RECHECK: Duration = Duration::from_millis(25);
@@ -92,15 +92,117 @@ impl Drop for PageServer {
 fn respond(mut stream: TcpStream, theme: Option<&str>) -> io::Result<()> {
     // The blocking mode of an accepted socket can differ by platform.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut request = [0; 8192];
-    let count = stream.read(&mut request)?;
-    let path = std::str::from_utf8(&request[..count])
-        .ok()
-        .and_then(|request| request.split_whitespace().nth(1))
-        .unwrap_or("/");
+    // Multiple reads share the same budget so a fragmented line cannot
+    // extend the worker's existing wait on this local client.
+    let path = read_request_path(
+        &mut request,
+        Instant::now() + IO_TIMEOUT,
+        |out, remaining| {
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(out)
+        },
+    )?;
     local_pages::respond(&mut stream, path, theme)
+}
+
+fn read_request_path(
+    request: &mut [u8],
+    deadline: Instant,
+    mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
+) -> io::Result<&str> {
+    let mut used = 0;
+    while used < request.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let count = match read(&mut request[used..], remaining) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let end = used + count;
+        if let Some(newline) = request[used..end].iter().position(|&byte| byte == b'\n') {
+            return Ok(std::str::from_utf8(&request[..used + newline])
+                .ok()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/"));
+        }
+        used = end;
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+#[cfg(test)]
+mod request_line_tests {
+    use super::*;
+
+    const TEST_BUDGET: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn resolves_an_ordinary_request_split_at_each_byte() {
+        let request = b"GET /about HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for split in 1..request.len() {
+            let mut chunks = [&request[..split], &request[split..]].into_iter();
+            let mut buffer = [0; 8192];
+            let mut previous = TEST_BUDGET;
+            let path = read_request_path(&mut buffer, Instant::now() + TEST_BUDGET, |out, left| {
+                assert!(left <= previous);
+                previous = left;
+                chunks.next().unwrap_or_default().read(out)
+            })
+            .unwrap();
+            assert_eq!(path, "/about", "split at {split}");
+        }
+    }
+
+    #[test]
+    fn completed_routes_keep_the_previous_parser_behavior() {
+        for (request, expected) in [
+            ("GET / HTTP/1.1\r\n", "/"),
+            ("GET /about HTTP/1.1\r\n", "/about"),
+            ("GET /aether-icon.png HTTP/1.1\r\n", "/aether-icon.png"),
+        ] {
+            let mut request = request.as_bytes();
+            let mut buffer = [0; 8192];
+            let actual = read_request_path(&mut buffer, Instant::now() + TEST_BUDGET, |out, _| {
+                request.read(out)
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_line_does_not_choose_a_path() {
+        let mut request = &b"GET /ab"[..];
+        let mut buffer = [0; 8192];
+        let error = read_request_path(&mut buffer, Instant::now() + TEST_BUDGET, |out, _| {
+            request.read(out)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn stops_at_the_existing_capacity_and_at_an_expired_budget() {
+        let mut request = &b"GET /about HTTP/1.1\r\n"[..];
+        let mut buffer = [0; 12];
+        let error = read_request_path(&mut buffer, Instant::now() + TEST_BUDGET, |out, _| {
+            request.read(out)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let error = read_request_path(&mut buffer, Instant::now(), |_, _| {
+            panic!("must not read after the shared deadline");
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 }
 
 #[cfg(test)]
