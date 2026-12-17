@@ -105,6 +105,7 @@ fn the_actual_default_stream_still_uses_ae01() {
                     }
                     Packet::Event(text) => {
                         assert!(!text.starts_with("AETHER_ERROR="), "legacy page error");
+                        assert_ne!(text, render_bridge::control::PAGE_SCROLL_KEYS_EVENT);
                         if let Some(address) = text.strip_prefix("AETHER_URL=") {
                             assert!(is_start(address));
                             local = true;
@@ -120,6 +121,95 @@ fn the_actual_default_stream_still_uses_ae01() {
             std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
         });
     }
+}
+
+#[test]
+fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
+    use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
+    use std::io::Write as _;
+
+    // Servo's default page step subtracts two lines from the viewport.
+    // 176 px keeps the built-in page scrollable and its badge in frame.
+    const HEIGHT: usize = 176;
+    const STRIDE: usize = 320 * 4;
+    fn badge_row(rgba: &[u8]) -> Option<usize> {
+        // AE01 swaps red and blue. Detect the flat, unique About badge
+        // fill in either channel order, not font shapes or frame counters.
+        const TINT: [[u8; 4]; 2] = [[232, 225, 250, 255], [250, 225, 232, 255]];
+        rgba.chunks_exact(STRIDE).position(|row| {
+            row[36 * 4..126 * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| TINT.contains(pixel))
+                .count()
+                >= 16
+        })
+    }
+
+    run_host(
+        &["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG],
+        |mut input, mut output| {
+            legacy::handshake(&mut output).unwrap();
+            let mut start = None;
+            let mut advertised = false;
+            while start.is_none() || !advertised {
+                if let Packet::Event(text) = legacy::read_packet(&mut output).unwrap() {
+                    if text == PAGE_SCROLL_KEYS_EVENT {
+                        assert!(!advertised, "page keys were advertised twice");
+                        advertised = true;
+                    } else if let Some(address) = text.strip_prefix("AETHER_URL=") {
+                        assert!(is_start(address));
+                        start = Some(address.to_owned());
+                    }
+                }
+            }
+            let about = format!("{}about", start.unwrap());
+            let mut send = |command: Control| {
+                input.write_all(&command.encode().unwrap()).unwrap();
+                input.flush().unwrap();
+            };
+            send(Control::Resize(320, HEIGHT as u32, 1.));
+            send(Control::Navigate(about.clone()));
+            let mut committed = false;
+            let mut badge_at = |wanted: &dyn Fn(usize) -> bool| loop {
+                match legacy::read_packet(&mut output).unwrap() {
+                    Packet::Event(text) if text == PAGE_SCROLL_KEYS_EVENT => {
+                        panic!("page keys were advertised twice")
+                    }
+                    Packet::Event(text) => {
+                        if let Some(address) = text.strip_prefix("AETHER_URL=") {
+                            if committed {
+                                assert_eq!(address, about, "page scroll navigated");
+                            }
+                            committed |= address == about;
+                        }
+                        assert!(!text.starts_with("AETHER_ERROR="), "local page failed");
+                    }
+                    Packet::Frame {
+                        width: 320,
+                        height,
+                        rgba,
+                    } if height == HEIGHT as u32 && committed => {
+                        if let Some(row) = badge_row(&rgba)
+                            && wanted(row)
+                        {
+                            break row;
+                        }
+                    }
+                    Packet::Frame { .. } => {}
+                }
+            };
+            let initial_row = badge_at(&|row| row > 24);
+            send(Control::Focus(true));
+            send(Control::PageDown);
+            let down_row = badge_at(&|row| row + 12 <= initial_row);
+            send(Control::PageUp);
+            assert!(badge_at(&|row| row == initial_row) > down_row);
+            drop(input);
+            std::io::copy(&mut output, &mut std::io::sink()).unwrap();
+        },
+    );
 }
 
 fn is_start(address: &str) -> bool {
