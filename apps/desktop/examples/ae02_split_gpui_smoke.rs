@@ -3,7 +3,17 @@
 #[path = "ae02_split_gpui_smoke/transport.rs"]
 mod transport;
 
-use std::{cell::Cell, io, num::NonZeroU16, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    num::NonZeroU16,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use aether::theme::Theme;
 use gpui::{
@@ -143,13 +153,70 @@ fn bad(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FrameEvidence {
+    signature: u64,
+    painted: bool,
+    about: bool,
+    link: Option<(u32, u32)>,
+}
+
+impl FrameEvidence {
+    fn sample(rgba: &[u8]) -> Self {
+        // Only sampled in --check, using the fixed, verified local viewport.
+        let stride = WIDTH as usize * 4;
+        let painted = matches!(
+            rgba.get(..4),
+            Some([243, 243, 247, 255] | [247, 243, 243, 255])
+        );
+        let about_colors = [[232, 225, 250, 255], [250, 225, 232, 255]];
+        let about_area = rgba.chunks_exact(stride).skip(28).take(52);
+        let about = about_area
+            .flat_map(|row| row[36 * 4..106 * 4].as_chunks::<4>().0)
+            .filter(|pixel| about_colors.contains(pixel))
+            .take(24)
+            .count()
+            == 24;
+        let accent = [[105, 74, 176, 255], [176, 74, 105, 255]];
+        let link = rgba
+            .chunks_exact(stride)
+            .enumerate()
+            .skip(HEIGHT as usize / 2)
+            .take(HEIGHT as usize / 2 - 12)
+            .find_map(|(y, row)| {
+                let mut span = 0;
+                for x in 40..WIDTH as usize / 2 {
+                    if accent.iter().any(|color| row[x * 4..x * 4 + 4] == *color) {
+                        span += 1;
+                        if span == 40 {
+                            return Some(((x - span / 2) as u32, (y - 5) as u32));
+                        }
+                    } else {
+                        span = 0;
+                    }
+                }
+                None
+            });
+        let mut signature = DefaultHasher::new();
+        rgba.hash(&mut signature);
+        Self {
+            signature: signature.finish(),
+            painted,
+            about,
+            link,
+        }
+    }
+}
+
 struct PaneImage {
     key: FrameKey,
     image: Arc<RenderImage>,
+    evidence: Option<FrameEvidence>,
 }
 
 struct SplitWindow {
     state: PairState,
+    mode: RunMode,
     panes: [Option<PaneImage>; 2],
     link: Client,
     failed: Rc<Cell<bool>>,
@@ -193,13 +260,31 @@ impl SplitWindow {
         {
             return Err(bad("AE02 image doesn't advance its opened surface"));
         }
+        let evidence = (self.mode == RunMode::Check).then(|| FrameEvidence::sample(frame.rgba()));
         let buffer = image::RgbaImage::from_raw(WIDTH, HEIGHT, frame.into_rgba())
             .ok_or_else(|| bad("invalid fixed AE02 pixels"))?;
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        if let Some(old) = pane.replace(PaneImage { key, image }) {
+        if let Some(old) = pane.replace(PaneImage {
+            key,
+            image,
+            evidence,
+        }) {
             cx.drop_image(old.image, None);
         }
         Ok(())
+    }
+
+    fn starting_pair_is_painted(&self) -> bool {
+        self.state.phase == Phase::Visible
+            && self.state.pages == [Some(LocalPage::Start), Some(LocalPage::Start)]
+            && SLOTS.into_iter().all(|slot| {
+                self.panes[index(slot)].as_ref().is_some_and(|pane| {
+                    pane.key.tag.surface == surface(slot)
+                        && pane
+                            .evidence
+                            .is_some_and(|evidence| evidence.painted && !evidence.about)
+                })
+            })
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
@@ -299,14 +384,73 @@ impl Render for SplitWindow {
     }
 }
 
-fn main() -> io::Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let path = args.next().map(PathBuf::from).ok_or_else(|| {
-        bad("usage: ae02_split_gpui_smoke <trusted built --features split-v2 host>")
-    })?;
+const CHECK_PASSED: &str = "Aether AE02 GPUI check passed";
+const CHECK_LIMIT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RunMode {
+    Manual,
+    Check,
+}
+
+fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<(RunMode, PathBuf)> {
+    let usage =
+        || bad("usage: ae02_split_gpui_smoke [--check] <trusted built --features split-v2 host>");
+    let first = args.next().ok_or_else(usage)?;
+    let (mode, path) = if first == "--check" {
+        (
+            RunMode::Check,
+            PathBuf::from(args.next().ok_or_else(usage)?),
+        )
+    } else {
+        (RunMode::Manual, PathBuf::from(first))
+    };
     if args.next().is_some() {
-        return Err(bad("expected exactly one trusted host path"));
+        return Err(usage());
     }
+    Ok((mode, path))
+}
+
+struct Check {
+    page: gpui::Entity<SplitWindow>,
+    deadline: Instant,
+    saw_pair: bool,
+}
+
+impl Check {
+    fn schedule(self, window: &Window) {
+        window.on_next_frame(move |window, cx| self.advance(window, cx));
+    }
+
+    fn advance(mut self, window: &mut Window, cx: &mut App) {
+        let page = self.page.read(cx);
+        if matches!(page.state.phase, Phase::Stopped) || page.failed.get() {
+            eprintln!("AE02 GPUI check lost the local host before finishing");
+            window.remove_window();
+            return;
+        }
+        if Instant::now() >= self.deadline {
+            eprintln!(
+                "AE02 GPUI check timed out (owned local pair observed: {})",
+                self.saw_pair
+            );
+            window.remove_window();
+            return;
+        }
+        if !self.saw_pair && page.starting_pair_is_painted() {
+            self.saw_pair = true;
+            println!(
+                "Aether AE02 GPUI check: attached live A/B start images to the diagnostic window"
+            );
+        }
+        window.refresh();
+        self.schedule(window);
+    }
+}
+
+fn main() -> io::Result<()> {
+    let (mode, path) = options(std::env::args_os().skip(1))?;
+    let checked = Rc::new(Cell::new(false));
     let Transport {
         client,
         notices,
@@ -332,7 +476,7 @@ fn main() -> io::Result<()> {
         let open_failed = app_failed.clone();
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether • AE02 local split");
-            cx.new(|cx| {
+            let page = cx.new(|cx| {
                 cx.spawn(async move |entity, cx| {
                     while let Ok(notice) = notices.recv().await {
                         if entity
@@ -347,11 +491,21 @@ fn main() -> io::Result<()> {
                 .detach();
                 SplitWindow {
                     state: PairState::new(),
+                    mode,
                     panes: [None, None],
                     link: client,
                     failed: app_failed,
                 }
-            })
+            });
+            if mode == RunMode::Check {
+                Check {
+                    page: page.clone(),
+                    deadline: Instant::now() + CHECK_LIMIT,
+                    saw_pair: false,
+                }
+                .schedule(window);
+            }
+            page
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -372,7 +526,16 @@ fn main() -> io::Result<()> {
             "the local split diagnostic stopped with an error",
         ));
     }
-    println!("Aether AE02: owned local host reaped after closing the stream");
+    if mode == RunMode::Check {
+        if !checked.get() {
+            return Err(io::Error::other(
+                "the AE02 GPUI route and EOF were not verified",
+            ));
+        }
+        println!("{CHECK_PASSED}");
+    } else {
+        println!("Aether AE02: owned local host reaped after closing the stream");
+    }
     Ok(())
 }
 
@@ -390,6 +553,42 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn native_check_requires_the_explicit_feature_host() {
+        let parse = |args: &[&str]| options(args.iter().map(OsString::from));
+        assert_eq!(
+            parse(&["local host"]).unwrap(),
+            (RunMode::Manual, PathBuf::from("local host"))
+        );
+        assert_eq!(
+            parse(&["--check", "local host"]).unwrap(),
+            (RunMode::Check, PathBuf::from("local host"))
+        );
+        assert!(parse(&["--check"]).is_err());
+        assert!(parse(&["--check", "host", "else"]).is_err());
+    }
+
+    #[test]
+    fn separate_start_link_and_about_pixel_evidence() {
+        let start = [243, 243, 247, 255];
+        let stride = WIDTH as usize * 4;
+        let mut pixels = start.repeat(WIDTH as usize * HEIGHT as usize);
+        let empty = FrameEvidence::sample(&pixels);
+        assert!(empty.painted && !empty.about && empty.link.is_none());
+        for pixel in pixels[100 * stride + 40 * 4..100 * stride + 80 * 4].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[105, 74, 176, 255]);
+        }
+        let start_link = FrameEvidence::sample(&pixels);
+        assert_eq!(start_link.link, Some((59, 95)));
+        assert_ne!(start_link.signature, empty.signature);
+        for pixel in pixels[32 * stride + 40 * 4..32 * stride + 64 * 4].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[232, 225, 250, 255]);
+        }
+        let about = FrameEvidence::sample(&pixels);
+        assert!(about.painted && about.about);
+        assert_ne!(about.signature, start_link.signature);
     }
 
     #[test]
