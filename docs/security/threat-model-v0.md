@@ -1,9 +1,10 @@
 # Модель угроз Aether v0
 
-Статус: развитие модели P00.5, срез P08.1 на 16.12.2026 по влитому
-`main` (`c2a42a6`) и закреплённому Servo 0.9.0. Сведения ниже
-проверены по исходному коду, а не по runtime sandbox-тестам. Это не
-security-аудит; незамерженные изменения не считаются текущим состоянием.
+Статус: развитие модели P00.5, срез P08.1 на 16.12.2026.
+Источник фактов: влитый `main` (`697cd22d248457c6bfb07a106d2734957b445ff5`)
+и закреплённый Servo 0.9.0. Сверены исходники и конфигурация CI для
+Windows/Linux, не runtime sandbox. Это не security-аудит; невлитые
+изменения не входят в этот срез.
 
 ## Активы
 
@@ -27,12 +28,34 @@ security-аудит; незамерженные изменения не счит
 | [Servo engine-host](../../apps/engine-host/src/main.rs) | Servo, цикл ввода и отрисовки, локальный сервер встроенных страниц на отдельном loopback-порту | Loopback не аутентифицирует локального клиента; отдельный host не является OS sandbox |
 | [Модель профилей и вкладок](../../crates/browser-domain/src/session.rs) | Идентификаторы и снимок раскладки окон конкретного профиля | Доменная модель не доказывает отдельное хранение cookies, файлов и сетевого состояния по профилям |
 
-Desktop запускает один `aether-engine-host --stream` для текущего потока.
-В stdin дочернего идут команды, в stdout возвращаются согласование формата
-`AE01`, события и CPU-доступные кадры. Servo и встроенный сервер находятся
-внутри host. Опциональный [`local-views`](../../apps/engine-host/crates/engine-servo/src/local_views.rs)
-показывает два локальных WebView в одном Servo, но не включён в обычный
-поток приложения и не добавляет границы между профилями.
+### Штатный граф процессов Dev
+
+Граф одинаков на Windows x64 и Linux x64; он описывает процессы, которыми
+управляет Aether, а не все процессы ОС или драйверов:
+
+```text
+aether (GPUI, родитель)
+  │ EngineSession: stdin → команды; stdout ← handshake AE01, события, кадры
+  └─ aether-engine-host --stream (дочерний процесс)
+       ├─ Servo и выбранный WebView внутри host
+       ├─ поток чтения команд
+       └─ поток сервера встроенных страниц (loopback HTTP внутри той же сессии)
+```
+
+[Launcher](../../apps/desktop/src/main.rs) выбирает бинарник, а
+[`EngineSession`](../../apps/desktop/src/engine_session.rs) запускает его
+с pipes. [Host](../../apps/engine-host/src/main.rs) владеет Servo и
+[сервером страниц](../../apps/engine-host/src/page_server.rs). Aether
+не назначает дочернему процессу отдельный OS-профиль или роль с меньшими
+полномочиями. В этой конфигурации не включён multiprocess Servo: нет
+подтверждённой процессной границы для отдельного сайта, WebView, сети или GPU.
+
+Влитый библиотечный модуль [`local-views`](../../apps/engine-host/crates/engine-servo/src/local_views.rs)
+может держать два программных WebView в одном Servo. Влитый
+[кодек AE02](../../crates/render-bridge/src/split.rs) описывает отдельный
+opt-in формат, но штатные launcher и host этого среза используют `--stream`
+и AE01. Наличие кода пары или кодека не включает split в обычной сессии
+и не создаёт новой границы процессов или профилей.
 
 ### Навигация и внутренние документы
 
@@ -79,19 +102,34 @@ Desktop и [адаптер Servo](../../apps/engine-host/crates/engine-servo/src
 
 ## Изоляция по ОС и критерий G3
 
-Aether создаёт Servo через `ServoBuilder::default`: в закреплённом
-`Opts::default` runtime-флаги `multiprocess` и `sandbox` выключены.
-Наличие Cargo feature или отдельного host этого не меняет. В upstream
-Servo есть профили sandbox для multiprocess на Linux x86_64 и macOS;
-на Windows наличие multiprocess не означает наличие Servo sandbox.
-См. [исторический ADR-002](../architecture/ADR-002.md) и исходники pinned Servo
-[`Opts::default`](https://github.com/servo/servo/blob/v0.9.0/components/config/opts.rs)
-и [sandboxing](https://github.com/servo/servo/blob/v0.9.0/components/constellation/sandboxing.rs).
+### Windows/Linux: upstream, конфигурация Aether и проверка
 
-Для обязательных [Windows x64, Linux x64 и macOS arm64](../platform-support.md)
-нет доказательства sandbox или site/profile isolation в Aether. Intel macOS
-остаётся экспериментальной целью. Нативные сборки, обычные локальные smoke и
-наблюдение отдельного процесса такого доказательства не дают.
+[Адаптер](../../apps/engine-host/crates/engine-servo/src/lib.rs) создаёт Servo
+через `ServoBuilder::default`: в закреплённом `Opts::default` runtime-флаги
+`multiprocess` и `sandbox` выключены. Наличие Cargo feature, отдельного
+host или профиля в upstream этого не меняет.
+
+| ОС | Возможность в исходниках Servo 0.9.0 | Штатный Dev в Aether | Runtime enforcement |
+|---|---|---|---|
+| Windows x64 | Есть запуск дочернего content process без sandbox; профиль sandbox для Windows не реализован | Отдельный host без собственной политики ограничения прав Windows; внутренние content processes не включены | NOT RUN; ограничения прав и разделение сайтов или профилей не подтверждены |
+| Linux x64 | Есть путь multiprocess с профилем Gaol; его применимость к конкретной ОС и конфигурации не следует из исходников | Отдельный host без включения этого профиля и без собственной политики sandbox | NOT RUN; ограничения прав и разделение сайтов или профилей не подтверждены |
+
+Сверено по [ADR-002](../architecture/ADR-002.md) и исходникам Servo 0.9.0:
+[`Opts::default`](https://github.com/servo/servo/blob/v0.9.0/components/config/opts.rs)
+и [`sandboxing.rs`](https://github.com/servo/servo/blob/v0.9.0/components/constellation/sandboxing.rs).
+Граф описывает настройки Aether; возможные внешние ограничения среды
+запуска этим срезом не измерялись.
+
+Текущая конфигурация [Native smoke](../../.github/workflows/native-smoke.yml)
+ограничена Windows и Linux. В Windows [`pair-smoke.ps1`](../../scripts/dev/pair-smoke.ps1)
+проверяет запуск отдельного host через `--engine-smoke`, а не интерактивную
+сессию `--stream`. В Linux есть локальные программные fixture, захват кадров
+и opt-in тесты `local-views` под Xvfb/Mesa. Это описание имеющихся шагов,
+не утверждение о результате очередного прогона и не тест изоляции.
+Отдельный [Security baseline](../../.github/workflows/security.yml) проверяет
+зависимости; проверку OS-политики это не заменяет. Исторические результаты
+для других платформ остаются в [platform-support.md](../platform-support.md)
+и не пересматриваются здесь.
 
 До расширения browsing нужны выбранная и проверенная на каждой обязательной
 ОС топология/политика прав, тесты изоляции контента и профилей, проверка
