@@ -186,6 +186,11 @@ pub enum BrowserCommand {
         id: ProfileId,
         name: String,
     },
+    /// Remove an owned workspace only if it has no live windows or folders.
+    RemoveEmptyWorkspace {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
     CreateWorkspace {
         id: WorkspaceId,
         profile_id: ProfileId,
@@ -328,6 +333,10 @@ pub enum BrowserEvent {
         id: ProfileId,
         name: String,
     },
+    EmptyWorkspaceRemoved {
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
     WorkspaceCreated {
         id: WorkspaceId,
         profile_id: ProfileId,
@@ -439,10 +448,11 @@ pub enum BrowserError {
     TabIdExhausted,
     EmptyName,
     ProfileNotFound,
-    /// A private profile cannot participate in session capture or restoration.
+    /// This operation is limited to regular profiles.
     PrivateProfile,
     WorkspaceNotFound,
     WorkspaceProfileMismatch,
+    WorkspaceNotEmpty,
     WindowNotFound,
     TabNotFound,
     TabNotInWindow,
@@ -462,6 +472,9 @@ pub struct BrowserState {
     folder_order: HashMap<(WorkspaceId, Option<FolderId>), Vec<FolderId>>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
+    // A replayed event or old layout must not target a replacement workspace
+    // under an ID that was removed in this runtime.
+    retired_workspaces: HashSet<WorkspaceId>,
     windows: HashMap<WindowId, BrowserWindow>,
     // Host callbacks carry only WindowId. Retire closed IDs, but allow
     // previously unseen IDs in any order during session restoration.
@@ -500,6 +513,47 @@ impl BrowserState {
         self.profiles.values()
     }
 
+    fn remove_empty_workspace(
+        &mut self,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    ) -> Result<(), BrowserError> {
+        let profile = self
+            .profile(profile_id)
+            .ok_or(BrowserError::ProfileNotFound)?;
+        if profile.mode() != ProfileMode::Regular {
+            return Err(BrowserError::PrivateProfile);
+        }
+        let workspace = self
+            .workspace(workspace_id)
+            .ok_or(BrowserError::WorkspaceNotFound)?;
+        if workspace.profile_id() != profile_id {
+            return Err(BrowserError::WorkspaceProfileMismatch);
+        }
+        if self
+            .windows
+            .values()
+            .any(|window| window.workspace_id() == workspace_id)
+            || self.workspace_folders(workspace_id).next().is_some()
+        {
+            return Err(BrowserError::WorkspaceNotEmpty);
+        }
+        let position = profile
+            .workspace_ids
+            .iter()
+            .position(|&id| id == workspace_id)
+            .ok_or(BrowserError::WorkspaceProfileMismatch)?;
+
+        let profile = self
+            .profiles
+            .get_mut(&profile_id)
+            .ok_or(BrowserError::ProfileNotFound)?;
+        profile.workspace_ids.remove(position);
+        self.workspaces.remove(&workspace_id);
+        self.retired_workspaces.insert(workspace_id);
+        Ok(())
+    }
+
     fn create_profile(
         &mut self,
         id: ProfileId,
@@ -529,6 +583,13 @@ impl BrowserState {
             BrowserCommand::CreatePrivateProfile { id, name } => {
                 BrowserEvent::PrivateProfileCreated { id, name }
             }
+            BrowserCommand::RemoveEmptyWorkspace {
+                profile_id,
+                workspace_id,
+            } => BrowserEvent::EmptyWorkspaceRemoved {
+                profile_id,
+                workspace_id,
+            },
             BrowserCommand::CreateWorkspace {
                 id,
                 profile_id,
@@ -700,12 +761,16 @@ impl BrowserState {
             BrowserEvent::PrivateProfileCreated { id, name } => {
                 self.create_profile(id, name, ProfileMode::Private)?
             }
+            BrowserEvent::EmptyWorkspaceRemoved {
+                profile_id,
+                workspace_id,
+            } => self.remove_empty_workspace(profile_id, workspace_id)?,
             BrowserEvent::WorkspaceCreated {
                 id,
                 profile_id,
                 name,
             } => {
-                if self.workspaces.contains_key(&id) {
+                if self.workspaces.contains_key(&id) || self.retired_workspaces.contains(&id) {
                     return Err(BrowserError::DuplicateWorkspaceId);
                 }
                 let profile = self
