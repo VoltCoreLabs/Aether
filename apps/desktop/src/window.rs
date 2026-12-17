@@ -24,7 +24,7 @@ use viewport::Viewport;
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
     Packet,
-    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, PAGE_SCROLL_KEYS_EVENT},
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -83,6 +83,7 @@ struct StartPage {
     address: String,
     address_input: Editor,
     history: HistoryAvailability,
+    page_scroll_route: Option<StreamRoute>,
     local_origin: Option<url::Url>,
     page_title: String,
     title_changed: bool,
@@ -129,6 +130,22 @@ fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<C
         "left" => Some(Control::ArrowLeft),
         "right" => Some(Control::ArrowRight),
         "delete" => Some(Control::Delete),
+        _ => None,
+    }
+}
+
+fn web_scroll_key(
+    key: &gpui::Keystroke,
+    visible: bool,
+    focused: bool,
+    confirmed: bool,
+) -> Option<Control> {
+    if !visible || !focused || !confirmed || key.modifiers != gpui::Modifiers::default() {
+        return None;
+    }
+    match key.key.as_str() {
+        "pageup" => Some(Control::PageUp),
+        "pagedown" => Some(Control::PageDown),
         _ => None,
     }
 }
@@ -603,6 +620,21 @@ impl Render for StartPage {
                                             k,
                                             !this.closed && this.frame.is_some(),
                                             this.focus.is_focused(window),
+                                        ) {
+                                            this.send(command);
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    "pageup" | "pagedown" => {
+                                        let confirmed =
+                                            this.page_scroll_route.is_some_and(|route| {
+                                                route.current(&this.registry, this.tab)
+                                            });
+                                        if let Some(command) = web_scroll_key(
+                                            k,
+                                            this.content_surface() == ContentSurface::Live,
+                                            this.focus.is_focused(window),
+                                            confirmed,
                                         ) {
                                             this.send(command);
                                             cx.stop_propagation();
@@ -1247,6 +1279,7 @@ impl StartPage {
             address: String::new(),
             address_input: Editor::default(),
             history: HistoryAvailability::default(),
+            page_scroll_route: None,
             local_origin: None,
             page_title: String::new(),
             title_changed: true,
@@ -1285,6 +1318,7 @@ impl StartPage {
 
     fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
         self.history = HistoryAvailability::Unknown;
+        self.page_scroll_route = None;
         // The receive task owns the trace; the retired stream cannot keep it alive.
         let trace =
             std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
@@ -1329,6 +1363,10 @@ impl StartPage {
                                 } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
                                     if this.engine_host.report_history {
                                         this.history.report(value);
+                                    }
+                                } else if s == PAGE_SCROLL_KEYS_EVENT {
+                                    if this.engine_host.requests_page_scroll_keys() {
+                                        this.page_scroll_route = Some(route);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
                                     if let Ok(percent) = value.parse::<u16>()
@@ -1376,6 +1414,7 @@ impl StartPage {
                     }
                     this.input = None;
                     this.history = HistoryAvailability::Unknown;
+                    this.page_scroll_route = None;
                     this.restart_ready = false;
                     this.local_origin = None;
                     this.address.clear();
@@ -2037,6 +2076,45 @@ mod viewport_input_tests {
             let key = gpui::Keystroke::parse(name).unwrap();
             assert_eq!(web_edit_key(&key, true, true), None);
         }
+    }
+
+    #[test]
+    fn page_scroll_keys_require_plain_keys_and_confirmed_live_content_focus() {
+        for (name, command) in [("pageup", Control::PageUp), ("pagedown", Control::PageDown)] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_scroll_key(&key, true, true, true), Some(command));
+            assert_eq!(web_scroll_key(&key, false, true, true), None);
+            assert_eq!(web_scroll_key(&key, true, false, true), None);
+            assert_eq!(web_scroll_key(&key, true, true, false), None);
+            for modified in [
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    function: true,
+                    ..Default::default()
+                },
+            ] {
+                let mut key = key.clone();
+                key.modifiers = modified;
+                assert_eq!(web_scroll_key(&key, true, true, true), None);
+            }
+        }
+        let ordinary = gpui::Keystroke::parse("down").unwrap();
+        assert_eq!(web_scroll_key(&ordinary, true, true, true), None);
     }
 
     fn viewport() -> Bounds<Pixels> {

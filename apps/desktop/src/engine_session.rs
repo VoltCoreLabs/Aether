@@ -1,6 +1,9 @@
 //! Own the engine child and keep its stop receipt separate from packet EOF.
 
-use render_bridge::{Packet, control::Control};
+use render_bridge::{
+    Packet,
+    control::{Control, PAGE_SCROLL_KEYS_ARG},
+};
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,6 +23,14 @@ impl From<PathBuf> for EngineLaunch {
             executable,
             report_history: false,
         }
+    }
+}
+
+impl EngineLaunch {
+    pub(super) fn requests_page_scroll_keys(&self) -> bool {
+        // Only the selected stock launch requests optional AE01 behavior.
+        // Explicit overrides and fixtures enter through From<PathBuf>.
+        self.report_history
     }
 }
 
@@ -58,6 +69,9 @@ fn host_command(engine_host: &EngineLaunch) -> Command {
     command.arg("--stream");
     if engine_host.report_history {
         command.arg("--history-availability");
+    }
+    if engine_host.requests_page_scroll_keys() {
+        command.arg(PAGE_SCROLL_KEYS_ARG);
     }
     command
 }
@@ -111,7 +125,7 @@ fn run_owned_host(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_a_selected_stock_launch_opts_into_history() {
+    fn only_a_selected_stock_launch_requests_optional_ae01_behavior() {
         use super::{EngineLaunch, host_command};
         use std::{ffi::OsStr, path::PathBuf};
 
@@ -131,7 +145,11 @@ mod tests {
         );
         assert_eq!(
             stock.get_args().collect::<Vec<_>>(),
-            [OsStr::new("--stream"), OsStr::new("--history-availability")]
+            [
+                OsStr::new("--stream"),
+                OsStr::new("--history-availability"),
+                OsStr::new("--page-scroll-keys"),
+            ]
         );
     }
 }
