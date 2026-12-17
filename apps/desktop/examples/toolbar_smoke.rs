@@ -684,6 +684,9 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
     false
 }
 
+#[path = "toolbar_smoke/palette_history.rs"]
+mod palette_history;
+
 // Real stock-only UI coverage: traverse actual focus stops and use the same
 // address field, history shortcuts and retained-tab actions as the browser.
 fn history_press(window: &mut Window, cx: &mut App, key: &'static str, data: Option<String>) {
@@ -1154,6 +1157,9 @@ fn main() {
                 && std::env::var_os("AETHER_WEBVIEW").is_none(),
             "stock chrome probes require the built default host, not an override"
         );
+    }
+    if palette_history::try_run() {
+        return;
     }
     let command_palette = std::env::args_os()
         .skip(1)

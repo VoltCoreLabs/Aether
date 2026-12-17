@@ -1,0 +1,449 @@
+//! Stock-only history through the real palette in an owned native GPUI window.
+use super::{
+    ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId,
+    bind_chrome_keys, history_press, toolbar,
+};
+use gpui::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Entity, FocusHandle, Window, WindowBounds,
+    WindowOptions, px, size,
+};
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Reported,
+    Unknown,
+}
+
+impl Mode {
+    fn history(self, back: bool, forward: bool) -> HistoryAvailability {
+        match self {
+            Self::Reported => HistoryAvailability::Snapshot { back, forward },
+            Self::Unknown => HistoryAvailability::Unknown,
+        }
+    }
+}
+
+pub(super) fn try_run() -> bool {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mode = if args.iter().any(|arg| arg == "--palette-history-controls") {
+        Mode::Reported
+    } else if args.iter().any(|arg| arg == "--palette-history-unknown") {
+        Mode::Unknown
+    } else {
+        return false;
+    };
+    assert_eq!(args.len(), 1, "run each native palette probe separately");
+    assert!(
+        std::env::var_os("AETHER_ENGINE_HOST").is_none()
+            && std::env::var_os("AETHER_WEBVIEW").is_none()
+            && std::env::var_os("AETHER_OWN_WINDOW_CAPTURE_DIR").is_none(),
+        "the palette history probe needs the built stock host and no capture override"
+    );
+    let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../engine-host/target/debug")
+        .join(format!(
+            "aether-engine-host{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+        .canonicalize()
+        .expect("built stock engine host");
+    assert!(executable.is_file());
+    let host = EngineLaunch {
+        executable,
+        report_history: mode == Mode::Reported,
+    };
+    let passed = Rc::new(Cell::new(false));
+    let finished = passed.clone();
+    gpui_platform::application().run(move |cx: &mut App| {
+        bind_chrome_keys(cx);
+        toolbar::initialize_motion(cx);
+        let options = WindowOptions {
+            show: false,
+            focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(640.), px(480.)),
+                cx,
+            ))),
+            ..WindowOptions::default()
+        };
+        let open = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            match open.await {
+                Ok(handle) => finished.set(check(handle.into(), cx, mode).await),
+                Err(error) => eprintln!("Opening own stock palette window failed: {error}"),
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get(), "native stock palette history probe failed");
+    println!(
+        "{}",
+        match mode {
+            Mode::Reported => "Aether: stock palette Back/Forward, restored focus and EOF passed",
+            Mode::Unknown => "Aether: stock palette left Unknown history unavailable",
+        }
+    );
+    true
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Direction {
+    Back,
+    Forward,
+}
+
+impl Direction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Back => "Назад",
+            Self::Forward => "Вперёд",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Attempt {
+    Reported(Direction),
+    Unknown(Direction),
+    Eof(Direction),
+}
+
+impl Attempt {
+    fn direction(self) -> Direction {
+        match self {
+            Self::Reported(direction) | Self::Unknown(direction) | Self::Eof(direction) => {
+                direction
+            }
+        }
+    }
+
+    fn offered(self) -> bool {
+        matches!(self, Self::Reported(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Startup,
+    AddressFocus,
+    AddressDraft,
+    FirstAbout,
+    Open(Attempt),
+    Search(Attempt),
+    Enter(Attempt),
+    Observe(Attempt),
+    Dismissed(Attempt),
+    Retire,
+    Reaping,
+}
+
+struct Probe {
+    mode: Mode,
+    stage: Stage,
+    route: Option<StreamRoute>,
+    start: String,
+    about: String,
+    previous_focus: Option<FocusHandle>,
+    before: Option<(String, HistoryAvailability)>,
+}
+
+fn live(page: &StartPage, address: &str, history: HistoryAvailability) -> bool {
+    page.content_surface() == ContentSurface::Live
+        && !page.loading
+        && page.address == address
+        && page.history == history
+}
+
+fn has_aria_node(tree: &str, role: &str, label: &str, value: Option<&str>) -> bool {
+    // Match the flat aria map of one GPUI 0.3.0 debug node. In particular,
+    // a same-named toolbar button is not a palette ListBoxOption.
+    let role = format!("\"role\": \"{role}\"");
+    let label = format!("\"label\": \"{label}\"");
+    let value = value.map(|value| format!("\"value\": \"{value}\""));
+    tree.split("\"aria\": {")
+        .skip(1)
+        .filter_map(|node| node.split_once("\n      }"))
+        .any(|(aria, _)| {
+            aria.contains(&role)
+                && aria.contains(&label)
+                && value.as_ref().is_none_or(|value| aria.contains(value))
+        })
+}
+
+fn observe_palette_ax(window: &Window, attempt: Attempt) {
+    // Debugging form of the real AccessKit update; do not make a substitute
+    // tree when an owned native window has no active platform adapter.
+    let Some(tree) = window.debug_a11y_tree_json() else {
+        println!("Aether palette history {attempt:?}: AX not verified (no native tree update)");
+        return;
+    };
+    let label = attempt.direction().label();
+    if !has_aria_node(&tree, "Dialog", "Палитра команд", None)
+        || !has_aria_node(&tree, "EditableComboBox", "Поиск команды", Some(label))
+        || !has_aria_node(&tree, "ListBox", "Доступные команды", None)
+    {
+        println!(
+            "Aether palette history {attempt:?}: AX not verified (no complete current palette update)"
+        );
+        return;
+    }
+    assert_eq!(
+        has_aria_node(&tree, "ListBoxOption", label, None),
+        attempt.offered(),
+        "real GPUI AccessKit list exposed an unexpected history choice"
+    );
+    println!("Aether palette history {attempt:?}: real GPUI AX list checked");
+}
+
+impl Probe {
+    fn advance(&mut self, entity: Entity<StartPage>, window: &mut Window, cx: &mut App) -> bool {
+        let page = entity.read(cx);
+        if !matches!(self.stage, Stage::Reaping)
+            && let Some(route) = self.route
+        {
+            assert!(
+                route.current(&page.registry, page.tab),
+                "stock palette route changed before EOF"
+            );
+        }
+        match self.stage {
+            Stage::Startup => {
+                let Some(origin) = page.local_origin.as_ref() else {
+                    return false;
+                };
+                if !live(page, origin.as_str(), self.mode.history(false, false)) {
+                    return false;
+                }
+                assert_eq!(origin.scheme(), "http");
+                assert_eq!(origin.host_str(), Some("127.0.0.1"));
+                assert!(
+                    origin.port().is_some()
+                        && origin.path() == "/"
+                        && origin.username().is_empty()
+                        && origin.password().is_none()
+                        && origin.query().is_none()
+                        && origin.fragment().is_none()
+                );
+                self.start = origin.to_string();
+                self.about = origin
+                    .join("about")
+                    .expect("built-in About path")
+                    .to_string();
+                self.route = Some(StreamRoute {
+                    binding: page.registry.for_tab(page.tab).expect("live stock binding"),
+                    epoch: page.registry.engine_epoch(),
+                });
+                history_press(window, cx, "ctrl-l", None);
+                self.stage = Stage::AddressFocus;
+            }
+            Stage::AddressFocus if page.address_focus.is_focused(window) => {
+                history_press(window, cx, "text", Some(self.about.clone()));
+                self.stage = Stage::AddressDraft;
+            }
+            Stage::AddressDraft if page.address_value() == self.about => {
+                history_press(window, cx, "enter", None);
+                self.stage = Stage::FirstAbout;
+            }
+            Stage::FirstAbout if live(page, &self.about, self.mode.history(true, false)) => {
+                self.stage = Stage::Open(match self.mode {
+                    Mode::Reported => Attempt::Reported(Direction::Back),
+                    Mode::Unknown => Attempt::Unknown(Direction::Back),
+                });
+            }
+            Stage::Open(attempt) => {
+                assert!(!page.command_palette.is_open());
+                self.previous_focus =
+                    Some(window.focused(cx).expect("focus before opening palette"));
+                self.before = Some((page.address.clone(), page.history));
+                history_press(window, cx, "ctrl-shift-p", None);
+                self.stage = Stage::Search(attempt);
+            }
+            Stage::Search(attempt) => {
+                assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                history_press(window, cx, "text", Some(attempt.direction().label().into()));
+                self.stage = Stage::Enter(attempt);
+            }
+            Stage::Enter(attempt) => {
+                assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                observe_palette_ax(window, attempt);
+                history_press(window, cx, "enter", None);
+                self.stage = Stage::Observe(attempt);
+            }
+            Stage::Observe(attempt @ Attempt::Reported(direction)) => {
+                assert!(
+                    !page.command_palette.is_open(),
+                    "available palette history did not run"
+                );
+                let (address, history) = match direction {
+                    Direction::Back => (&self.start, self.mode.history(false, true)),
+                    Direction::Forward => (&self.about, self.mode.history(true, false)),
+                };
+                if live(page, address, history) {
+                    self.assert_focus_restored(window);
+                    println!(
+                        "Aether palette history {attempt:?}: committed local page and restored focus"
+                    );
+                    self.stage = match direction {
+                        Direction::Back => Stage::Open(Attempt::Reported(Direction::Forward)),
+                        Direction::Forward => Stage::Retire,
+                    };
+                }
+            }
+            Stage::Observe(attempt) => {
+                assert!(
+                    page.command_palette.is_open() && page.command_palette.has_focus(window),
+                    "unavailable direction unexpectedly ran or dismissed the palette: {attempt:?}"
+                );
+                let (before_address, before_history) =
+                    self.before.as_ref().expect("pre-query state");
+                assert_eq!(page.address, *before_address);
+                assert_eq!(page.history, *before_history);
+                match attempt {
+                    Attempt::Unknown(_) => {
+                        assert!(live(page, &self.about, HistoryAvailability::Unknown))
+                    }
+                    Attempt::Eof(_) => {
+                        assert_eq!(page.content_surface(), ContentSurface::Unavailable)
+                    }
+                    Attempt::Reported(_) => unreachable!(),
+                }
+                history_press(window, cx, "escape", None);
+                self.stage = Stage::Dismissed(attempt);
+            }
+            Stage::Dismissed(attempt) => {
+                assert!(!page.command_palette.is_open());
+                self.assert_focus_restored(window);
+                println!(
+                    "Aether palette history {attempt:?}: Enter did not invoke the unavailable direction"
+                );
+                self.stage = match attempt {
+                    Attempt::Unknown(Direction::Back) => {
+                        Stage::Open(Attempt::Unknown(Direction::Forward))
+                    }
+                    Attempt::Unknown(Direction::Forward) => Stage::Retire,
+                    Attempt::Eof(Direction::Back) => Stage::Open(Attempt::Eof(Direction::Forward)),
+                    Attempt::Eof(Direction::Forward) => return true,
+                    Attempt::Reported(_) => unreachable!(),
+                };
+            }
+            Stage::Retire => {
+                entity.update(cx, |page, cx| {
+                    drop(page.input.take());
+                    cx.notify();
+                });
+                self.stage = Stage::Reaping;
+            }
+            Stage::Reaping
+                if page.restart_ready
+                    && page.input.is_none()
+                    && page.frame.is_none()
+                    && page.registry.for_tab(page.tab).is_none() =>
+            {
+                self.route = None;
+                if self.mode == Mode::Unknown {
+                    return true;
+                }
+                // Place focus on the surviving native chrome, not the retired view.
+                window.focus(&page.address_focus, cx);
+                self.stage = Stage::Open(Attempt::Eof(Direction::Back));
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn assert_focus_restored(&self, window: &Window) {
+        assert!(
+            self.previous_focus
+                .as_ref()
+                .is_some_and(|focus| focus.is_focused(window)),
+            "palette did not restore its previous focus"
+        );
+    }
+}
+
+async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, mode: Mode) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(22);
+    let mut probe = Probe {
+        mode,
+        stage: Stage::Startup,
+        route: None,
+        start: String::new(),
+        about: String::new(),
+        previous_focus: None,
+        before: None,
+    };
+    while Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        match handle.update(cx, |view, window, cx| {
+            window.draw(cx).clear(cx);
+            probe.advance(view.downcast::<StartPage>().unwrap(), window, cx)
+        }) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("Own palette history window update failed: {error}");
+                return false;
+            }
+        }
+    }
+    eprintln!("Native palette history probe deadline: {:?}", probe.stage);
+    false
+}
+
+#[cfg(test)]
+mod ax_tests {
+    use super::has_aria_node;
+
+    #[test]
+    fn only_a_matching_native_node_counts_not_a_similar_label_elsewhere() {
+        // Parser unit input only. Native observations use the real tree update.
+        let debug_shape = r#"{
+  "nodes": {
+    "a": {
+      "aria": {
+        "label": "Назад",
+        "role": "Button"
+      }
+    },
+    "b": {
+      "aria": {
+        "label": "Вперёд",
+        "role": "ListBoxOption"
+      }
+    },
+    "c": {
+      "aria": {
+        "label": "Поиск команды",
+        "role": "EditableComboBox",
+        "value": "Вперёд"
+      }
+    }
+  }
+}"#;
+        assert!(!has_aria_node(debug_shape, "ListBoxOption", "Назад", None));
+        assert!(has_aria_node(debug_shape, "ListBoxOption", "Вперёд", None));
+        assert!(has_aria_node(
+            debug_shape,
+            "EditableComboBox",
+            "Поиск команды",
+            Some("Вперёд")
+        ));
+        assert!(!has_aria_node(
+            debug_shape,
+            "EditableComboBox",
+            "Поиск команды",
+            Some("Назад")
+        ));
+    }
+}
