@@ -13,10 +13,23 @@ enum Command {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    Back,
+    Forward,
 }
 
 impl Command {
-    const ALL: [Self; 4] = [Self::Reload, Self::ZoomIn, Self::ZoomOut, Self::ResetZoom];
+    const ALL: [Self; 6] = [
+        Self::Reload,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ResetZoom,
+        Self::Back,
+        Self::Forward,
+    ];
+
+    fn is_history(self) -> bool {
+        matches!(self, Self::Back | Self::Forward)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -24,8 +37,16 @@ impl Command {
             Self::ZoomIn => "Увеличить масштаб",
             Self::ZoomOut => "Уменьшить масштаб",
             Self::ResetZoom => "Сбросить масштаб",
+            Self::Back => "Назад",
+            Self::Forward => "Вперёд",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct HistoryDirections {
+    back: bool,
+    forward: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +55,24 @@ struct PageActions {
     zoom: u16,
     min_zoom: u16,
     max_zoom: u16,
+    history: Option<HistoryDirections>,
+}
+
+// Bind a selected or rendered history action to the view it was offered for.
+#[derive(Clone, Copy)]
+struct Offer<B> {
+    command: Command,
+    binding: Option<B>,
+}
+
+impl<B: Copy + Eq> Offer<B> {
+    fn targets(self, current: Option<B>) -> bool {
+        !self.command.is_history() || current.is_some() && self.binding == current
+    }
+
+    fn dispatchable(self, choices: &[Command], current: Option<B>) -> bool {
+        self.targets(current) && choices.contains(&self.command)
+    }
 }
 
 fn commands(query: &str, page: PageActions) -> Vec<Command> {
@@ -48,6 +87,8 @@ fn commands(query: &str, page: PageActions) -> Vec<Command> {
             Command::ZoomIn => page.zoom < page.max_zoom,
             Command::ZoomOut => page.zoom > page.min_zoom,
             Command::ResetZoom => page.zoom != 100,
+            Command::Back => page.history.is_some_and(|history| history.back),
+            Command::Forward => page.history.is_some_and(|history| history.forward),
         })
         .filter(|command| {
             let label = command.label().to_lowercase();
@@ -81,6 +122,7 @@ mod tests {
             zoom,
             min_zoom: 50,
             max_zoom: 300,
+            history: None,
         }
     }
 
@@ -128,6 +170,136 @@ mod tests {
     }
 
     #[test]
+    fn only_a_live_page_with_confirmed_history_offers_supported_directions() {
+        for (history, expected) in [
+            (None, &[][..]),
+            (
+                Some(HistoryDirections {
+                    back: false,
+                    forward: false,
+                }),
+                &[][..],
+            ),
+            (
+                Some(HistoryDirections {
+                    back: true,
+                    forward: false,
+                }),
+                &[Command::Back][..],
+            ),
+            (
+                Some(HistoryDirections {
+                    back: false,
+                    forward: true,
+                }),
+                &[Command::Forward][..],
+            ),
+            (
+                Some(HistoryDirections {
+                    back: true,
+                    forward: true,
+                }),
+                &[Command::Back, Command::Forward][..],
+            ),
+        ] {
+            let page = PageActions {
+                history,
+                ..live(100)
+            };
+            let visible = commands("", page);
+            assert_eq!(visible.first(), Some(&Command::Reload));
+            assert_eq!(
+                &visible[..3],
+                &[Command::Reload, Command::ZoomIn, Command::ZoomOut]
+            );
+            assert_eq!(
+                visible
+                    .into_iter()
+                    .filter(|command| command.is_history())
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+            assert!(
+                commands(
+                    "",
+                    PageActions {
+                        live: false,
+                        ..page
+                    }
+                )
+                .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn real_history_directions_use_the_existing_local_search() {
+        let page = PageActions {
+            history: Some(HistoryDirections {
+                back: true,
+                forward: true,
+            }),
+            ..live(100)
+        };
+        assert_eq!(commands("  НАЗАД ", page), [Command::Back]);
+        assert_eq!(commands("ВПЕРЁД", page), [Command::Forward]);
+        assert!(commands("вперёд", live(100)).is_empty());
+    }
+
+    #[test]
+    fn a_stale_history_offer_cannot_dispatch_after_route_or_flag_changes() {
+        let live_history = PageActions {
+            history: Some(HistoryDirections {
+                back: true,
+                forward: true,
+            }),
+            ..live(100)
+        };
+        let bound = Some(1_u8);
+        for command in [Command::Back, Command::Forward] {
+            let offered = Offer {
+                command,
+                binding: bound,
+            };
+            assert!(offered.dispatchable(&commands("", live_history), bound));
+            assert!(!offered.dispatchable(&commands("", live_history), Some(2)));
+            assert!(!offered.dispatchable(&commands("", live_history), None));
+            assert!(
+                !Offer {
+                    command,
+                    binding: None
+                }
+                .dispatchable(&commands("", live_history), bound)
+            );
+            let other_direction = HistoryDirections {
+                back: command == Command::Forward,
+                forward: command == Command::Back,
+            };
+            let revoked = PageActions {
+                history: Some(other_direction),
+                ..live_history
+            };
+            assert!(!offered.dispatchable(&commands("", revoked), bound));
+            assert!(!offered.dispatchable(&commands("", live(100)), bound));
+            assert!(!offered.dispatchable(
+                &commands(
+                    "",
+                    PageActions {
+                        live: false,
+                        ..live_history
+                    }
+                ),
+                bound
+            ));
+        }
+        let reload = Offer {
+            command: Command::Reload,
+            binding: bound,
+        };
+        assert!(reload.dispatchable(&commands("", live(100)), Some(2)));
+    }
+
+    #[test]
     fn selection_moves_only_among_current_visible_commands() {
         let choices = [Command::Reload, Command::ZoomOut];
         assert_eq!(step(&choices, None, true), Some(Command::Reload));
@@ -152,10 +324,13 @@ pub(super) use ui::CommandPalette;
 
 #[cfg(feature = "native-ui")]
 mod ui {
-    use super::super::{ContentSurface, StartPage, density::ToolbarMetrics};
-    use super::{Command, PageActions, SIDE_INSET, commands, dialog_width, step};
+    use super::super::{ContentSurface, HistoryAvailability, StartPage, density::ToolbarMetrics};
+    use super::{
+        Command, HistoryDirections, Offer, PageActions, SIDE_INSET, commands, dialog_width, step,
+    };
     use aether::omnibox::{EditKey, Editor};
     use aether::theme::Palette;
+    use browser_domain::registry::Binding;
     use gpui::{
         App, Context, FocusHandle, KeyDownEvent, Keystroke, Modifiers, Role, Window, div,
         prelude::*, px, rgb,
@@ -173,7 +348,7 @@ mod ui {
         search: FocusHandle,
         previous: Option<FocusHandle>,
         query: Editor,
-        selected: Option<Command>,
+        selected: Option<Offer<Binding>>,
     }
 
     fn shortcut(key: &Keystroke) -> bool {
@@ -273,8 +448,28 @@ mod ui {
                     zoom: page.requested_zoom,
                     min_zoom: MIN_PAGE_ZOOM,
                     max_zoom: MAX_PAGE_ZOOM,
+                    history: match page.history {
+                        HistoryAvailability::Snapshot { back, forward } => {
+                            Some(HistoryDirections { back, forward })
+                        }
+                        HistoryAvailability::Unknown => None,
+                    },
                 },
             )
+        }
+
+        fn offer(page: &StartPage, command: Command) -> Offer<Binding> {
+            Offer {
+                command,
+                binding: page.registry.for_tab(page.tab),
+            }
+        }
+
+        fn first_offer(page: &StartPage) -> Option<Offer<Binding>> {
+            Self::choices(page)
+                .first()
+                .copied()
+                .map(|command| Self::offer(page, command))
         }
 
         fn open(page: &mut StartPage, window: &mut Window, cx: &mut Context<StartPage>) {
@@ -284,7 +479,7 @@ mod ui {
             palette.previous = previous;
             palette.query.cancel();
             palette.keep_focus(window, cx);
-            page.command_palette.selected = Self::choices(page).first().copied();
+            page.command_palette.selected = Self::first_offer(page);
             cx.notify();
         }
 
@@ -309,17 +504,23 @@ mod ui {
 
         fn invoke(
             page: &mut StartPage,
-            command: Command,
+            offer: Offer<Binding>,
             window: &mut Window,
             cx: &mut Context<StartPage>,
         ) {
-            // A result from the last rendered scene can become unavailable at EOF.
-            if !page.command_palette.open || !Self::choices(page).contains(&command) {
+            // A rendered row or keyboard selection can outlive its binding or
+            // the concrete stock-history snapshot that made it eligible.
+            if !page.command_palette.open
+                || !offer.dispatchable(&Self::choices(page), page.registry.for_tab(page.tab))
+            {
                 return;
             }
+            let command = offer.command;
             Self::dismiss(page, window, cx, command == Command::ResetZoom);
             match command {
                 Command::Reload => page.send(Control::Reload),
+                Command::Back => page.send(Control::Back),
+                Command::Forward => page.send(Control::Forward),
                 Command::ZoomIn => page.change_zoom(10, window, cx),
                 Command::ZoomOut => page.change_zoom(-10, window, cx),
                 Command::ResetZoom => page.change_zoom(0, window, cx),
@@ -357,13 +558,14 @@ mod ui {
                 "tab" => page.command_palette.keep_focus(window, cx),
                 "up" | "down" if !key.modifiers.shift => {
                     let choices = Self::choices(page);
-                    let palette = &mut page.command_palette;
-                    palette.selected = step(&choices, palette.selected, key.key == "down");
+                    let current = page.command_palette.selected.map(|offer| offer.command);
+                    page.command_palette.selected = step(&choices, current, key.key == "down")
+                        .map(|command| Self::offer(page, command));
                     cx.notify();
                 }
                 "enter" if !event.is_held && !key.modifiers.shift => {
-                    if let Some(command) = page.command_palette.selected {
-                        Self::invoke(page, command, window, cx);
+                    if let Some(offer) = page.command_palette.selected {
+                        Self::invoke(page, offer, window, cx);
                     }
                 }
                 "enter" | "up" | "down" => {}
@@ -393,7 +595,7 @@ mod ui {
                             }
                         }
                     }
-                    page.command_palette.selected = Self::choices(page).first().copied();
+                    page.command_palette.selected = Self::first_offer(page);
                     cx.notify();
                 }
             }
@@ -447,8 +649,12 @@ mod ui {
             let choices = Self::choices(page);
             let query = palette.query.value("");
             let focused = palette.has_focus(window);
+            let binding = page.registry.for_tab(page.tab);
             let rows = choices.iter().copied().map(|command| {
-                let active = palette.selected == Some(command);
+                let offer = Offer { command, binding };
+                let active = palette
+                    .selected
+                    .is_some_and(|active| active.command == command && active.targets(binding));
                 let label = command.label();
                 div()
                     .id(label)
@@ -472,7 +678,7 @@ mod ui {
                     .cursor_pointer()
                     .on_click(cx.listener(move |page, _, window, cx| {
                         cx.stop_propagation();
-                        Self::invoke(page, command, window, cx);
+                        Self::invoke(page, offer, window, cx);
                     }))
                     .child(label)
             });
