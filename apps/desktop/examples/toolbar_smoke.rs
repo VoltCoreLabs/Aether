@@ -601,7 +601,7 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
 
 // Real stock-only UI coverage: traverse actual focus stops and use the same
 // address field, history shortcuts and retained-tab actions as the browser.
-fn history_press(window: &mut Window, cx: &mut App, key: &str, data: Option<String>) {
+fn history_press(window: &mut Window, cx: &mut App, key: &'static str, data: Option<String>) {
     let mut keystroke = gpui::Keystroke::parse(key).unwrap();
     if let Some(text) = data {
         keystroke.key_char = Some(text);
