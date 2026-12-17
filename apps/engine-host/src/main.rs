@@ -1,5 +1,7 @@
 mod local_pages;
 mod page_server;
+#[cfg(feature = "split-v2")]
+mod split_stream;
 
 use browser_engine::BrowserEngine;
 use engine_servo::Action;
@@ -12,11 +14,32 @@ use std::{
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--stream") {
-        stream();
+        if std::env::args_os()
+            .nth(2)
+            .is_some_and(|arg| arg == "--split-v2")
+        {
+            run_split_stream();
+        } else {
+            stream();
+        }
     } else {
         engine_servo::lifecycle_smoke();
         println!("Aether: Servo lifecycle smoke completed");
     }
+}
+
+#[cfg(feature = "split-v2")]
+fn run_split_stream() {
+    if let Err(error) = split_stream::run() {
+        eprintln!("AE02 host: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(feature = "split-v2"))]
+fn run_split_stream() {
+    eprintln!("AE02 requires the split-v2 Cargo feature");
+    std::process::exit(2);
 }
 
 fn stream() {

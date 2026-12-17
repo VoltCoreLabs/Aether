@@ -64,9 +64,21 @@ jobs:
           $ico=(Get-ChildItem target/debug/build -Recurse -Filter aether.ico | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
           python scripts/dev/test-windows-icon.py target/debug/aether.exe $ico
           if ($LASTEXITCODE) { exit 1 }
-          Push-Location apps/engine-host
-          cargo build --locked
-          Pop-Location
+          ./scripts/dev/build-windows-engine.ps1
+          # Let the ordinary launcher find its bundle next to aether.exe.
+          $bundleFiles = foreach ($name in @('aether-engine-host.exe', 'libEGL.dll', 'libGLESv2.dll')) {
+            $source = Join-Path 'apps/engine-host/target/debug' $name
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Windows bundle file: $name" }
+            [pscustomobject]@{ Source = $source; Destination = (Join-Path 'target/debug' $name) }
+          }
+          foreach ($file in $bundleFiles) {
+            $sourceHash = (Get-FileHash -LiteralPath $file.Source -Algorithm SHA256).Hash
+            Copy-Item -LiteralPath $file.Source -Destination $file.Destination -Force
+            if ((Get-FileHash -LiteralPath $file.Destination -Algorithm SHA256).Hash -cne $sourceHash) {
+              throw "The staged Windows bundle differs from its Cargo artifact: $($file.Destination)"
+            }
+            Write-Output "Aether Windows bundle $($file.Destination) sha256=$sourceHash"
+          }
           ./scripts/dev/pair-smoke.ps1
       - name: Capture staged Servo frames and verify embedded resources
         if: runner.os == 'Linux'
@@ -108,3 +120,29 @@ jobs:
           xvfb-run -a cargo test --locked -p engine-servo --features local-views \
             --lib --test local_view_split --test local_view_history --test local_view_open_peer \
             -- --test-threads=1
+      - name: Verify the default AE01 host and opt-in AE02 host
+        working-directory: apps/engine-host
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Launch the staged ordinary Windows bundle outside Cargo, before
+            # the feature-matrix tests can replace the default host executable.
+            AETHER_SMOKE_BINARY=target/debug/aether-engine-host.exe \
+              python -X utf8 ../../scripts/dev/webview-smoke.py --error-history
+          fi
+
+          split_test() {
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+                test --locked -p aether-engine-host "$@" --test split_stream -- --test-threads=1
+            else
+              xvfb-run -a cargo test --locked -p aether-engine-host \
+                "$@" --test split_stream -- --test-threads=1
+            fi
+          }
+
+          split_test --no-default-features
+          split_test --features split-v2

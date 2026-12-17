@@ -58,6 +58,8 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
         })
         && sibling.is_file()
     {
+        #[cfg(windows)]
+        check_windows_engine_bundle(&sibling)?;
         return Ok(sibling);
     }
 
@@ -67,24 +69,19 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
         .and_then(std::path::Path::parent)
         .ok_or("не удалось определить корень проекта")?;
     let target_dir = project_root.join("apps/engine-host/target");
-    let manifest = project_root.join("apps/engine-host/Cargo.toml");
-    let cargo = "cargo";
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    let mut command = Command::new(cargo);
-    command
-        .arg("build")
-        .arg("--locked")
-        .arg("--all-features")
-        .arg("--manifest-path")
-        .arg(&manifest);
-    if profile == "release" {
-        command.arg("--release");
-    }
-    let status = command
+    #[cfg(windows)]
+    let mut build = windows_engine_host_build_command(project_root, profile == "release");
+    #[cfg(not(windows))]
+    let mut build = engine_host_build_command(
+        &project_root.join("apps/engine-host/Cargo.toml"),
+        profile == "release",
+    );
+    let status = build
         .env("CARGO_TARGET_DIR", &target_dir)
         .current_dir(project_root.join("apps/engine-host"))
         .status()
@@ -94,9 +91,56 @@ fn resolve_engine_host() -> Result<PathBuf, String> {
     }
     let executable = format!("aether-engine-host{}", std::env::consts::EXE_SUFFIX);
     let path = target_dir.join(profile).join(executable);
-    path.is_file()
-        .then_some(path.clone())
-        .ok_or_else(|| format!("Cargo не создал {}", path.display()))
+    if !path.is_file() {
+        return Err(format!("Cargo не создал {}", path.display()));
+    }
+    #[cfg(windows)]
+    check_windows_engine_bundle(&path)?;
+    Ok(path)
+}
+
+#[cfg(any(test, all(windows, feature = "native-ui")))]
+fn check_windows_engine_bundle(executable: &std::path::Path) -> Result<(), String> {
+    let directory = executable
+        .parent()
+        .ok_or("не удалось определить каталог Servo")?;
+    for name in ["libEGL.dll", "libGLESv2.dll"] {
+        let path = directory.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|info| info.is_file() && info.len() != 0) {
+            return Err(format!(
+                "Нет обязательного файла комплекта Servo: {}. Используйте сборку Windows с DLL рядом с исполняемым файлом.",
+                path.display(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, all(windows, feature = "native-ui")))]
+fn windows_engine_host_build_command(project_root: &std::path::Path, release: bool) -> Command {
+    let mut command = Command::new("pwsh");
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+        .arg(project_root.join("scripts/dev/build-windows-engine.ps1"));
+    if release {
+        command.arg("-Release");
+    }
+    command
+}
+
+#[cfg(any(test, all(not(windows), feature = "native-ui")))]
+fn engine_host_build_command(manifest: &std::path::Path, release: bool) -> Command {
+    // Implicit builds stay on the production defaults, not opt-in host features.
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--locked")
+        .arg("--manifest-path")
+        .arg(manifest);
+    if release {
+        command.arg("--release");
+    }
+    command
 }
 
 fn engine_smoke() -> Result<(), String> {
@@ -115,4 +159,73 @@ fn engine_smoke() -> Result<(), String> {
     }
     println!("Aether: GPUI launcher reached Servo host; host exited successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn windows_developer_build_invokes_the_staging_script_with_the_same_profile() {
+        let project_root = Path::new("checkout with spaces");
+        let script = project_root.join("scripts/dev/build-windows-engine.ps1");
+        for release in [false, true] {
+            let command = windows_engine_host_build_command(project_root, release);
+            assert_eq!(command.get_program(), OsStr::new("pwsh"));
+            let mut expected = ["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]
+                .into_iter()
+                .map(OsStr::new)
+                .collect::<Vec<_>>();
+            expected.push(script.as_os_str());
+            if release {
+                expected.push(OsStr::new("-Release"));
+            }
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn windows_bundle_requires_both_nonempty_dlls_beside_the_host() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "aether-angle-bundle-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let host = directory.join("aether-engine-host.exe");
+        let missing = check_windows_engine_bundle(&host);
+        std::fs::write(directory.join("libEGL.dll"), b"fixture").unwrap();
+        std::fs::write(directory.join("libGLESv2.dll"), b"").unwrap();
+        let incomplete = check_windows_engine_bundle(&host);
+        std::fs::write(directory.join("libGLESv2.dll"), b"fixture").unwrap();
+        let complete = check_windows_engine_bundle(&host);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(missing.unwrap_err().contains("libEGL.dll"));
+        assert!(incomplete.unwrap_err().contains("libGLESv2.dll"));
+        assert!(complete.is_ok());
+    }
+
+    #[test]
+    fn engine_host_fallback_build_only_uses_default_features() {
+        let manifest = Path::new("apps/engine-host/Cargo.toml");
+        let debug_args = [
+            OsStr::new("build"),
+            OsStr::new("--locked"),
+            OsStr::new("--manifest-path"),
+            manifest.as_os_str(),
+        ];
+        for release in [false, true] {
+            let mut expected = debug_args.to_vec();
+            if release {
+                expected.push(OsStr::new("--release"));
+            }
+            let command = engine_host_build_command(manifest, release);
+            assert_eq!(command.get_program(), OsStr::new("cargo"));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
 }

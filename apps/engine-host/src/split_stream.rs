@@ -1,0 +1,908 @@
+//! Experimental AE02 host transport. It owns a fixed-size software pair on
+//! the Servo thread. The two pipe workers move only bounded wire data; no
+//! WebView or rendering context leaves its owner.
+use crate::page_server::PageServer;
+use browser_engine::BrowserEngine;
+use engine_servo::local_views::{LocalViewPair, PeerOpenError, Slot as EngineSlot};
+use engine_servo::{Action, Engine, Event as ServoEvent};
+use render_bridge::control::Control;
+use render_bridge::split::{
+    self, BindingGeneration, Change, Command, Event, Extent, Focus, FocusGate, FrameCredits,
+    FrameKey, FrameSequence, FrameTag, Message, PageEvent, PageField, RequestId, RoutedInput,
+    SessionId, SizeGeneration, Slot, Surface, View,
+};
+use std::io::{self, BufReader, Read, Write};
+use std::num::{NonZeroU16, NonZeroUsize};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const SLOTS: [Slot; 2] = [Slot::A, Slot::B];
+// Match the existing host command window. Event receipts have a separate lane
+// of the same size, not the frame storage or a new throughput target.
+const QUEUE_LIMIT: usize = 64;
+const IDLE_WAIT: Duration = Duration::from_secs(60);
+// A safety cutoff for a stalled pipe, not a frame, resize, or load deadline.
+const PIPE_LIMIT: Duration = Duration::from_secs(5);
+
+type Wake = Box<dyn Fn() + Send>;
+
+fn index(slot: Slot) -> usize {
+    usize::from(slot == Slot::B)
+}
+
+fn other(slot: Slot) -> Slot {
+    match slot {
+        Slot::A => Slot::B,
+        Slot::B => Slot::A,
+    }
+}
+
+fn extent() -> Extent {
+    // engine_servo::create's software surface. Do not resize a published
+    // surface until Servo can prove which layout produced its pixels.
+    Extent::new(320, 180).expect("fixed software viewport")
+}
+
+fn surface(view: View) -> Surface {
+    Surface {
+        view,
+        size: SizeGeneration::new(1).expect("initial size generation"),
+    }
+}
+
+fn msg<T>(session: SessionId, body: T) -> Message<T> {
+    Message { session, body }
+}
+
+pub(super) fn run() -> io::Result<()> {
+    // This stage is intentionally software-only. Do not change the process's
+    // environment or silently claim that the hardware interop path works.
+    if std::env::var_os("AETHER_GPU").is_some_and(|gpu| gpu == "1") {
+        return Err(io::Error::other("AE02 split requires software rendering"));
+    }
+    let mut input = InputPipe::start()?;
+    let pages = PageServer::start(std::env::var("AETHER_THEME").ok())?;
+    let engine = engine_servo::create();
+    let writer_wake = Box::new(engine.notifier());
+    let reader_wake = Box::new(engine.notifier());
+    // An opt-in pair budgets only its two known fixed-size RGBA payloads.
+    let bytes = NonZeroUsize::new(SLOTS.len() * extent().rgba_bytes()).unwrap();
+    let mut host = Host::new(input.session, pages.port(), engine, bytes);
+    let output = OutputPipe::start(input.session, bytes, writer_wake);
+
+    let result = match output {
+        Ok(output) => {
+            let served = input
+                .begin(reader_wake)
+                .and_then(|()| host.serve(&mut input, &output));
+            host.shutdown();
+            served.and(output.finish())
+        }
+        Err(error) => {
+            host.shutdown();
+            Err(error)
+        }
+    };
+    result.and(pages.shutdown())
+}
+
+struct InputPipe {
+    session: SessionId,
+    start: SyncSender<Wake>,
+    commands: Receiver<Message<Command>>,
+    partial_since: Arc<Mutex<Option<Instant>>>,
+    done: Receiver<io::Result<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl InputPipe {
+    fn start() -> io::Result<Self> {
+        let (hello_tx, hello) = mpsc::sync_channel(1);
+        let (start, go) = mpsc::sync_channel::<Wake>(1);
+        let (commands_tx, commands) =
+            split::command_channel(NonZeroUsize::new(QUEUE_LIMIT).unwrap());
+        let (done_tx, done) = mpsc::sync_channel(1);
+        let partial_since = Arc::new(Mutex::new(None));
+        let partial = Arc::clone(&partial_since);
+        let worker = thread::Builder::new()
+            .name("aether-ae02-input".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(io::stdin().lock());
+                let session = match split::read_hello(&mut reader) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = hello_tx.try_send(Err(error));
+                        return;
+                    }
+                };
+                if hello_tx.try_send(Ok(session)).is_err() {
+                    return;
+                }
+                let Ok(wake) = go.recv() else { return };
+                let mut reader = PartialRead {
+                    reader,
+                    partial,
+                    wake: wake.as_ref(),
+                };
+                let result = loop {
+                    let next = split::read_command(&mut reader, session);
+                    *reader.partial.lock().unwrap() = None;
+                    match next {
+                        Ok(Some(command)) => {
+                            if commands_tx.send(command).is_err() {
+                                break Ok(());
+                            }
+                            wake();
+                        }
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(error),
+                    }
+                };
+                let _ = done_tx.try_send(result);
+                // After disconnect the owner may join: the worker no longer reads
+                // stdin, and only the non-blocking wake remains.
+                drop(commands_tx);
+                wake();
+            })?;
+        let session = hello
+            .recv_timeout(PIPE_LIMIT)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, "AE02 hello timed out")
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::other("AE02 reader stopped before hello")
+                }
+            })??;
+        Ok(Self {
+            session,
+            start,
+            commands,
+            partial_since,
+            done,
+            worker: Some(worker),
+        })
+    }
+
+    fn begin(&self, wake: Wake) -> io::Result<()> {
+        self.start
+            .try_send(wake)
+            .map_err(|_| io::Error::other("AE02 reader stopped"))
+    }
+
+    fn wait_limit(&self) -> io::Result<Duration> {
+        remaining(
+            *self.partial_since.lock().unwrap(),
+            "incomplete AE02 command timed out",
+        )
+    }
+
+    fn end(&mut self) -> io::Result<()> {
+        let status = self
+            .done
+            .try_recv()
+            .map_err(|_| io::Error::other("missing AE02 reader result"))?;
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("AE02 reader panicked"))?;
+        }
+        status
+    }
+}
+
+struct PartialRead<'a, R> {
+    reader: R,
+    partial: Arc<Mutex<Option<Instant>>>,
+    wake: &'a dyn Fn(),
+}
+
+impl<R: Read> Read for PartialRead<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(bytes)?;
+        if read != 0 {
+            let mut since = self.partial.lock().unwrap();
+            if since.is_none() {
+                *since = Some(Instant::now());
+                (self.wake)();
+            }
+        }
+        Ok(read)
+    }
+}
+
+fn remaining(since: Option<Instant>, reason: &'static str) -> io::Result<Duration> {
+    let Some(since) = since else {
+        return Ok(IDLE_WAIT);
+    };
+    let time = PIPE_LIMIT.saturating_sub(since.elapsed());
+    if time.is_zero() {
+        Err(io::Error::new(io::ErrorKind::TimedOut, reason))
+    } else {
+        Ok(time)
+    }
+}
+
+struct Captured {
+    key: FrameKey,
+    pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Progress {
+    pending: usize,
+    since: Option<Instant>,
+    written: [Option<FrameKey>; 2],
+    focus: Option<Focus>,
+    failed: bool,
+}
+
+impl Progress {
+    fn queued(&mut self) {
+        self.pending += 1;
+        if self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+    }
+
+    fn flushed(&mut self, frame: Option<FrameKey>, focus: Option<Focus>) {
+        self.pending -= 1;
+        self.since = (self.pending != 0).then(Instant::now);
+        if let Some(key) = frame {
+            self.written[index(key.tag.surface.view.slot)] = Some(key);
+        }
+        if focus.is_some() {
+            self.focus = focus;
+        }
+    }
+}
+
+struct OutputPipe {
+    events: SyncSender<Message<Event>>,
+    frames: [SyncSender<Captured>; 2],
+    wake: SyncSender<()>,
+    progress: Arc<Mutex<Progress>>,
+    done: Receiver<io::Result<()>>,
+    worker: JoinHandle<()>,
+}
+
+impl OutputPipe {
+    fn start(session: SessionId, bytes: NonZeroUsize, notify: Wake) -> io::Result<Self> {
+        let (events, rx) = split::event_channel(NonZeroUsize::new(QUEUE_LIMIT).unwrap());
+        let [(a_tx, a_rx), (b_tx, b_rx)] = std::array::from_fn(|_| mpsc::sync_channel(1));
+        let (wake, ready) = mpsc::sync_channel(1);
+        let (done_tx, done) = mpsc::sync_channel(1);
+        let mut initial = Progress::default();
+        initial.queued(); // handshake echo
+        let progress = Arc::new(Mutex::new(initial));
+        let state = Arc::clone(&progress);
+        let worker = thread::Builder::new()
+            .name("aether-ae02-output".into())
+            .spawn(move || {
+                let result = write_records(
+                    session,
+                    bytes,
+                    rx,
+                    [a_rx, b_rx],
+                    ready,
+                    &state,
+                    notify.as_ref(),
+                );
+                state.lock().unwrap().failed = result.is_err();
+                let _ = done_tx.try_send(result);
+                notify();
+            })?;
+        Ok(Self {
+            events,
+            frames: [a_tx, b_tx],
+            wake,
+            progress,
+            done,
+            worker,
+        })
+    }
+
+    fn event(&self, event: Message<Event>) -> io::Result<()> {
+        let mut progress = self.progress.lock().unwrap();
+        self.events
+            .try_send(event)
+            .map_err(|_| io::Error::other("AE02 event lane unavailable"))?;
+        progress.queued();
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+
+    fn frame(&self, frame: Captured) -> io::Result<()> {
+        let mut progress = self.progress.lock().unwrap();
+        let slot = index(frame.key.tag.surface.view.slot);
+        self.frames[slot]
+            .try_send(frame)
+            .map_err(|_| io::Error::other("AE02 frame slot unavailable"))?;
+        progress.queued();
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+
+    fn observe(&self) -> io::Result<([Option<FrameKey>; 2], Option<Focus>)> {
+        let mut progress = self.progress.lock().unwrap();
+        if progress.failed {
+            return Err(io::Error::other("AE02 output failed"));
+        }
+        Ok((std::mem::take(&mut progress.written), progress.focus))
+    }
+
+    fn wait_limit(&self) -> io::Result<Duration> {
+        remaining(
+            self.progress.lock().unwrap().since,
+            "AE02 stdout made no progress",
+        )
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let Self {
+            events,
+            frames,
+            wake,
+            done,
+            worker,
+            ..
+        } = self;
+        drop(events);
+        drop(frames);
+        drop(wake);
+        let result = done.recv_timeout(PIPE_LIMIT).map_err(|error| {
+            // A blocking OS pipe cannot be joined here. The AE02 entrypoint
+            // returns from the process once Servo and the loopback server stop.
+            io::Error::new(io::ErrorKind::TimedOut, error)
+        })?;
+        worker
+            .join()
+            .map_err(|_| io::Error::other("AE02 writer panicked"))?;
+        result
+    }
+}
+
+fn write_records(
+    session: SessionId,
+    bytes: NonZeroUsize,
+    events: Receiver<Message<Event>>,
+    frames: [Receiver<Captured>; 2],
+    ready: Receiver<()>,
+    progress: &Mutex<Progress>,
+    notify: &dyn Fn(),
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    split::write_hello(&mut out, session)?;
+    out.flush()?;
+    progress.lock().unwrap().flushed(None, None);
+    notify();
+    let mut encoder = FrameCredits::new(session, bytes);
+    loop {
+        let mut sent = false;
+        // At most one event and one frame per slot in this pass. Event traffic
+        // does not starve ready frames, nor do A's pixels monopolize B's slot.
+        if let Ok(event) = events.try_recv() {
+            split::write_event(&mut out, &event)?;
+            let focus = match event.body {
+                Event::FocusConfirmed(focus) => Some(focus),
+                _ => None,
+            };
+            out.flush()?;
+            progress.lock().unwrap().flushed(None, focus);
+            notify();
+            sent = true;
+        }
+        for lane in &frames {
+            if let Ok(frame) = lane.try_recv() {
+                let key = frame.key;
+                split::write_frame(&mut out, &mut encoder, key, extent(), &frame.pixels)?;
+                out.flush()?;
+                drop(frame);
+                // Only the encoder's local accounting is released here.
+                // The owner's lease still needs the real peer ACK.
+                if !encoder.acknowledge(&msg(session, Command::FrameAck(key.tag))) {
+                    return Err(io::Error::other("AE02 writer lost its encoding credit"));
+                }
+                progress.lock().unwrap().flushed(Some(key), None);
+                notify();
+                sent = true;
+            }
+        }
+        if !sent && ready.recv().is_err() {
+            return Ok(());
+        }
+    }
+}
+
+enum Views {
+    Single { slot: Option<Slot>, engine: Engine },
+    Pair { first: Slot, pair: LocalViewPair },
+}
+
+impl Views {
+    fn engine(&self) -> &Engine {
+        match self {
+            Self::Single { engine, .. } => engine,
+            Self::Pair { pair, .. } => pair.active(),
+        }
+    }
+
+    fn selected(&self) -> Option<Slot> {
+        match self {
+            Self::Single { slot, .. } => *slot,
+            Self::Pair { first, pair } => Some(wire_slot(*first, pair.selected())),
+        }
+    }
+
+    fn select(&mut self, slot: Slot) -> io::Result<()> {
+        if let Self::Pair { first, pair } = self {
+            pair.select(engine_slot(*first, slot))
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> io::Result<[Vec<ServoEvent>; 2]> {
+        let mut events = [Vec::new(), Vec::new()];
+        match self {
+            Self::Single { slot, engine } => {
+                engine.tick();
+                if let Some(slot) = slot {
+                    events[index(*slot)] = engine.events();
+                }
+            }
+            Self::Pair { first, pair } => {
+                let selected = wire_slot(*first, pair.selected());
+                events[index(other(selected))] = pair.tick().map_err(io::Error::other)?;
+                events[index(selected)] = pair.active().events();
+            }
+        }
+        Ok(events)
+    }
+
+    fn pixels(&mut self, slot: Slot) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Single { engine, .. } => Ok(engine.take_frame()),
+            Self::Pair { first, pair } => {
+                let requested = engine_slot(*first, slot);
+                let frame = pair.take_slot_frame(requested).map_err(io::Error::other)?;
+                if let Some(frame) = frame {
+                    if frame.slot != requested
+                        || frame.width != extent().width()
+                        || frame.height != extent().height()
+                    {
+                        return Err(io::Error::other("AE02 slot or fixed extent changed"));
+                    }
+                    Ok(Some(frame.rgba))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn shutdown(self) {
+        match self {
+            Self::Single { engine, .. } => engine.shutdown(),
+            Self::Pair { pair, .. } => pair.shutdown(),
+        }
+    }
+}
+
+fn engine_slot(first: Slot, wire: Slot) -> EngineSlot {
+    if wire == first {
+        EngineSlot::First
+    } else {
+        EngineSlot::Second
+    }
+}
+
+fn wire_slot(first: Slot, engine: EngineSlot) -> Slot {
+    match engine {
+        EngineSlot::First => first,
+        EngineSlot::Second => other(first),
+    }
+}
+
+struct Lease {
+    key: FrameKey,
+    peer_ack: bool,
+    writer_done: bool,
+}
+
+struct Host {
+    session: SessionId,
+    port: NonZeroU16,
+    views: Option<Views>,
+    bound: [Option<View>; 2],
+    generation: [Option<BindingGeneration>; 2],
+    sequence: [u64; 2],
+    request: Option<RequestId>,
+    focused: FocusGate,
+    focus_valid: bool,
+    waiting_focus: Option<Focus>,
+    credits: FrameCredits,
+    leases: [Option<Lease>; 2],
+}
+
+impl Host {
+    fn new(session: SessionId, port: NonZeroU16, engine: Engine, bytes: NonZeroUsize) -> Self {
+        Self {
+            session,
+            port,
+            views: Some(Views::Single { slot: None, engine }),
+            bound: [None; 2],
+            generation: [None; 2],
+            sequence: [0; 2],
+            request: None,
+            focused: FocusGate::new(session),
+            focus_valid: false,
+            waiting_focus: None,
+            credits: FrameCredits::new(session, bytes),
+            leases: [None, None],
+        }
+    }
+
+    fn views(&self) -> &Views {
+        self.views.as_ref().expect("owned Servo")
+    }
+
+    fn views_mut(&mut self) -> &mut Views {
+        self.views.as_mut().expect("owned Servo")
+    }
+
+    fn current(&self, view: View) -> bool {
+        self.bound[index(view.slot)] == Some(view)
+    }
+
+    fn open(&mut self, view: View) -> io::Result<bool> {
+        let i = index(view.slot);
+        if self.bound[i].is_some() || self.generation[i].is_some_and(|prev| prev >= view.generation)
+        {
+            return Ok(false);
+        }
+        let existing = self.views.take().expect("owned Servo");
+        self.views = Some(match existing {
+            Views::Single {
+                slot: None,
+                mut engine,
+            } => {
+                engine.open_local(self.port);
+                engine.focus(false);
+                Views::Single {
+                    slot: Some(view.slot),
+                    engine,
+                }
+            }
+            Views::Single {
+                slot: Some(first),
+                engine,
+            } => {
+                match LocalViewPair::from_active(engine) {
+                    Ok(pair) => Views::Pair { first, pair },
+                    Err((engine, reason)) => {
+                        self.views = Some(Views::Single {
+                            slot: Some(first),
+                            engine: *engine,
+                        });
+                        if matches!(reason, PeerOpenError::RestoreActiveSurface) {
+                            return Err(io::Error::other(
+                                "could not restore the selected local surface",
+                            ));
+                        }
+                        // A's initial local URL may not have been committed yet.
+                        return Ok(false);
+                    }
+                }
+            }
+            already => {
+                self.views = Some(already);
+                return Ok(false);
+            }
+        });
+        self.bound[i] = Some(view);
+        self.generation[i] = Some(view.generation);
+        Ok(true)
+    }
+
+    fn close(&mut self, view: View) -> io::Result<()> {
+        self.clear_focus();
+        let existing = self.views.take().expect("owned Servo");
+        self.views = Some(match existing {
+            Views::Single { mut engine, .. } => {
+                engine.close();
+                Views::Single { slot: None, engine }
+            }
+            Views::Pair { first, mut pair } => {
+                let remaining = other(view.slot);
+                if let Err(error) = pair.select(engine_slot(first, remaining)) {
+                    self.views = Some(Views::Pair { first, pair });
+                    return Err(io::Error::other(error));
+                }
+                let engine = pair.into_active();
+                engine.focus(false);
+                Views::Single {
+                    slot: Some(remaining),
+                    engine,
+                }
+            }
+        });
+        // Do not free its old lease: the peer can still own the pixels.
+        self.bound[index(view.slot)] = None;
+        Ok(())
+    }
+
+    fn clear_focus(&mut self) {
+        self.focus_valid = false;
+        self.views().engine().focus(false);
+    }
+
+    fn change(&mut self, change: Change) -> io::Result<bool> {
+        match change {
+            Change::Open(view) => self.open(view),
+            Change::Close(view) if self.current(view) => {
+                self.close(view)?;
+                Ok(true)
+            }
+            Change::Select(view) if self.current(view) => {
+                self.clear_focus();
+                self.views_mut().select(view.slot)?;
+                // Selection can implicitly focus a Servo view; AE02 input
+                // still requires an explicit confirmed focus generation.
+                self.clear_focus();
+                Ok(true)
+            }
+            Change::SetSplit(split) => {
+                if let Views::Pair { pair, .. } = self.views_mut() {
+                    pair.set_split(split).map_err(io::Error::other)?;
+                    Ok(true)
+                } else {
+                    Ok(!split)
+                }
+            }
+            // Applied is not a layout fence. No new size generation is issued.
+            Change::Close(_) | Change::Select(_) | Change::Resize(..) => Ok(false),
+        }
+    }
+
+    fn focus(&mut self, focus: Focus) -> io::Result<Event> {
+        if !self.focused.request(msg(self.session, focus)) {
+            return Ok(Event::FocusRejected(focus.generation));
+        }
+        self.clear_focus();
+        let event = match focus.target {
+            None => Event::FocusConfirmed(focus),
+            Some(target) if self.current(target) => {
+                self.views_mut().select(target.slot)?;
+                self.views().engine().focus(true);
+                // This was an explicit focus request, not merely a selection.
+                self.focus_valid = true;
+                Event::FocusConfirmed(focus)
+            }
+            Some(_) => Event::FocusRejected(focus.generation),
+        };
+        if let Event::FocusConfirmed(confirmed) = event
+            && let Views::Pair { first, pair } = self.views()
+            && SLOTS.into_iter().any(|slot| {
+                pair.focused(engine_slot(*first, slot))
+                    != confirmed.target.is_some_and(|view| view.slot == slot)
+            })
+        {
+            return Err(io::Error::other(
+                "AE02 could not confirm the requested local focus",
+            ));
+        }
+        assert!(self.focused.reply(&msg(self.session, event.clone())));
+        Ok(event)
+    }
+
+    fn input(&self, input: RoutedInput) {
+        let view = input.surface.view;
+        if !self.focus_valid
+            || self.views().selected() != Some(view.slot)
+            || !self.current(view)
+            || input.surface != surface(view)
+            || !self.focused.permits(self.session, &input)
+        {
+            return;
+        }
+        let active = self.views().engine();
+        match input.input.into_control() {
+            Control::Pointer(tag, x, y, d) => {
+                let action = match tag {
+                    b'D' => Action::Down,
+                    b'U' => Action::Up,
+                    b'W' => Action::Wheel(d.into()),
+                    _ => Action::Move,
+                };
+                active.pointer(x, y, 1., action);
+            }
+            Control::Text(c) => active.text(&c.to_string()),
+            Control::Enter => active.edit_key(true),
+            Control::Backspace => active.edit_key(false),
+            Control::ArrowLeft => active.arrow_left(),
+            Control::ArrowRight => active.arrow_right(),
+            Control::Delete => active.delete_forward(),
+            _ => unreachable!("only WebInput commands reach the host"),
+        }
+    }
+
+    fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
+        let event = match packet.body {
+            Command::Change(request, change) => {
+                if self.request.is_some_and(|previous| previous >= request) {
+                    Event::Rejected(request)
+                } else {
+                    self.request = Some(request);
+                    if self.change(change)? {
+                        Event::Applied(request)
+                    } else {
+                        Event::Rejected(request)
+                    }
+                }
+            }
+            Command::SetFocus(focus) => {
+                let event = self.focus(focus)?;
+                if let Event::FocusConfirmed(focus) = event {
+                    self.waiting_focus = Some(focus);
+                }
+                event
+            }
+            Command::Input(input) => {
+                self.input(input);
+                return Ok(());
+            }
+            Command::FrameAck(tag) => {
+                let slot = index(tag.surface.view.slot);
+                if let Some(lease) = &mut self.leases[slot]
+                    && lease.key
+                        == (FrameKey {
+                            session: packet.session,
+                            tag,
+                        })
+                {
+                    lease.peer_ack = true;
+                    self.try_release(slot);
+                }
+                return Ok(());
+            }
+        };
+        output.event(msg(self.session, event))
+    }
+
+    fn try_release(&mut self, slot: usize) {
+        if let Some(lease) = &self.leases[slot]
+            && lease.peer_ack
+            && lease.writer_done
+        {
+            assert!(
+                self.credits
+                    .acknowledge(&msg(self.session, Command::FrameAck(lease.key.tag)))
+            );
+            self.leases[slot] = None;
+        }
+    }
+
+    fn capture(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
+        let i = index(slot);
+        let Some(view) = self.bound[i] else {
+            return Ok(());
+        };
+        let next = self.sequence[i]
+            .checked_add(1)
+            .and_then(FrameSequence::new)
+            .ok_or_else(|| io::Error::other("AE02 frame sequence exhausted"))?;
+        let key = FrameKey {
+            session: self.session,
+            tag: FrameTag {
+                surface: surface(view),
+                sequence: next,
+            },
+        };
+        if let Err(error) = self.credits.check(key, extent()) {
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        // Never read back a frame to wait in a queue. Servo coalesces its own
+        // ready notification while this slot or the shared budget is busy.
+        let Some(pixels) = self.views_mut().pixels(slot)? else {
+            return Ok(());
+        };
+        if pixels.len() != extent().rgba_bytes() {
+            return Err(io::Error::other("AE02 software frame byte count changed"));
+        }
+        self.credits.reserve(key, extent())?;
+        self.sequence[i] = next.get();
+        self.leases[i] = Some(Lease {
+            key,
+            peer_ack: false,
+            writer_done: false,
+        });
+        output.frame(Captured { key, pixels })
+    }
+
+    fn page_event(&self, view: View, event: ServoEvent) -> io::Result<Option<Message<Event>>> {
+        let (field, text) = match event {
+            ServoEvent::Title(title) => (PageField::Title, title.unwrap_or_default()),
+            ServoEvent::Url(url) => {
+                if url.scheme() != "http"
+                    || url.host_str() != Some("127.0.0.1")
+                    || url.port_or_known_default() != Some(self.port.get())
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return Err(io::Error::other("AE02 received a non-local page URL"));
+                }
+                (PageField::Url, url.to_string())
+            }
+            ServoEvent::Load(load) => (PageField::Load, format!("{load:?}")),
+            ServoEvent::Cursor(cursor) => (PageField::Cursor, format!("{cursor:?}")),
+            ServoEvent::PageZoom(_) => return Ok(None),
+            ServoEvent::Error(_) => {
+                return Err(io::Error::other("Servo reported a local page error"));
+            }
+        };
+        let event = Event::Page(PageEvent::new(view, field, text)?);
+        Ok(Some(msg(self.session, event)))
+    }
+
+    fn serve(&mut self, input: &mut InputPipe, output: &OutputPipe) -> io::Result<()> {
+        loop {
+            let (written, focus) = output.observe()?;
+            for key in written.into_iter().flatten() {
+                let i = index(key.tag.surface.view.slot);
+                if let Some(lease) = &mut self.leases[i]
+                    && lease.key == key
+                {
+                    lease.writer_done = true;
+                    self.try_release(i);
+                }
+            }
+            if self.waiting_focus == focus {
+                self.waiting_focus = None;
+            }
+
+            let mut processed = 0;
+            while self.waiting_focus.is_none() && processed < QUEUE_LIMIT {
+                match input.commands.try_recv() {
+                    Ok(command) => {
+                        processed += 1;
+                        self.command(command, output)?;
+                    }
+                    Err(TryRecvError::Disconnected) => return input.end(),
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+
+            let events = self.views_mut().tick()?;
+            for (slot, events) in SLOTS.into_iter().zip(events) {
+                if let Some(view) = self.bound[index(slot)] {
+                    for event in events {
+                        if let Some(event) = self.page_event(view, event)? {
+                            output.event(event)?;
+                        }
+                    }
+                }
+                self.capture(output, slot)?;
+            }
+
+            let wait = input.wait_limit()?.min(output.wait_limit()?);
+            // A coalesced wake is enough while the command lane has work; do
+            // not wait for a new wake after deliberately yielding a full batch.
+            if processed < QUEUE_LIMIT {
+                self.views().engine().wait(wait);
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        if let Some(views) = self.views.take() {
+            views.shutdown();
+        }
+    }
+}
