@@ -243,15 +243,37 @@ struct PendingResize {
 
 impl PendingResize {
     fn remaining(&self) -> io::Result<Duration> {
-        let remain = self.deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "AE02 resize did not produce a frame",
-            ))
-        } else {
-            Ok(remain)
-        }
+        frame_fence_remaining(self.deadline, "AE02 resize did not produce a frame")
+    }
+}
+
+fn frame_fence_remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
+    let remain = deadline.saturating_duration_since(Instant::now());
+    if remain.is_zero() {
+        Err(io::Error::new(io::ErrorKind::TimedOut, message))
+    } else {
+        Ok(remain)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RevealMark {
+    binding: Binding,
+    visibility: u64,
+}
+
+struct PendingReveal {
+    mark: RevealMark,
+    deadline: Instant,
+    reply: ResizeReply,
+}
+
+impl PendingReveal {
+    fn remaining(&self) -> io::Result<Duration> {
+        frame_fence_remaining(
+            self.deadline,
+            "AE02 re-show did not resolve its frame fence",
+        )
     }
 }
 
@@ -521,11 +543,20 @@ impl Views {
     }
 
     fn paint_pending_screenshot(&self, slot: Slot) -> io::Result<()> {
-        if let Self::Pair { first, pair } = self {
-            pair.paint_pending_slot_screenshot(engine_slot(*first, slot))
-                .map_err(io::Error::other)
-        } else {
-            Err(io::Error::other("AE02 resize lost its local view pair"))
+        match self {
+            Self::Pair { first, pair } => pair
+                .paint_pending_slot_screenshot(engine_slot(*first, slot))
+                .map_err(io::Error::other),
+            // A canceled re-show may still have a Servo request after the
+            // other WebView closes. Only drive it on the surviving exact view.
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot => {
+                engine.paint_pending_screenshot();
+                Ok(())
+            }
+            Self::Single { .. } => Err(io::Error::other("AE02 frame fence lost its local view")),
         }
     }
 
@@ -579,7 +610,7 @@ struct Lease {
     writer_done: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
     surface: Surface,
     extent: Extent,
@@ -597,9 +628,14 @@ struct Host {
     focus_valid: bool,
     waiting_focus: Option<Focus>,
     credits: FrameCredits,
+    frame_bytes: NonZeroUsize,
     leases: [Option<Lease>; 2],
     split: bool,
     resize: Option<PendingResize>,
+    published: [Option<View>; 2],
+    visibility: u64,
+    reveal: Option<RevealMark>,
+    pending_reveal: Option<PendingReveal>,
 }
 
 impl Host {
@@ -616,9 +652,14 @@ impl Host {
             focus_valid: false,
             waiting_focus: None,
             credits: FrameCredits::new(session, bytes),
+            frame_bytes: bytes,
             leases: [None, None],
             split: false,
             resize: None,
+            published: [None; 2],
+            visibility: 0,
+            reveal: None,
+            pending_reveal: None,
         }
     }
 
@@ -718,6 +759,7 @@ impl Host {
         // Do not free its old lease: the peer can still own the pixels.
         self.bound[index(view.slot)] = None;
         self.split = false;
+        self.reveal = None;
         Ok(())
     }
 
@@ -762,6 +804,12 @@ impl Host {
             size,
         };
         self.bound[i] = Some(Binding { surface, extent });
+        if self
+            .reveal
+            .is_some_and(|mark| mark.binding.surface.view.slot == slot)
+        {
+            self.reveal = None;
+        }
         self.resize = Some(PendingResize {
             surface,
             extent,
@@ -794,7 +842,13 @@ impl Host {
             Change::SetSplit(split) => {
                 if let Views::Pair { pair, .. } = self.views_mut() {
                     pair.set_split(split).map_err(io::Error::other)?;
-                    self.split = split;
+                    if self.split != split {
+                        self.split = split;
+                        self.reveal = None;
+                        if split {
+                            self.mark_reveal()?;
+                        }
+                    }
                     Ok(true)
                 } else {
                     Ok(!split)
@@ -804,6 +858,27 @@ impl Host {
             Change::Resize(previous, viewport) => self.resize(previous, viewport),
             Change::Close(_) | Change::Select(_) => Ok(false),
         }
+    }
+
+    fn mark_reveal(&mut self) -> io::Result<()> {
+        let Some(selected) = self.views().selected() else {
+            return Ok(());
+        };
+        let i = index(other(selected));
+        let Some(binding) = self.bound[i] else {
+            return Ok(());
+        };
+        if self.published[i] == Some(binding.surface.view) {
+            self.visibility = self
+                .visibility
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("AE02 visibility identity exhausted"))?;
+            self.reveal = Some(RevealMark {
+                binding,
+                visibility: self.visibility,
+            });
+        }
+        Ok(())
     }
 
     fn focus(&mut self, focus: Focus) -> io::Result<Event> {
@@ -948,12 +1023,20 @@ impl Host {
             peer_ack: false,
             writer_done: false,
         });
-        output.frame(frame)
+        output.frame(frame)?;
+        self.published[i] = Some(key.tag.surface.view);
+        Ok(())
     }
 
     fn capture_resized(&mut self, output: &OutputPipe) -> io::Result<()> {
         let mut resize = self.resize.take().expect("pending resize");
         resize.remaining()?;
+        if self.pending_reveal.is_some() {
+            // Serialize only the asynchronous readback, not ordinary input,
+            // page events or existing frame credits of the other slot.
+            self.resize = Some(resize);
+            return Ok(());
+        }
         if resize.reply.is_none() {
             let key = self.next_key(resize.surface)?;
             let extent = resize.extent;
@@ -991,6 +1074,80 @@ impl Host {
         }
     }
 
+    fn start_reveal(&mut self, output: &OutputPipe, mark: RevealMark) -> io::Result<()> {
+        let Binding { surface, extent } = mark.binding;
+        if !self.split || self.bound[index(surface.view.slot)] != Some(mark.binding) {
+            self.reveal = None;
+            return Ok(());
+        }
+        let key = self.next_key(surface)?;
+        if let Err(error) = self.credits.check(key, extent) {
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        // No visible lease or sequence exists yet. The active readback owns
+        // buffer capacity in pending_reveal until Servo returns or drops it.
+        let reply = ResizeReply::default();
+        if !self
+            .views()
+            .request_ready_screenshot(surface.view.slot, key, extent, Rc::clone(&reply))
+        {
+            return Err(io::Error::other(
+                "AE02 re-show could not request its first frame",
+            ));
+        }
+        self.pending_reveal = Some(PendingReveal {
+            mark,
+            deadline: Instant::now() + RESIZE_LIMIT,
+            reply,
+        });
+        self.progress_reveal(output)
+    }
+
+    fn progress_reveal(&mut self, output: &OutputPipe) -> io::Result<()> {
+        let Some(pending) = self.pending_reveal.take() else {
+            return Ok(());
+        };
+        let binding = pending.mark.binding;
+        let slot = binding.surface.view.slot;
+        let live_view = self.current(binding.surface.view);
+        let visible = live_view && (self.split || self.views().selected() == Some(slot));
+        let current = visible
+            && self.reveal == Some(pending.mark)
+            && self.bound[index(slot)] == Some(binding);
+
+        let reply_empty = pending.reply.borrow().is_none();
+        if visible && reply_empty {
+            // If a visibility change canceled this fence, finish driving it
+            // only while its exact WebView is still visible. Never paint a
+            // hidden or replacement WebView to clean up an old request.
+            self.views().paint_pending_screenshot(slot)?;
+        }
+        let completed = pending.reply.borrow_mut().take();
+        if let Some(frame) = completed {
+            if current {
+                let frame = frame?;
+                self.credits.reserve(frame.key, frame.extent)?;
+                self.publish(output, frame)?;
+                self.reveal = None;
+            }
+        } else if Rc::strong_count(&pending.reply) == 1 {
+            // Servo dropped its callback, for example on closing its view.
+            if current {
+                return Err(io::Error::other(
+                    "AE02 re-show lost its first frame request",
+                ));
+            }
+        } else {
+            pending.remaining()?;
+            self.pending_reveal = Some(pending);
+        }
+        Ok(())
+    }
+
     fn capture(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
         if self
             .resize
@@ -999,9 +1156,29 @@ impl Host {
         {
             return self.capture_resized(output);
         }
+        if let Some(mark) = self
+            .reveal
+            .filter(|mark| mark.binding.surface.view.slot == slot)
+        {
+            if self.pending_reveal.is_none() && self.resize.is_none() {
+                return self.start_reveal(output, mark);
+            }
+            return Ok(());
+        }
         let Some(Binding { surface, extent }) = self.bound[index(slot)] else {
             return Ok(());
         };
+        if let Some(pending) = &self.pending_reveal
+            && (pending.mark.binding.surface.view.slot == slot
+                || self.credits.in_flight_bytes()
+                    + pending.mark.binding.extent.rgba_bytes()
+                    + extent.rgba_bytes()
+                    > self.frame_bytes.get())
+        {
+            // Even a canceled unpublished image occupies this slot and part
+            // of the same byte budget until its callback is settled.
+            return Ok(());
+        }
         let key = self.next_key(surface)?;
         if let Err(error) = self.credits.check(key, extent) {
             return if error.kind() == io::ErrorKind::WouldBlock {
@@ -1083,6 +1260,7 @@ impl Host {
             }
 
             let events = self.views_mut().tick()?;
+            self.progress_reveal(output)?;
             for (slot, events) in SLOTS.into_iter().zip(events) {
                 if let Some(binding) = self.bound[index(slot)] {
                     for event in events {
@@ -1097,6 +1275,9 @@ impl Host {
             let mut wait = input.wait_limit()?.min(output.wait_limit()?);
             if let Some(resize) = &self.resize {
                 wait = wait.min(resize.remaining()?);
+            }
+            if let Some(reveal) = &self.pending_reveal {
+                wait = wait.min(reveal.remaining()?);
             }
             // A coalesced wake is enough while the command lane has work; do
             // not wait for a new wake after deliberately yielding a full batch.

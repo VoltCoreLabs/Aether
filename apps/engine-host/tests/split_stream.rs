@@ -654,5 +654,6 @@ mod split {
         });
     }
 
+    mod peer_reshow;
     mod peer_resize;
 }
