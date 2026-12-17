@@ -583,7 +583,10 @@ jobs:
             evidence=$(cygpath -u "$evidence")
             py=python
           else
-            sudo apt-get install -y --no-install-recommends xdotool
+            # The stock history step already installed the own-window tools.
+            command -v xdotool
+            command -v import
+            command -v xvfb-run
           fi
           cargo build --locked -p aether --features native-ui --example ae02_split_gpui_smoke \
             --message-format=json-render-diagnostics \
@@ -675,53 +678,175 @@ jobs:
                   print(f"Aether AE02 staged {source.name} sha256={expected}")
               return stage / host.name
 
-          with tempfile.TemporaryDirectory(prefix="aether-ae02-", dir=temp) as stage:
-              if windows:
-                  host = stage_windows(host, Path(stage), host_data)
+          from importlib.util import module_from_spec, spec_from_file_location
+          import sys
 
-              command = [str(smoke), "--check", str(host)]
-              if not windows:
-                  # A bare Xvfb has no window manager to honor _NET_ACTIVE_WINDOW.
-                  # Focus only this process's sole matching window, never inject
-                  # external click/scroll events or fall back to another window.
-                  focus_once = """
-          "$@" &
-          owned=$!
-          cleanup() {
-            if jobs -pr | grep -Fxq "$owned"; then kill "$owned" 2>/dev/null || true; fi
-            wait "$owned" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          if ! id=$(timeout 15s xdotool search --sync --all --onlyvisible --pid "$owned"); then
-            if jobs -pr | grep -Fxq "$owned"; then
-              echo 'AE02 Xvfb: own process still alive, no mapped PID window'
-            else
-              status=0
-              wait "$owned" || status=$?
-              printf 'AE02 Xvfb: own process exited before a mapped PID window (exit=%s)\n' "$status"
-            fi
-            exit 1
-          fi
-          [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo 'AE02 Xvfb: mapped PID window was absent or ambiguous'; exit 1; }
-          # search --name reads legacy WM_NAME as STRING. getwindowname
-          # prefers _NET_WM_NAME, where GPUI publishes the UTF-8 title.
-          title=$(timeout 3s xdotool getwindowname "$id") &&
-            [[ "$title" == 'Aether • AE02 local split' ]] ||
-            { echo 'AE02 Xvfb: mapped PID window did not have the exact UTF-8 title'; exit 1; }
-          test "$(timeout 3s xdotool getwindowpid "$id")" = "$owned" &&
-            timeout 5s xdotool windowfocus --sync "$id" &&
-            test "$(timeout 3s xdotool getwindowfocus -f)" = "$id" &&
-            test "$(timeout 3s xdotool getwindowpid "$id")" = "$owned" ||
-            { echo 'AE02 Xvfb: could not confirm focus on the mapped PID window'; exit 1; }
-          echo 'AE02 Xvfb: one owned mapped window, exact title and focus confirmed'
-          wait "$owned"
-          """
-                  command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
-                                 "timeout", "--kill-after=3s", "64s", "bash", "-euo", "pipefail",
-                                 "-c", focus_once, "aether-ae02"]
-              result = subprocess.run(command, timeout=75, text=True, encoding="utf-8",
+          helper_path = root / "scripts/dev/owned-x11-smoke.py"
+          helper_spec = spec_from_file_location("aether_owned_window", helper_path)
+          helper = module_from_spec(helper_spec)
+          helper_spec.loader.exec_module(helper)
+
+          output = temp / "aether-owned-ae02-split"
+          if output.exists() or output.is_symlink():
+              raise SystemExit("The split proof output must be new")
+          if not windows:
+              expected = (root / "target/debug/examples/ae02_split_gpui_smoke",
+                          root / "apps/engine-host/target/debug/aether-engine-host")
+              if (smoke, host) != expected:
+                  raise SystemExit("Unexpected paths for the exact Linux split Cargo products")
+              env = dict(os.environ, AETHER_AE02_EXAMPLE_SHA256=digest(smoke),
+                         AETHER_AE02_HOST_SHA256=digest(host))
+              command = [sys.executable, "-X", "utf8", "-u", str(helper_path), "--split-preview"]
+              result = subprocess.run(command, env=env, timeout=82, text=True, encoding="utf-8",
                                       errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               print(result.stdout, end="")
               if result.returncode or result.stdout.splitlines().count("Aether AE02 GPUI check passed") != 1:
-                  raise SystemExit("The native-window AE02 GPUI-dispatch check did not pass")
+                  raise SystemExit("The native-window AE02 GPUI-dispatch and owned Linux PNG check did not pass")
+          else:
+              # Reuse the exact WGC example built by the earlier stock sidebar step.
+              capturer = root / "target/debug/examples/owned_windows_sidebar_capture.exe"
+              if capturer.resolve(strict=True) != capturer or not capturer.is_file() or capturer.stat().st_size == 0:
+                  raise SystemExit("Missing the checked Windows own-window WGC binary")
+              launcher = r"""
+          $ErrorActionPreference = 'Stop'
+          function Start-Ae02Process([string]$binary, [string[]]$arguments) {
+              $start = [Diagnostics.ProcessStartInfo]::new()
+              $start.FileName = $binary
+              $start.UseShellExecute = $false
+              $start.RedirectStandardOutput = $true
+              $start.RedirectStandardError = $true
+              $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+              $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+              foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+              return [Diagnostics.Process]::Start($start)
+          }
+          function Read-Ae02Log([Diagnostics.Process]$process) {
+              return @{ Out=$process.StandardOutput.ReadToEndAsync(); Err=$process.StandardError.ReadToEndAsync() }
+          }
+          function Write-Ae02Log($log) {
+              if (!$log.Out.Wait(2000) -or !$log.Err.Wait(2000)) { throw 'Owned AE02 log did not drain' }
+              if ($log.Out.Result.Length -gt 131072 -or $log.Err.Result.Length -gt 131072) {
+                  throw 'Owned AE02 log exceeded its expected bound'
+              }
+              [Console]::Write($log.Out.Result)
+              [Console]::Error.Write($log.Err.Result)
+          }
+          $directory = $env:AETHER_AE02_CAPTURE_DIR
+          $receipt = Join-Path $directory split.receipt
+          $png = Join-Path $directory ae02-final-split.png
+          $hwnd = [IntPtr]::Zero
+          $capture = $null
+          $captureLog = $null
+          $demoLog = $null
+          $demo = Start-Ae02Process $env:AETHER_AE02_EXAMPLE @('--check', $env:AETHER_AE02_HOST)
+          try {
+              $demoLog = Read-Ae02Log $demo
+              try {
+                  $null = $demo.Handle
+                  $deadline = [Diagnostics.Stopwatch]::StartNew()
+                  while (!(Test-Path -LiteralPath $receipt)) {
+                      if ($demo.WaitForExit(80)) { throw 'Owned AE02 demo exited before its final receipt' }
+                      if ($deadline.Elapsed.TotalSeconds -ge 49) { throw 'Owned AE02 final layout receipt deadline' }
+                  }
+                  $demo.Refresh()
+                  $hwnd = $demo.MainWindowHandle
+                  if ($demo.HasExited -or $hwnd -eq [IntPtr]::Zero) {
+                      throw 'No mapped owned HWND for the checked AE02 demo'
+                  }
+                  $handle = $hwnd.ToInt64().ToString('x')
+                  $targetId = $demo.Id
+                  $capture = Start-Ae02Process $env:AETHER_AE02_WGC @('--split-preview', "$targetId", $handle)
+                  $captureLog = Read-Ae02Log $capture
+                  $null = $capture.Handle
+                  $deadline.Restart()
+                  while (!$capture.WaitForExit(100)) {
+                      if ($demo.HasExited -or $deadline.Elapsed.TotalSeconds -ge 14) {
+                          throw 'Owned AE02 WGC window exited or readback deadline; see worker phase'
+                      }
+                  }
+                  if ($capture.ExitCode -ne 0) { throw "Owned AE02 WGC BLOCKED: worker exit=$($capture.ExitCode)" }
+                  $demo.Refresh()
+                  if ($demo.HasExited -or $demo.MainWindowHandle -ne $hwnd) {
+                      throw 'Owned AE02 HWND changed after WGC readback'
+                  }
+                  $file = Get-Item -LiteralPath $png
+                  if ($file.Length -lt 45 -or $file.Length -gt 8388608 -or
+                      ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                      throw 'Invalid bounded owned AE02 WGC PNG'
+                  }
+                  $bytes = [IO.File]::ReadAllBytes($png)
+                  if ([Convert]::ToHexString($bytes, 0, 16) -cne '89504E470D0A1A0A0000000D49484452' -or
+                      [Convert]::ToHexString($bytes, $bytes.Length - 12, 12) -cne '0000000049454E44AE426082') {
+                      throw 'Incomplete owned AE02 WGC PNG'
+                  }
+                  [IO.File]::WriteAllText((Join-Path $directory split.owner), "$targetId $handle" + [char]10,
+                                          [Text.Encoding]::ASCII)
+                  $pending = Join-Path $directory split.ack.pending
+                  [IO.File]::WriteAllText($pending, ('captured' + [char]10), [Text.Encoding]::ASCII)
+                  Move-Item -LiteralPath $pending -Destination (Join-Path $directory split.ack)
+                  if (!$demo.WaitForExit(12000) -or $demo.ExitCode -ne 0) {
+                      throw 'Owned AE02 demo did not complete its proved Stop/EOF after capture'
+                  }
+              } finally {
+                  if ($null -ne $capture) {
+                      if (!$capture.HasExited) { $capture.Kill(); $null = $capture.WaitForExit(5000) }
+                      try {
+                          if (!$capture.HasExited) { throw 'Owned AE02 WGC worker did not exit' }
+                          if ($null -ne $captureLog) { Write-Ae02Log $captureLog }
+                      } finally { $capture.Dispose() }
+                  }
+              }
+          } finally {
+              if (!$demo.HasExited) {
+                  $demo.Refresh()
+                  if ($hwnd -ne [IntPtr]::Zero -and $demo.MainWindowHandle -eq $hwnd -and $demo.CloseMainWindow()) {
+                      $null = $demo.WaitForExit(3000)
+                  }
+                  if (!$demo.HasExited) { $demo.Kill(); $null = $demo.WaitForExit(5000) }
+                  if (!$demo.HasExited) { throw 'Owned AE02 demo did not exit' }
+              }
+              try {
+                  if ($null -ne $demoLog) { Write-Ae02Log $demoLog }
+              } finally { $demo.Dispose() }
+          }
+          """
+              with tempfile.TemporaryDirectory(prefix="aether-ae02-", dir=temp) as stage:
+                  stage = Path(stage)
+                  host = stage_windows(host, stage, host_data)
+                  script = stage / "own-split-window.ps1"
+                  script.write_text(launcher, encoding="utf-8")
+                  env = dict(os.environ, AETHER_AE02_CAPTURE_DIR=str(stage), AETHER_AE02_EXAMPLE=str(smoke),
+                             AETHER_AE02_HOST=str(host), AETHER_AE02_WGC=str(capturer))
+                  result = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                          env=env, timeout=82, text=True, encoding="utf-8", errors="replace",
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                  print(result.stdout, end="")
+                  if result.returncode or result.stdout.splitlines().count("Aether AE02 GPUI check passed") != 1:
+                      raise SystemExit("The native-window AE02 GPUI-dispatch and owned Windows PNG check did not pass")
+                  import re
+                  owner = (stage / "split.owner").read_bytes()
+                  pair = re.fullmatch(rb"([1-9][0-9]{0,9}) ([a-f0-9]{1,16})\n", owner)
+                  if pair is None:
+                      raise SystemExit("Missing owned AE02 Windows PID/HWND association")
+                  pid, hwnd = int(pair[1]), pair[2].decode("ascii")
+                  receipt = helper.split_receipt(stage / "split.receipt", pid)
+                  png = stage / "ae02-final-split.png"
+                  hashes = dict(example_sha256=digest(smoke), host_sha256=digest(host),
+                                wgc_sha256=digest(capturer),
+                                libegl_sha256=digest(stage / "libEGL.dll"),
+                                libglesv2_sha256=digest(stage / "libGLESv2.dll"))
+                  helper.publish_split(png, output, pr_head, checkout, receipt, hashes,
+                                       "Windows.Graphics.Capture CreateForWindow, hardware D3D11 only",
+                                       dict(owned_pid=pid, owned_hwnd_hex=hwnd), "x86_64-pc-windows-msvc",
+                                       helper.png_extent(png))
+                  print("Aether: captured the full owned AE02 final split window (Windows WGC)")
           PY
+      - name: Upload the owned AE02 final split capture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-ae02-split-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-ae02-split/ae02-final-split.png
+            ${{ runner.temp }}/aether-owned-ae02-split/evidence.json
+          retention-days: 7
+          if-no-files-found: error

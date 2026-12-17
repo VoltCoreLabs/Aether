@@ -362,26 +362,179 @@ def run_sidebar(directory, output, pr_head, checkout):
     print("Aether: captured the full owned stock sidebar and Start window (Linux Xvfb)")
 
 
+def split_receipt(path, pid):
+    if path.is_symlink() or not path.is_file() or not 1 <= path.stat().st_size <= 4096:
+        raise RuntimeError("invalid owned split receipt file")
+    raw = path.read_bytes()
+    if len(raw) > 4096 or not raw.endswith(b"\n"):
+        raise RuntimeError("invalid owned split receipt size")
+    try:
+        header, state, a, b, delta = raw.decode("ascii").splitlines()
+    except ValueError as error:
+        raise RuntimeError("invalid owned split receipt fields") from error
+    marker = re.fullmatch(r"ae02-final-v1 ([1-9][0-9]*) ([0-9]{3}) ([0-9]{3}) ([0-9a-f]{6})", header)
+    if (marker is None or int(marker[1]) != pid
+            or state != "A=/about B=/ focus=B scroll=B unchanged=A"):
+        raise RuntimeError("owned split receipt does not identify the verified final state")
+    w, h = map(int, marker.group(2, 3))
+    if not (700 <= w <= 780 and 270 <= h <= 350):
+        raise RuntimeError("owned split receipt canvas is outside the fixed demo")
+    panes, grids = [], []
+    for label, line in zip(("A", "B"), (a, b)):
+        match = re.fullmatch(r"([AB]) ([0-9]{1,3}) ([0-9]{1,3}) ([1-9][0-9]{0,19}) "
+                             r"((?:[0-9a-f]{6}|------){220})", line)
+        if match is None or match[1] != label:
+            raise RuntimeError("invalid owned split pane receipt")
+        x, y, sequence = map(int, match.group(2, 3, 4))
+        if x < 8 or y < 8 or x + 328 >= w or y + 188 >= h:
+            raise RuntimeError("owned split pane geometry is outside its canvas")
+        grid = [None if token == "------" else bytes.fromhex(token)
+                for token in re.findall(r".{6}", match[5])]
+        if sum(sample is not None for sample in grid) < 100:
+            raise RuntimeError("insufficient owned split pane landmarks")
+        panes.append(dict(slot=label, x=x, y=y, width=320, height=180, sequence=sequence,
+                          path="/about" if label == "A" else "/"))
+        grids.append(grid)
+    if panes[0]["x"] + 320 >= panes[1]["x"] or panes[0]["y"] != panes[1]["y"]:
+        raise RuntimeError("owned split pane geometry overlaps")
+    if not re.fullmatch(r"B(?: [0-9]{1,3}){8,20}", delta):
+        raise RuntimeError("invalid owned split B scroll witnesses")
+    witnesses = list(map(int, delta.split()[1:]))
+    if (len(set(witnesses)) != len(witnesses)
+            or any(i >= 220 or grids[1][i] is None for i in witnesses)):
+        raise RuntimeError("owned split B scroll witnesses are outside the accepted image")
+    return (w, h), bytes.fromhex(marker[4]), panes, grids, witnesses
+
+
+def split_pixels(png, receipt, timeout):
+    width, height, rgb = window_pixels(png, timeout)
+    canvas, chrome, panes, grids, witnesses = receipt
+    if (width, height) != canvas:
+        return "full-X11-window-extent-differs-from-current-canvas"
+
+    def matches(x, y, expected):
+        offset = (y * width + x) * 3
+        return all(abs(a - b) <= 6 for a, b in zip(rgb[offset:offset + 3], expected))
+
+    if not all(matches(x, y, chrome) for x in (6, width - 7) for y in (6, height - 7)):
+        return "split-canvas-corners-not-present"
+    for pane, grid in zip(panes, grids):
+        present = {i: matches(pane["x"] + 8 + (i % 20) * 16,
+                              pane["y"] + 8 + (i // 20) * 16, expected)
+                   for i, expected in enumerate(grid) if expected is not None}
+        if sum(present.values()) * 100 < len(present) * 96:
+            return f"pane-{pane['slot']}-does-not-match-current-image"
+        if pane["slot"] == "B" and sum(present[i] for i in witnesses) < max(8, (3 * len(witnesses) + 3) // 4):
+            return "pane-B-does-not-match-the-scrolled-state"
+    return None
+
+
+def run_split(directory, output, pr_head, checkout):
+    private_display(directory)
+    root = Path.cwd().resolve()
+    app = exact_product(root / "target/debug/examples/ae02_split_gpui_smoke")
+    host = exact_product(root / "apps/engine-host/target/debug/aether-engine-host")
+    hashes = {"example_sha256": digest(app), "host_sha256": digest(host)}
+    if (hashes["example_sha256"] != os.environ["AETHER_AE02_EXAMPLE_SHA256"]
+            or hashes["host_sha256"] != os.environ["AETHER_AE02_HOST_SHA256"]):
+        raise RuntimeError("exact split Cargo products differ from the checked digests")
+    env = dict(os.environ, AETHER_AE02_CAPTURE_DIR=str(directory), GPUI_X11_SCALE_FACTOR="1")
+    child = sp.Popen([str(app), "--check", str(host)], env=env)
+    try:
+        title = "Aether • AE02 local split"
+        began = time.monotonic()
+        xid = wait_owned(child, lambda: owned_window(child.pid, title),
+                          "a single mapped PID window", began + 15, "split")
+        sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=5, check=True)
+        if (sp.check_output(["xdotool", "getwindowfocus", "-f"], text=True, timeout=3).strip() != xid
+                or owned_window(child.pid, title) != xid):
+            raise RuntimeError("could not confirm focus on mapped own split XID")
+        print("AE02 Xvfb: one owned mapped window, exact title and focus confirmed", flush=True)
+
+        marker = directory / "split.receipt"
+        receipt = wait_owned(child, lambda: split_receipt(marker, child.pid)
+                             if marker.exists() or marker.is_symlink() else None,
+                             "the confirmed ScrollB receipt", began + 49, "split")
+        deadline = time.monotonic() + 13
+        png = directory / "ae02-final-split.png"
+        last_problem = "no-full-split-frame"
+
+        def budget():
+            return max(.001, min(3, deadline - time.monotonic()))
+
+        def observe():
+            nonlocal last_problem
+            if owned_window(child.pid, title, budget) != xid:
+                raise RuntimeError("owned split XID changed before the capture")
+            sp.run(["import", "-quiet", "-window", xid, str(png)], check=True, timeout=budget())
+            if child.poll() is not None or owned_window(child.pid, title, budget) != xid:
+                raise RuntimeError("owned split XID changed during the capture")
+            problem = split_pixels(png, receipt, budget())
+            if problem is not None:
+                last_problem = problem
+                return None
+            return png_extent(png)
+
+        try:
+            width, height = wait_owned(child, observe, "matching full A/B window pixels",
+                                       deadline, "split")
+        except RuntimeError:
+            print(f"Aether: last owned split X11 capture observation: {last_problem}", file=sys.stderr)
+            raise
+        if child.poll() is not None or owned_window(child.pid, title, budget) != xid:
+            raise RuntimeError("owned split XID changed before acknowledgement")
+        pending_ack = directory / "split.ack.pending"
+        with pending_ack.open("xb") as ack:
+            ack.write(b"captured\n")
+        pending_ack.replace(directory / "split.ack")
+        if child.wait(timeout=12):
+            raise RuntimeError("owned split example did not complete its proved Stop/EOF")
+    finally:
+        stop_owned(child)
+
+    publish_split(png, output, pr_head, checkout, receipt, hashes,
+                  "owned X11 window only", {"owned_pid": child.pid, "owned_xid": xid},
+                  "x86_64-unknown-linux-gnu", (width, height))
+    print("Aether: captured the full owned AE02 final split window (Linux Xvfb)")
+
+
+def publish_split(png, output, pr_head, checkout, receipt, hashes, source, owner, host, extent):
+    width, height = extent
+    if png.name != "ae02-final-split.png" or png_extent(png) != extent:
+        raise RuntimeError("published split PNG differs from the verified full-window extent")
+    metadata = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture=source,
+                    run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                    job=os.environ["GITHUB_JOB"], host=host, width=width, height=height, scale=1,
+                    canvas_width=receipt[0][0], canvas_height=receipt[0][1],
+                    panes=receipt[2], confirmed_focus="B", scrolled="B", unchanged="A",
+                    validation="full canvas and landmarks of both current panes, with B scroll witnesses",
+                    images={png.name: digest(png)}, **owner, **hashes)
+    output.mkdir(mode=0o700)
+    shutil.copyfile(png, output / png.name)
+    (output / "evidence.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+
 def main(argv):
     sidebar = argv == ["--sidebar-preview"]
-    if len(argv) == 5 and argv[0] in ("--inside", "--sidebar-inside"):
+    split = argv == ["--split-preview"]
+    if len(argv) == 5 and argv[0] in ("--inside", "--sidebar-inside", "--split-inside"):
         mode, directory, output, pr_head, checkout = argv
-        run = run_sidebar if mode == "--sidebar-inside" else run_owned
+        run = {"--sidebar-inside": run_sidebar, "--split-inside": run_split, "--inside": run_owned}[mode]
         run(Path(directory), Path(output), pr_head, checkout)
         return
-    if ((argv and not sidebar) or os.environ.get("GITHUB_ACTIONS") != "true"
+    if ((argv and not (sidebar or split)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     output = (Path.cwd().resolve() / "target/servo-evidence/sidebar-preview"
-              if sidebar else runner_temp / "aether-history-screens")
+              if sidebar else runner_temp / ("aether-owned-ae02-split" if split else "aether-history-screens"))
     if output.exists() or output.is_symlink():
         raise RuntimeError("capture destination must not already exist")
     checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     if not re.fullmatch(r"[a-f0-9]{40}", checkout) or not re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head):
         raise RuntimeError("invalid stock window checkout provenance")
-    profile = "sidebar" if sidebar else "history"
+    profile = "sidebar" if sidebar else "split" if split else "history"
     with tempfile.TemporaryDirectory(prefix=f"aether-stock-{profile}-", dir=runner_temp) as temp:
         directory = Path(temp)
         for name in ("home", "runtime", "cache", "config", "data"):
@@ -399,9 +552,14 @@ def main(argv):
             "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={directory}/no-system",
             "AETHER_GPU": "0", "LIBGL_ALWAYS_SOFTWARE": "1", "AETHER_OWN_X11_TOKEN": token,
         }
-        sp.run(["timeout", "--kill-after=4s", "65s", "xvfb-run", "-a", "-f", str(auth), "-s",
+        if split:
+            for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+                         "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
+                env[name] = os.environ[name]
+        inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside"}[profile]
+        sp.run(["timeout", "--kill-after=4s", "78s" if split else "65s", "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
-                "--sidebar-inside" if sidebar else "--inside",
+                inner,
                 str(directory), str(output), pr_head, checkout], env=env, check=True)
 
 
@@ -410,7 +568,8 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except (OSError, RuntimeError, KeyError, sp.SubprocessError) as error:
         # Never publish an unverified image; this step must not look green.
-        profile = "sidebar" if any(arg.startswith("--sidebar-") for arg in sys.argv[1:2]) else "history"
+        profile = ("split" if any(arg.startswith("--split-") for arg in sys.argv[1:2]) else
+                   "sidebar" if any(arg.startswith("--sidebar-") for arg in sys.argv[1:2]) else "history")
         print(f"Aether: owned {profile} screenshots NOT RUN or not verified ({type(error).__name__})",
               file=sys.stderr)
         if isinstance(error, RuntimeError):

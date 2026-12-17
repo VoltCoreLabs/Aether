@@ -1,5 +1,7 @@
 //! Manual native diagnostic for two simultaneous AE02 local surfaces.
 //! It does not initialize the production browser, UA navigation or profiles.
+#[path = "ae02_split_gpui_smoke/capture.rs"]
+mod capture;
 #[path = "ae02_split_gpui_smoke/transport.rs"]
 mod transport;
 
@@ -862,6 +864,7 @@ enum CheckStage {
     },
     About,
     FocusB,
+    Capture,
     ScrollB {
         a_pixels: u64,
         b_pixels: u64,
@@ -879,6 +882,7 @@ impl CheckStage {
             Self::About => "About",
             Self::FocusB => "FocusB",
             Self::ScrollB { .. } => "ScrollB",
+            Self::Capture => "Capture",
             Self::Eof => "Eof",
         }
     }
@@ -894,6 +898,7 @@ struct Check {
     deadline: Instant,
     stage: CheckStage,
     passed: Rc<Cell<bool>>,
+    capture: Option<capture::Capture>,
 }
 
 impl Check {
@@ -922,7 +927,7 @@ impl Check {
             window.remove_window();
             return;
         }
-        if Instant::now() >= self.deadline {
+        if !matches!(self.stage, CheckStage::Capture) && Instant::now() >= self.deadline {
             eprintln!(
                 "AE02 GPUI check timed out at {}: {}",
                 self.stage.label(),
@@ -1026,6 +1031,9 @@ impl Check {
                     match self.stage {
                         CheckStage::FocusB if a.about && !b.about => {
                             if let Some(scroll) = within(Slot::B, 75, 125) {
+                                if let Some(capture) = self.capture.as_mut() {
+                                    capture.before_scroll(page);
+                                }
                                 self.stage = CheckStage::ScrollB {
                                     a_pixels: a.signature,
                                     b_pixels: b.signature,
@@ -1052,12 +1060,31 @@ impl Check {
                                 println!(
                                     "Aether AE02 GPUI check: B scrolled after its focus receipt; A's /about frame stayed unchanged"
                                 );
-                                self.stage = CheckStage::Eof;
-                                return Ok(Some(CheckAction::Click(stop.center())));
+                                if let Some(capture) = self.capture.as_mut() {
+                                    capture.publish(page, window)?;
+                                    self.stage = CheckStage::Capture;
+                                } else {
+                                    self.stage = CheckStage::Eof;
+                                    return Ok(Some(CheckAction::Click(stop.center())));
+                                }
                             }
                         }
                         _ => {}
                     }
+                }
+            }
+            CheckStage::Capture => {
+                let capture = self.capture.as_ref().expect("armed AE02 capture");
+                if let Some(elapsed) = capture.acknowledged(page, window)? {
+                    let stop = page
+                        .hits
+                        .stop
+                        .get()
+                        .ok_or_else(|| bad("missing AE02 stop control after capture"))?;
+                    // The original behavior deadline excludes only the bounded evidence wait.
+                    self.deadline += elapsed;
+                    self.stage = CheckStage::Eof;
+                    return Ok(Some(CheckAction::Click(stop.center())));
                 }
             }
             _ => {}
@@ -1113,6 +1140,7 @@ fn dispatch(window: &mut Window, cx: &mut App, action: CheckAction) {
 
 fn main() -> io::Result<()> {
     let (mode, path) = options(std::env::args_os().skip(1))?;
+    let evidence = capture::Capture::from_ci(mode)?;
     let checked = Rc::new(Cell::new(false));
     let Transport {
         client,
@@ -1180,6 +1208,7 @@ fn main() -> io::Result<()> {
                     deadline: Instant::now() + CHECK_LIMIT,
                     stage: CheckStage::Pair,
                     passed: app_checked,
+                    capture: evidence,
                 }
                 .schedule(window);
             }
@@ -1313,13 +1342,19 @@ mod tests {
         let mut pixels = start.repeat(WIDTH as usize * HEIGHT as usize);
         let empty = FrameEvidence::sample(&pixels);
         assert!(empty.painted && !empty.about && empty.link.is_none());
-        for pixel in pixels[100 * stride + 40 * 4..100 * stride + 80 * 4].chunks_exact_mut(4) {
+        for pixel in pixels[100 * stride + 40 * 4..100 * stride + 80 * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
             pixel.copy_from_slice(&[105, 74, 176, 255]);
         }
         let start_link = FrameEvidence::sample(&pixels);
         assert_eq!(start_link.link, Some((59, 95)));
         assert_ne!(start_link.signature, empty.signature);
-        for pixel in pixels[32 * stride + 40 * 4..32 * stride + 64 * 4].chunks_exact_mut(4) {
+        for pixel in pixels[32 * stride + 40 * 4..32 * stride + 64 * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
             pixel.copy_from_slice(&[232, 225, 250, 255]);
         }
         let about = FrameEvidence::sample(&pixels);
