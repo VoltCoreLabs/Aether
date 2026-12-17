@@ -174,6 +174,38 @@ impl Engine {
         true
     }
 
+    /// Physical backing extent recorded by this software view.
+    #[cfg(feature = "local-views")]
+    pub fn configured_extent(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The callback owns the actual screenshot that Servo captures after its
+    /// display-list and paint readiness checks. A repaint request by itself
+    /// does not establish that the current CSS layout reflects a resize.
+    #[cfg(feature = "local-views")]
+    pub fn request_ready_screenshot(
+        &self,
+        reply: impl FnOnce(Option<servo::RgbaImage>) + 'static,
+    ) -> bool {
+        let Some(view) = self.visible_view() else {
+            return false;
+        };
+        view.take_screenshot(None, |result| reply(result.ok()));
+        true
+    }
+
+    /// Pump pending screenshot paint without making a second RGBA copy.
+    #[cfg(feature = "local-views")]
+    pub fn paint_pending_screenshot(&self) {
+        if let Some(view) = self.visible_view()
+            && self.probe.frame.get() == FrameState::Ready
+        {
+            self.probe.frame.set(FrameState::Consumed);
+            view.paint();
+        }
+    }
+
     /// Dimensions of the current document's decoded icon, without copying pixel data.
     pub fn favicon_size(&self) -> Option<(u32, u32)> {
         self.view

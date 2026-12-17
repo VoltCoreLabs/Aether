@@ -338,6 +338,165 @@ mod split {
     }
 
     #[test]
+    fn actual_split_host_resizes_only_selected_surface_after_its_ack() {
+        const RESIZED: (u32, u32) = (640, 90);
+        run_host(&["--stream", "--split-v2"], |input, output| {
+            let mut pipe = Pipe::open(input, output);
+            let a = surface(Slot::A);
+            let b = surface(Slot::B);
+            let request = |n| RequestId::new(n).unwrap();
+            pipe.send(Command::Change(request(1), Change::Open(a.view)));
+            loop {
+                match pipe.next() {
+                    HostPacket::Event(event) => {
+                        if let Event::Page(page) = event.body
+                            && page.view == a.view
+                            && page.field == PageField::Url
+                            && is_start(page.text())
+                        {
+                            break;
+                        }
+                    }
+                    HostPacket::Frame(frame) => pipe.ack(frame),
+                }
+            }
+            pipe.send(Command::Change(request(2), Change::Open(b.view)));
+            pipe.until_event(Event::Applied(request(2)));
+            pipe.send(Command::Change(request(3), Change::SetSplit(true)));
+            let mut old = [None, None];
+            let mut split = false;
+            while !split || old.iter().any(Option::is_none) {
+                match pipe.next() {
+                    HostPacket::Event(event) => split |= event.body == Event::Applied(request(3)),
+                    HostPacket::Frame(frame) => {
+                        let route = frame.key().tag.surface;
+                        let i = usize::from(route.view.slot == Slot::B);
+                        assert_eq!(route, [a, b][i]);
+                        assert_eq!((frame.extent().width(), frame.extent().height()), FIXED);
+                        if painted(&frame) {
+                            assert!(old[i].replace(frame).is_none());
+                        } else {
+                            pipe.ack(frame);
+                        }
+                    }
+                }
+            }
+
+            let resized = Viewport::new(Extent::new(RESIZED.0, RESIZED.1).unwrap(), 1.).unwrap();
+            pipe.send(Command::Change(request(4), Change::Resize(a, resized)));
+            // Applied alone is not a frame, and the old slot lease still owns A.
+            pipe.expect_event_with_credits_held(Event::Applied(request(4)));
+            let previous = old[0].take().unwrap();
+            let previous_seq = previous.key().tag.sequence;
+            pipe.ack(previous);
+            let actual_a = next_frame(&mut pipe);
+            assert_eq!(actual_a.key().tag.surface.view, a.view);
+            assert_eq!(
+                actual_a.key().tag.surface.size,
+                SizeGeneration::new(2).unwrap()
+            );
+            assert!(actual_a.key().tag.sequence > previous_seq);
+            assert_eq!(
+                (actual_a.extent().width(), actual_a.extent().height()),
+                RESIZED
+            );
+            assert!(
+                reflowed_card(&actual_a),
+                "first new A frame still used old CSS layout"
+            );
+
+            // A stale generation cannot change the extent. B still has its original lease.
+            pipe.send(Command::Change(request(5), Change::Resize(a, resized)));
+            pipe.expect_event_with_credits_held(Event::Rejected(request(5)));
+            pipe.send(Command::Change(request(6), Change::SetSplit(false)));
+            pipe.expect_event_with_credits_held(Event::Applied(request(6)));
+            pipe.send(Command::Change(request(7), Change::SetSplit(true)));
+            pipe.expect_event_with_credits_held(Event::Applied(request(7)));
+            pipe.ack(old[1].take().unwrap());
+            let actual_b = next_frame(&mut pipe);
+            assert_eq!(actual_b.key().tag.surface, b);
+            assert_eq!(
+                (actual_b.extent().width(), actual_b.extent().height()),
+                FIXED
+            );
+            let b_seq = actual_b.key().tag.sequence;
+
+            // Reopening uses its new binding and can inherit A's backing extent.
+            // The previous B lease is kept until its exact ACK, not just Close/Open.
+            pipe.send(Command::Change(request(8), Change::Close(b.view)));
+            pipe.expect_event_with_credits_held(Event::Applied(request(8)));
+            let replacement = View {
+                slot: Slot::B,
+                generation: BindingGeneration::new(2).unwrap(),
+            };
+            pipe.send(Command::Change(request(9), Change::Open(replacement)));
+            pipe.expect_event_with_credits_held(Event::Applied(request(9)));
+            pipe.send(Command::Change(request(10), Change::SetSplit(true)));
+            pipe.expect_event_with_credits_held(Event::Applied(request(10)));
+            pipe.ack(actual_b);
+            let reopened = next_frame(&mut pipe);
+            assert_eq!(reopened.key().tag.surface.view, replacement);
+            assert_eq!(
+                reopened.key().tag.surface.size,
+                SizeGeneration::new(1).unwrap()
+            );
+            assert!(reopened.key().tag.sequence > b_seq);
+            assert_eq!(
+                (reopened.extent().width(), reopened.extent().height()),
+                RESIZED
+            );
+            pipe.ack(reopened);
+            pipe.ack(actual_a);
+            pipe.close();
+        });
+    }
+
+    fn next_frame(pipe: &mut Pipe) -> Frame {
+        loop {
+            if let HostPacket::Frame(frame) = pipe.next() {
+                return frame;
+            }
+        }
+    }
+
+    fn reflowed_card(frame: &Frame) -> bool {
+        painted(frame) && reflowed_card_rows(frame.rgba(), frame.extent())
+    }
+
+    fn reflowed_card_rows(rgba: &[u8], extent: Extent) -> bool {
+        let w = extent.width() as usize;
+        let h = extent.height() as usize;
+        let canvas = &rgba[..4];
+        let white = [255; 4];
+        // At 640x90 the centered 560px card starts at x=40, not the
+        // old 16px margin doubled to 32. Sample straight side edges.
+        (h * 2 / 3..h - 3).step_by(4).any(|y| {
+            let pixel = |x: usize| &rgba[(y * w + x) * 4..][..4];
+            pixel(35) == canvas
+                && pixel(w - 36) == canvas
+                && pixel(46) == white
+                && pixel(w - 47) == white
+        })
+    }
+
+    #[test]
+    fn resize_cpu_pixel_boundary_rejects_stretched_layout() {
+        let extent = Extent::new(640, 90).unwrap();
+        let card = |margin: usize| {
+            let w = extent.width() as usize;
+            let h = extent.height() as usize;
+            let canvas = [243, 243, 247, 255];
+            let mut rgb = canvas.repeat(w * h);
+            for row in rgb.chunks_exact_mut(w * 4).skip(55) {
+                row[margin * 4..(w - margin) * 4].fill(255);
+            }
+            rgb
+        };
+        assert!(!reflowed_card_rows(&card(32), extent));
+        assert!(reflowed_card_rows(&card(40), extent));
+    }
+
+    #[test]
     fn actual_split_host_keeps_two_credits_and_routes_a_local_click() {
         run_host(&["--stream", "--split-v2"], |input, output| {
             let mut pipe = Pipe::open(input, output);

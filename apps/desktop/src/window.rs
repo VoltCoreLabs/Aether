@@ -1,3 +1,5 @@
+#[path = "command_palette.rs"]
+mod command_palette;
 #[path = "engine_session.rs"]
 mod engine_session;
 #[path = "frame_trace.rs"]
@@ -84,6 +86,7 @@ struct StartPage {
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
     appearance: appearance::ToolbarAppearance,
+    command_palette: command_palette::CommandPalette,
     loading: bool,
     requested_zoom: u16,
     page_zoom: u16,
@@ -288,8 +291,22 @@ impl Render for StartPage {
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
         div()
             .id("browser")
-            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &PreviousControl, window, cx| window.focus_prev(cx)))
+            .relative()
+            .capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
+            .on_action(cx.listener(|this, _: &NextControl, window, cx| {
+                if this.command_palette.is_open() {
+                    this.command_palette.keep_focus(window, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PreviousControl, window, cx| {
+                if this.command_palette.is_open() {
+                    this.command_palette.keep_focus(window, cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if is_fullscreen_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
                     cx.stop_propagation();
@@ -413,7 +430,8 @@ impl Render for StartPage {
                         }
                         .button(shortcuts, toolbar, colors, cx),
                     )
-                    .child(self.appearance.button(toolbar, colors, cx)),
+                    .child(self.appearance.button(toolbar, colors, cx))
+                    .child(self.command_palette.button(colors, toolbar, cx)),
             )
             .when(self.appearance.expanded, |root| {
                 root.child(self.appearance.panel(self.toolbar_density, colors, cx))
@@ -468,9 +486,14 @@ impl Render for StartPage {
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
-                                    if viewport
-                                        .pointer(this.bounds.get(), e.position, this.scale.get())
-                                        .is_some()
+                                    if !this.command_palette.is_open()
+                                        && viewport
+                                            .pointer(
+                                                this.bounds.get(),
+                                                e.position,
+                                                this.scale.get(),
+                                            )
+                                            .is_some()
                                     {
                                         w.focus(&this.focus, cx);
                                         this.pointer(viewport, e.position, b'D', 0.);
@@ -492,6 +515,10 @@ impl Render for StartPage {
                                 )
                             }))
                             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                                if this.command_palette.is_open() {
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 let k = &e.keystroke;
                                 if let Some(action) = history_shortcut(k) {
                                     this.send(action);
@@ -558,6 +585,11 @@ impl Render for StartPage {
                     )
                 },
             )
+            .when(self.command_palette.is_open(), |root| {
+                root.child(command_palette::CommandPalette::overlay(
+                    self, colors, toolbar, window, cx,
+                ))
+            })
     }
 }
 
@@ -804,6 +836,9 @@ impl StartPage {
         cx.notify();
     }
     fn pointer(&self, viewport: Viewport, pos: Point<Pixels>, tag: u8, delta: f32) {
+        if self.command_palette.is_open() {
+            return;
+        }
         let scale = self.scale.get();
         if let Some((x, y)) = viewport.pointer(self.bounds.get(), pos, scale) {
             self.send(Control::Pointer(tag, x, y, delta * scale));
@@ -1025,6 +1060,7 @@ impl StartPage {
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
             appearance: appearance::ToolbarAppearance::new(cx),
+            command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
             requested_zoom: 100,
             page_zoom: 100,
