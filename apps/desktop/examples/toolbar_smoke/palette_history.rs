@@ -145,6 +145,41 @@ enum Stage {
     Reaping,
 }
 
+#[derive(Clone, Copy)]
+struct UnknownProbeState {
+    surface: ContentSurface,
+    frame_present: bool,
+    input_present: bool,
+    loading: bool,
+    about_match: bool,
+    history_unknown: bool,
+    route_current: bool,
+    focus: &'static str,
+}
+
+impl UnknownProbeState {
+    fn summary(snapshot: Option<Self>) -> String {
+        let Some(Self {
+            surface,
+            frame_present,
+            input_present,
+            loading,
+            about_match,
+            history_unknown,
+            route_current,
+            focus,
+        }) = snapshot
+        else {
+            return "not captured".into();
+        };
+        format!(
+            "surface={surface:?} frame_present={frame_present} input_present={input_present} \
+             loading={loading} about_match={about_match} history_unknown={history_unknown} \
+             route_current={route_current} focus={focus}"
+        )
+    }
+}
+
 struct Probe {
     mode: Mode,
     stage: Stage,
@@ -153,6 +188,8 @@ struct Probe {
     about: String,
     previous_focus: Option<FocusHandle>,
     before: Option<(String, HistoryAvailability)>,
+    unknown_first_about: Option<UnknownProbeState>,
+    unknown_before_enter: Option<UnknownProbeState>,
 }
 
 fn live(page: &StartPage, address: &str, history: HistoryAvailability) -> bool {
@@ -204,6 +241,30 @@ fn observe_palette_ax(window: &Window, attempt: Attempt) {
 }
 
 impl Probe {
+    fn unknown_state(&self, page: &StartPage, window: &Window) -> UnknownProbeState {
+        let focus = if page.command_palette.has_focus(window) {
+            "palette"
+        } else if page.address_focus.is_focused(window) {
+            "address"
+        } else if page.focus.is_focused(window) {
+            "web"
+        } else {
+            "other-or-none"
+        };
+        UnknownProbeState {
+            surface: page.content_surface(),
+            frame_present: page.frame.is_some(),
+            input_present: page.input.is_some(),
+            loading: page.loading,
+            about_match: page.address == self.about,
+            history_unknown: page.history == HistoryAvailability::Unknown,
+            route_current: self
+                .route
+                .is_some_and(|route| route.current(&page.registry, page.tab)),
+            focus,
+        }
+    }
+
     fn advance(&mut self, entity: Entity<StartPage>, window: &mut Window, cx: &mut App) -> bool {
         let page = entity.read(cx);
         if !matches!(self.stage, Stage::Reaping)
@@ -253,6 +314,9 @@ impl Probe {
                 self.stage = Stage::FirstAbout;
             }
             Stage::FirstAbout if live(page, &self.about, self.mode.history(true, false)) => {
+                if self.mode == Mode::Unknown {
+                    self.unknown_first_about = Some(self.unknown_state(page, window));
+                }
                 self.stage = Stage::Open(match self.mode {
                     Mode::Reported => Attempt::Reported(Direction::Back),
                     Mode::Unknown => Attempt::Unknown(Direction::Back),
@@ -274,6 +338,9 @@ impl Probe {
             Stage::Enter(attempt) => {
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
                 observe_palette_ax(window, attempt);
+                if matches!(attempt, Attempt::Unknown(_)) {
+                    self.unknown_before_enter = Some(self.unknown_state(page, window));
+                }
                 history_press(window, cx, "enter", None);
                 self.stage = Stage::Observe(attempt);
             }
@@ -308,7 +375,14 @@ impl Probe {
                 assert_eq!(page.history, *before_history);
                 match attempt {
                     Attempt::Unknown(_) => {
-                        assert!(live(page, &self.about, HistoryAvailability::Unknown))
+                        assert!(
+                            live(page, &self.about, HistoryAvailability::Unknown),
+                            "Unknown palette history did not retain its settled About state \
+                             ({attempt:?}): first_about=[{}], before_enter=[{}], observe=[{}]",
+                            UnknownProbeState::summary(self.unknown_first_about),
+                            UnknownProbeState::summary(self.unknown_before_enter),
+                            UnknownProbeState::summary(Some(self.unknown_state(page, window))),
+                        );
                     }
                     Attempt::Eof(_) => {
                         assert_eq!(page.content_surface(), ContentSurface::Unavailable)
@@ -381,6 +455,8 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, mode: Mode) -> bool {
         about: String::new(),
         previous_focus: None,
         before: None,
+        unknown_first_about: None,
+        unknown_before_enter: None,
     };
     while Instant::now() < deadline {
         cx.background_executor()
@@ -400,6 +476,31 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, mode: Mode) -> bool {
     }
     eprintln!("Native palette history probe deadline: {:?}", probe.stage);
     false
+}
+
+#[cfg(test)]
+mod unknown_probe_state_tests {
+    use super::{ContentSurface, UnknownProbeState};
+
+    #[test]
+    fn unknown_state_summary_only_contains_categories_and_booleans() {
+        let snapshot = UnknownProbeState {
+            surface: ContentSurface::Live,
+            frame_present: true,
+            input_present: true,
+            loading: true,
+            about_match: true,
+            history_unknown: true,
+            route_current: true,
+            focus: "palette",
+        };
+        assert_eq!(UnknownProbeState::summary(None), "not captured");
+        assert_eq!(
+            UnknownProbeState::summary(Some(snapshot)),
+            "surface=Live frame_present=true input_present=true loading=true about_match=true \
+             history_unknown=true route_current=true focus=palette"
+        );
+    }
 }
 
 #[cfg(test)]
