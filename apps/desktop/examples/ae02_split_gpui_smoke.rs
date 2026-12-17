@@ -463,6 +463,33 @@ impl SplitWindow {
             })
     }
 
+    fn check_flags(&self, window: &Window) -> String {
+        let start = self.state.pages.map(|page| page == Some(LocalPage::Start));
+        let local = self.state.pages.map(|page| page.is_some());
+        let present = SLOTS.map(|slot| self.panes[index(slot)].is_some());
+        let exact = SLOTS.map(|slot| {
+            self.panes[index(slot)].as_ref().is_some_and(|pane| {
+                pane.key.session == SESSION && pane.key.tag.surface == surface(slot)
+            })
+        });
+        let start_pixels = SLOTS.map(|slot| {
+            self.panes[index(slot)].as_ref().is_some_and(|pane| {
+                pane.evidence
+                    .is_some_and(|frame| frame.painted && !frame.about)
+            })
+        });
+        let tabs = SLOTS.map(|slot| self.hits.tabs[index(slot)].get().is_some());
+        let views = SLOTS.map(|slot| self.hits.views[index(slot)].get().is_some());
+        format!(
+            "window_active={} host_phase={:?} local_urls={local:?} start_urls={start:?} \
+             frames_present={present:?} frames_exact={exact:?} start_pixels={start_pixels:?} \
+             chooser_geometry={tabs:?} viewport_geometry={views:?} stop_geometry={}",
+            window.is_window_active(),
+            self.state.phase,
+            self.hits.stop.get().is_some()
+        )
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         for image in self.panes.iter_mut().filter_map(Option::take) {
             cx.drop_image(image.image, None);
@@ -826,7 +853,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<(RunMode, Pat
     Ok((mode, path))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum CheckStage {
     Pair,
     FocusA,
@@ -841,6 +868,20 @@ enum CheckStage {
         b_sequence: u64,
     },
     Eof,
+}
+
+impl CheckStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pair => "Pair",
+            Self::FocusA => "FocusA",
+            Self::LinkAfterScroll { .. } => "LinkAfterScroll",
+            Self::About => "About",
+            Self::FocusB => "FocusB",
+            Self::ScrollB { .. } => "ScrollB",
+            Self::Eof => "Eof",
+        }
+    }
 }
 
 enum CheckAction {
@@ -874,14 +915,19 @@ impl Check {
         }
         if page.state.phase == Phase::Stopped || page.failed.get() {
             eprintln!(
-                "AE02 GPUI check lost the own local host at {:?}",
-                self.stage
+                "AE02 GPUI check lost the own local host at {}: {}",
+                self.stage.label(),
+                page.check_flags(window)
             );
             window.remove_window();
             return;
         }
         if Instant::now() >= self.deadline {
-            eprintln!("AE02 GPUI check timed out at {:?}", self.stage);
+            eprintln!(
+                "AE02 GPUI check timed out at {}: {}",
+                self.stage.label(),
+                page.check_flags(window)
+            );
             window.remove_window();
             return;
         }
@@ -1185,6 +1231,20 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn failure_stage_name_does_not_include_sample_signatures() {
+        let stage = CheckStage::ScrollB {
+            a_pixels: u64::MAX,
+            b_pixels: 42,
+            b_sequence: 123,
+        };
+        assert_eq!(stage.label(), "ScrollB");
+        assert_eq!(
+            CheckStage::LinkAfterScroll { sequence: 99 }.label(),
+            "LinkAfterScroll"
+        );
     }
 
     #[test]
