@@ -874,4 +874,6 @@ mod split {
             pipe.close();
         });
     }
+
+    mod peer_resize;
 }

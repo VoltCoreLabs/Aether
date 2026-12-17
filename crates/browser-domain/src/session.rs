@@ -2,6 +2,7 @@
 //! Capturing a layout does not authorize saving it or open any engine views.
 
 use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
+use super::split::Split;
 use super::{
     BrowserError, BrowserEvent, BrowserState, Profile, ProfileId, ProfileMode, TabId, WindowId,
     WorkspaceId,
@@ -19,8 +20,36 @@ pub struct LazyBindingRequest {
     window: WindowId,
     tab: TabId,
     epoch: EngineEpoch,
-    opening: Arc<()>,
+    target: LazyBindingTarget,
     key: Arc<()>,
+}
+
+#[derive(Debug)]
+struct LazyBindingTarget {
+    opening: Arc<()>,
+    peer: Option<PeerDependency>,
+}
+
+#[derive(Debug)]
+struct PeerDependency {
+    split: Split,
+    active_binding: Binding,
+    active_opening: Arc<()>,
+}
+
+impl LazyBindingTarget {
+    fn matches(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.opening, &current.opening)
+            && match (&self.peer, &current.peer) {
+                (None, None) => true,
+                (Some(saved), Some(live)) => {
+                    saved.split == live.split
+                        && saved.active_binding == live.active_binding
+                        && Arc::ptr_eq(&saved.active_opening, &live.active_opening)
+                }
+                _ => false,
+            }
+    }
 }
 
 /// An owned snapshot of one profile's open windows.
@@ -31,7 +60,7 @@ pub struct ProfileLayout {
     workspace_ids: Vec<WorkspaceId>,
     // Only the full snapshot owns this metadata. WindowLayout remains a
     // windows-only input and cannot supply a pair from a different profile.
-    splits: std::collections::BTreeMap<WindowId, super::split::Split>,
+    splits: std::collections::BTreeMap<WindowId, Split>,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -257,18 +286,23 @@ impl ProfileLayout {
             .filter_map(|window| window.active_tab.map(|tab_id| (window.id, tab_id)))
     }
 
-    /// Recheck the snapshot's initial selection against a live model and its
-    /// registry. Omit closed, background, reassigned and already bound tabs.
-    /// No views are created or reserved. Call [`Self::begin_lazy_binding`]
-    /// before scheduling any asynchronous work for a selected pair.
+    /// Recheck the snapshot against the live model and registry. Offer the
+    /// active unbound tab first, then its unbound saved peer only while the
+    /// exact saved split is visible and the active binding is live. A window
+    /// supplies at most one candidate. Hidden or already bound views are
+    /// skipped. Call [`Self::begin_lazy_binding`] before scheduling work.
     pub fn lazy_candidates<'a>(
         &'a self,
         state: &'a BrowserState,
         registry: &'a Registry,
     ) -> impl Iterator<Item = (WindowId, TabId)> + 'a {
         self.windows.iter().filter_map(move |saved| {
-            let tab = self.current_selection(state, saved)?;
-            registry.for_tab(tab).is_none().then_some((saved.id, tab))
+            let active = self.current_selection(state, saved)?;
+            if registry.for_tab(active).is_none() {
+                return Some((saved.id, active));
+            }
+            let (peer, _, _) = self.visible_peer(state, registry, saved, active)?;
+            registry.for_tab(peer).is_none().then_some((saved.id, peer))
         })
     }
 
@@ -282,20 +316,62 @@ impl ProfileLayout {
         .then_some(tab)
     }
 
-    fn selected_opening(
+    // The snapshot's active tab has already been checked by current_selection.
+    fn visible_peer(
         &self,
         state: &BrowserState,
+        registry: &Registry,
+        saved: &WindowLayout,
+        active: TabId,
+    ) -> Option<(TabId, Split, Binding)> {
+        let split = *self.splits.get(&saved.id)?;
+        if state.window(saved.id)?.visible_layout()?.split() != Some(split) {
+            return None;
+        }
+        let tabs = split.tabs();
+        let active_pane = tabs.iter().position(|&tab| tab == active)?;
+        let binding = registry.visible_binding(state, saved.id, active_pane)?;
+        Some((tabs[1 - active_pane], split, binding))
+    }
+
+    fn lazy_target(
+        &self,
+        state: &BrowserState,
+        registry: &Registry,
         window: WindowId,
         tab: TabId,
-    ) -> Result<Arc<()>, RegistryError> {
+    ) -> Result<LazyBindingTarget, RegistryError> {
         let index = self
             .windows
             .binary_search_by_key(&window, |saved| saved.id)
             .map_err(|_| RegistryError::Stale)?;
-        if self.current_selection(state, &self.windows[index]) != Some(tab) {
-            return Err(RegistryError::Stale);
-        }
-        Ok(state.tab(tab).ok_or(RegistryError::Stale)?.opening.clone())
+        let saved = &self.windows[index];
+        let active = self
+            .current_selection(state, saved)
+            .ok_or(RegistryError::Stale)?;
+        let peer = if tab == active {
+            None
+        } else {
+            let (peer, split, active_binding) = self
+                .visible_peer(state, registry, saved, active)
+                .ok_or(RegistryError::Stale)?;
+            if peer != tab {
+                return Err(RegistryError::Stale);
+            }
+            Some(PeerDependency {
+                split,
+                active_binding,
+                active_opening: state
+                    .tab(active)
+                    .ok_or(RegistryError::Stale)?
+                    .opening
+                    .clone(),
+            })
+        };
+        Ok(LazyBindingTarget {
+            opening: state.tab(tab).ok_or(RegistryError::Stale)?.opening.clone(),
+            peer,
+        })
     }
 
     /// Start a preparation for a pair returned by [`Self::lazy_candidates`].
@@ -306,21 +382,24 @@ impl ProfileLayout {
         registry: &mut Registry,
         (window, tab): (WindowId, TabId),
     ) -> Result<LazyBindingRequest, RegistryError> {
-        let opening = self.selected_opening(state, window, tab)?;
+        let target = self.lazy_target(state, registry, window, tab)?;
         let key = registry.begin_lazy(window, tab)?;
         Ok(LazyBindingRequest {
             window,
             tab,
             epoch: registry.engine_epoch(),
-            opening,
+            target,
             key,
         })
     }
 
     /// Register the prepared view only if the request, opening, selection
-    /// and engine are still current. A successful bind consumes the request
-    /// even if that view is subsequently detached. Errors leave the registry
-    /// unchanged; the host remains responsible for disposing of rejected views.
+    /// and engine are still current. For a peer, the original visible split
+    /// and active opening and binding must also match. Equality of layout
+    /// values is not proof that no intermediate layout was shown.
+    /// A successful bind consumes the request, even if the view is later
+    /// detached. Errors leave the registry unchanged; the host must dispose
+    /// of rejected views.
     pub fn bind_lazy_candidate(
         &self,
         state: &BrowserState,
@@ -330,10 +409,12 @@ impl ProfileLayout {
     ) -> Result<Binding, RegistryError> {
         if registry.engine_epoch() != request.epoch
             || !registry.is_current_lazy(request.window, &request.key)
-            || !Arc::ptr_eq(
-                &request.opening,
-                &self.selected_opening(state, request.window, request.tab)?,
-            )
+            || !request.target.matches(&self.lazy_target(
+                state,
+                registry,
+                request.window,
+                request.tab,
+            )?)
         {
             return Err(RegistryError::Stale);
         }
