@@ -90,6 +90,8 @@ fn main() {
                 Some(Control::Backspace) => engine.edit_key(false),
                 Some(Control::ArrowLeft) => engine.arrow_left(),
                 Some(Control::ArrowRight) => engine.arrow_right(),
+                // The fixture does not advertise opt-in page scrolling.
+                Some(Control::PageUp | Control::PageDown) => {}
                 Some(Control::Delete) => engine.delete_forward(),
                 Some(Control::Resize(width, height, scale)) => {
                     if engine.resize(width, height, scale) {

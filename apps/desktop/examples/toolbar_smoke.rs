@@ -953,9 +953,9 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
     false
 }
 
-// Observe the focus that GPUI assigns to the clicked row; never inject focus
-// directly into the row or WebContent. A later real Tab must find this handle.
-fn click_sidebar_row(
+// Observe the focus GPUI assigns at the pointer position, not an injected
+// focus change. A later real Tab must find the same clickable row.
+fn click_sidebar_probe(
     window: &mut Window,
     cx: &mut App,
     position: Point<Pixels>,
@@ -990,7 +990,11 @@ fn click_sidebar_row(
     row
 }
 
-async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+async fn check_sidebar(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    side: PreviewSide,
+) -> bool {
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut stage = "start";
     let mut retained: Option<StreamRoute> = None;
@@ -1020,7 +1024,8 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
             }
             match stage {
                 "start" if start && history_capture_viewport(page, scale, None).is_some() => {
-                    let panel = page.left_sidebar_width(window).expect("expanded sidebar");
+                    let (placed, panel) = page.sidebar_layout(window).expect("expanded sidebar");
+                    assert_eq!(placed, side);
                     assert_eq!(panel, sidebar::DEFAULT_WIDTH);
                     assert_eq!(row, Some(page.tab));
                     assert_eq!(
@@ -1031,14 +1036,26 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
                         },
                         "ordinary stock AE01 history opt-in"
                     );
-                    assert!((f32::from(bounds.origin.x) - (f32::from(panel) + inset)).abs() <= 1.);
+                    let width = f32::from(window.viewport_size().width);
+                    let panel = f32::from(panel);
+                    let (panel_x, page_x) = match side {
+                        PreviewSide::Left => (0., panel),
+                        PreviewSide::Right => (width - panel, 0.),
+                    };
+                    assert!((f32::from(bounds.origin.x) - (page_x + inset)).abs() <= 1.);
+                    assert!(
+                        (f32::from(bounds.size.width) - (width - panel - 2. * inset)).abs() <= 1.
+                    );
                     assert!(bounds.size.width >= px(f32::from(sidebar::MIN_PAGE_WIDTH)));
                     retained = Some(StreamRoute {
                         binding: page.registry.for_tab(page.tab).expect("live stock stream"),
                         epoch: page.registry.engine_epoch(),
                     });
                     // Center of the first row: sidebar header, spacing and row padding.
-                    hit = Some(gpui::point(px(48.), bounds.origin.y + px(55. - inset)));
+                    let row_point =
+                        gpui::point(px(panel_x + 48.), bounds.origin.y + px(55. - inset));
+                    assert!(page.viewport.pointer(bounds, row_point, scale).is_none());
+                    hit = Some(row_point);
                     history_press(window, cx, "ctrl-l", None);
                     stage = "click";
                 }
@@ -1046,7 +1063,7 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
                     let address = page.address_focus.clone();
                     let web = page.focus.clone();
                     assert!(address.is_focused(window));
-                    let clicked = click_sidebar_row(window, cx, hit.expect("row hit point"))
+                    let clicked = click_sidebar_probe(window, cx, hit.expect("row hit point"))
                         .expect("GPUI focused the clicked row");
                     assert!(clicked != address && clicked != web && web.is_focused(window));
                     row_focus = Some(clicked);
@@ -1093,14 +1110,24 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
                 "restored" if start && history_capture_viewport(page, scale, None).is_some() => {
                     assert!(!page.closed);
                     assert_eq!(row, Some(page.tab));
-                    assert!(page.left_sidebar_width(window).is_some());
+                    assert!(page.sidebar_layout(window).is_some());
                     let web = page.focus.clone();
                     let address = page.address_focus.clone();
                     before_resize = page.frame.as_ref().map(|frame| frame.id);
                     history_press(window, cx, "ctrl-l", None);
                     assert!(address.is_focused(window));
+                    if side == PreviewSide::Right {
+                        // An inert point along the true left edge of the page,
+                        // outside the Start card and far from the right row.
+                        let page_hit = bounds.origin + gpui::point(px(16.), px(32.));
+                        let clicked = click_sidebar_probe(window, cx, page_hit);
+                        assert_eq!(clicked, Some(web.clone()));
+                        assert!(web.is_focused(window), "the page keeps its local hitbox");
+                        history_press(window, cx, "ctrl-l", None);
+                        assert!(address.is_focused(window));
+                    }
                     let clicked =
-                        click_sidebar_row(window, cx, hit.expect("restored row hit point"))
+                        click_sidebar_probe(window, cx, hit.expect("restored row hit point"))
                             .expect("restored row is clickable");
                     assert!(clicked != address && clicked != web && web.is_focused(window));
                     window.resize(size(px(480.), px(480.)));
@@ -1116,7 +1143,7 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
                         Some(page.tab),
                         "hiding chrome must not close the live tab"
                     );
-                    assert!(page.left_sidebar_width(window).is_none());
+                    assert!(page.sidebar_layout(window).is_none());
                     let width = f32::from(window.viewport_size().width);
                     assert!((f32::from(bounds.origin.x) - inset).abs() <= 1.);
                     assert!((f32::from(bounds.size.width) - (width - 2. * inset)).abs() <= 1.);
@@ -1130,12 +1157,12 @@ async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncA
             Ok(Some(passed)) => return passed,
             Ok(None) => {}
             Err(_) => {
-                eprintln!("Stock left sidebar smoke lost its own window at {stage}");
+                eprintln!("Stock {side:?} sidebar smoke lost its own window at {stage}");
                 return false;
             }
         }
     }
-    eprintln!("Stock left sidebar smoke timed out at {stage}");
+    eprintln!("Stock {side:?} sidebar smoke timed out at {stage}");
     false
 }
 
@@ -1143,13 +1170,13 @@ fn main() {
     if startup::try_run() {
         return;
     }
-    let left_sidebar = std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == "--left-sidebar-preview");
+    let sidebar_preview = PreviewSide::from_args(std::env::args_os().skip(1))
+        .expect("choose exactly one side for a stock sidebar probe");
+    let sidebar_active = sidebar_preview.is_some();
     let history_controls = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--history-controls");
-    if history_controls || left_sidebar {
+    if history_controls || sidebar_active {
         assert_eq!(
             std::env::args_os().skip(1).count(),
             1,
@@ -1192,7 +1219,7 @@ fn main() {
                 ))
         });
     assert!(host.is_file(), "Build apps/engine-host in debug mode first");
-    let host = if history_controls || left_sidebar {
+    let host = if history_controls || sidebar_active {
         EngineLaunch {
             executable: host,
             report_history: true,
@@ -1215,7 +1242,7 @@ fn main() {
             }
         })
         .detach();
-        let options = if left_sidebar {
+        let options = if sidebar_active {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -1240,7 +1267,7 @@ fn main() {
             window.set_window_title("Aether • Keyboard smoke");
             let page = cx.new(|cx| {
                 let mut page = StartPage::new(TabId::new(1).unwrap(), host, window, cx);
-                page.left_sidebar_preview = left_sidebar;
+                page.sidebar_preview = sidebar_preview;
                 page
             });
             let title_reset_requested = Rc::new(Cell::new(false));
@@ -1259,7 +1286,7 @@ fn main() {
                 })
                 .detach();
             }
-            if !edit_address && !command_palette && !history_controls && !left_sidebar {
+            if !edit_address && !command_palette && !history_controls && !sidebar_active {
                 KeyboardProbe {
                     page: page.clone(),
                     stage: 0,
@@ -1278,8 +1305,8 @@ fn main() {
             page
         });
         cx.spawn(async move |cx| match open.await {
-            Ok(handle) if left_sidebar => {
-                sidebar_passed.set(check_left_sidebar(handle.into(), cx).await);
+            Ok(handle) if let Some(side) = sidebar_preview => {
+                sidebar_passed.set(check_sidebar(handle.into(), cx, side).await);
                 cx.update(|cx| cx.quit());
             }
             Ok(handle) if history_controls => {
@@ -1304,8 +1331,15 @@ fn main() {
         .detach();
     });
     assert!(passed.get(), "GPUI smoke failed");
-    if left_sidebar {
-        println!("Aether: stock sidebar click, Tab+Enter, retained tab and narrow viewport passed");
+    if let Some(side) = sidebar_preview {
+        let prefix = if side == PreviewSide::Right {
+            "right "
+        } else {
+            ""
+        };
+        println!(
+            "Aether: stock {prefix}sidebar click, Tab+Enter, retained tab and narrow viewport passed"
+        );
     } else if history_controls {
         println!("Aether: stock history controls, Tab stops, and retained navigation passed");
     } else if edit_address {

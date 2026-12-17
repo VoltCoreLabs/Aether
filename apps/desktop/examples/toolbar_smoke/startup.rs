@@ -7,9 +7,9 @@ use gpui::{
     AnyWindowHandle, AppContext, AsyncApp, Bounds, FocusHandle, MouseButton, MouseDownEvent,
     MouseUpEvent, PlatformInput, WindowBounds, WindowOptions, point, px, size,
 };
-use render_bridge::control::Control;
+use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG};
 use std::cell::Cell;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -83,11 +83,12 @@ fn check_native_placement(
     true
 }
 
+fn is_fixture_launch(args: impl Iterator<Item = OsString>) -> bool {
+    args.eq(["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG])
+}
+
 pub(super) fn try_run() -> bool {
-    if std::env::args_os()
-        .skip(1)
-        .eq(["--stream", "--history-availability"])
-    {
+    if is_fixture_launch(std::env::args_os().skip(1)) {
         fixture::serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())
             .expect("local AE01 toolbar fixture");
         return true;
@@ -465,5 +466,37 @@ mod placement_tests {
         ] {
             assert!(!unusable.covers_navigation_strip(36., 52.), "{unusable:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fixture_args_tests {
+    use super::{OsString, is_fixture_launch};
+
+    #[test]
+    fn child_matches_only_the_exact_stock_launch_arguments() {
+        let accepts = |args: &[&str]| is_fixture_launch(args.iter().copied().map(OsString::from));
+        assert!(accepts(&[
+            "--stream",
+            "--history-availability",
+            "--page-scroll-keys"
+        ]));
+        assert!(!accepts(&["--stream", "--history-availability"]));
+        assert!(!accepts(&[
+            "--stream",
+            "--page-scroll-keys",
+            "--history-availability"
+        ]));
+        assert!(!accepts(&[
+            "--stream",
+            "--history-availability",
+            "--unknown"
+        ]));
+        assert!(!accepts(&[
+            "--stream",
+            "--history-availability",
+            "--page-scroll-keys",
+            "--unknown"
+        ]));
     }
 }
