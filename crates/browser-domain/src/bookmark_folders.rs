@@ -84,6 +84,31 @@ impl BookmarkFolders {
         }
     }
 
+    /// Find all folders with this exact name, using the same trimming as
+    /// creation. Matches are in display tree order (parent before children).
+    /// Name comparisons are case-sensitive and do not match substrings.
+    pub fn find_by_name(
+        &self,
+        state: &BrowserState,
+        name: &str,
+    ) -> Result<Vec<BookmarkFolderId>, BookmarkFolderError> {
+        self.check_opening(state)?;
+        let name = normalized_name(name.to_owned()).map_err(|_| BookmarkFolderError::EmptyName)?;
+        let mut pending: Vec<_> = self.roots.iter().rev().copied().collect();
+        let mut matches = Vec::new();
+        while let Some(id) = pending.pop() {
+            let folder = self
+                .folders
+                .get(&id)
+                .ok_or(BookmarkFolderError::FolderNotFound)?;
+            if folder.name == name {
+                matches.push(id);
+            }
+            pending.extend(folder.children.iter().rev().copied());
+        }
+        Ok(matches)
+    }
+
     /// Append a new folder to its parent's list (or to the root list).
     /// Only IDs identify folders; labels do not participate in lookup.
     pub fn create(

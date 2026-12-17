@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aether</title>
+<style media="all">
+    html { color-scheme: light; background: #f3f3f7; }
+    body { margin: 0; color: #25242c; font: 14px/20px system-ui, sans-serif; }
+    section { position: relative; box-sizing: border-box; height: 180px; padding: 18px 24px; }
+    h1, h2 { margin: 0 0 8px; font-size: 19px; line-height: 24px; }
+    p { margin: 0; max-width: 130px; }
+    .landmark {
+        position: absolute;
+        left: 176px;
+        top: 12px;
+        width: 124px;
+        height: 156px;
+        background: #335c67;
+    }
+    #details .landmark { background: #9e2a2b; }
+    a {
+        position: absolute;
+        top: 98px;
+        left: 36px;
+        display: grid;
+        width: 112px;
+        height: 36px;
+        place-items: center;
+        border: 1px solid #d5cfdf;
+        border-radius: 8px;
+        background: #fff;
+        color: #694ab0;
+    }
+    a::after {
+        position: absolute;
+        right: 12px;
+        bottom: 4px;
+        left: 12px;
+        height: 2px;
+        background: #694ab0;
+        content: "";
+        pointer-events: none;
+    }
+</style>
+</head>
+<body>
+<main>
+    <section id="overview" aria-labelledby="heading">
+        <h1 id="heading">Aether</h1>
+        <p>Локальная страница для проверки прокрутки.</p>
+        <a href="/about">О проекте</a>
+        <div class="landmark" aria-hidden="true"></div>
+    </section>
+    <section id="details" aria-labelledby="details-heading">
+        <h2 id="details-heading">Подробнее</h2>
+        <p>Этот блок появляется после прокрутки страницы.</p>
+        <div class="landmark" aria-hidden="true"></div>
+    </section>
+</main>
+</body>
+</html>
