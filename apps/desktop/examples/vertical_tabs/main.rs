@@ -3,6 +3,7 @@ mod model;
 mod pair;
 mod smoke;
 
+use aether::sidebar::{self, TabRowStyle};
 use aether::theme::{self, Palette, Theme};
 use browser_domain::{TabId, presentation::Activation};
 use gpui::{
@@ -149,68 +150,34 @@ impl Panel {
             ),
             _ => unreachable!("only two fixture tabs"),
         };
-        let selected = self.tabs.selected() == id;
-        let height = f32::from(self.sidebar.height);
-        div()
-            .id(title)
-            .role(Role::Tab)
-            .aria_label(title)
-            .aria_selected(selected)
-            .track_focus(&self.focus[index])
-            .cursor_pointer()
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(height))
-            .w_full()
-            .px(px(10.))
-            .gap(px(8.))
-            .rounded(px(12.))
-            .border_2()
-            .border_color(gpui::transparent_black())
-            .text_size(px(13.))
-            .line_height(px(18.))
-            .when(selected, |row| {
-                row.bg(rgb(colors.active)).child(
-                    div()
-                        .absolute()
-                        .left(px(3.))
-                        .w(px(3.))
-                        .h(px(14.))
-                        .rounded(px(1.5))
-                        .bg(rgb(colors.accent)),
-                )
-            })
-            .hover(|style| style.bg(rgb(colors.hover)))
-            .active(|style| style.bg(rgb(colors.border)))
-            .focus_visible(|style| style.border_color(rgb(colors.accent)))
-            .tooltip(move |_, cx| cx.new(|_| Hint(title, colors)).into())
-            .child(
-                svg()
-                    .data(icon)
-                    .flex_none()
-                    .size(px(16.))
-                    .text_color(rgb(colors.text)),
-            )
-            .when(!self.sidebar.collapsed, |row| {
-                row.child(div().flex_1().min_w_0().truncate().child(title))
-            })
-            .on_click(cx.listener(move |panel, _, window, cx| panel.select(index, window, cx)))
-            .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, window, cx| {
-                // GPUI translates Enter and Space into clicks on focused elements.
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let target = match event.keystroke.key.as_str() {
-                    "up" | "down" => 1 - index,
-                    "home" => 0,
-                    "end" => 1,
-                    _ => return,
-                };
-                panel.select(target, window, cx);
-                cx.stop_propagation();
-            }))
+        sidebar::tab_row(
+            title,
+            title.into(),
+            TabRowStyle {
+                selected: self.tabs.selected() == id,
+                interactive: true,
+                show_title: !self.sidebar.collapsed,
+                height: self.sidebar.height,
+                icon: Some(icon),
+            },
+            colors,
+        )
+        .track_focus(&self.focus[index])
+        .on_click(cx.listener(move |panel, _, window, cx| panel.select(index, window, cx)))
+        .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, window, cx| {
+            // GPUI translates Enter and Space into clicks on focused elements.
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let target = match event.keystroke.key.as_str() {
+                "up" | "down" => 1 - index,
+                "home" => 0,
+                "end" => 1,
+                _ => return,
+            };
+            panel.select(target, window, cx);
+            cx.stop_propagation();
+        }))
     }
 
     fn resize_handle(
@@ -385,16 +352,7 @@ impl Render for Panel {
                 panel.select(index, window, cx);
             }))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .relative()
-                    .w(px(f32::from(width)))
-                    .h_full()
-                    .bg(rgb(colors.sidebar))
-                    .p(px(8.))
-                    .gap(px(8.))
+                sidebar::column(width, colors)
                     .child(
                         div()
                             .flex()
