@@ -28,7 +28,7 @@ struct Ready {
 
 pub(super) struct Capture {
     directory: PathBuf,
-    before_b: Option<Grid>,
+    before_b: Option<io::Result<Grid>>,
     ready: Option<Ready>,
 }
 
@@ -65,7 +65,7 @@ impl Capture {
     pub(super) fn before_scroll(&mut self, page: &SplitWindow) {
         // Missing capture witnesses must not interrupt the existing scroll.
         // Only the added proof stage may reject them after the live check.
-        self.before_b = image_bytes(page, Slot::B).and_then(grid).ok();
+        self.before_b = Some(pane_grid(page, Slot::B, "B-before"));
     }
 
     pub(super) fn publish(&mut self, page: &SplitWindow, window: &Window) -> io::Result<()> {
@@ -82,9 +82,9 @@ impl Capture {
         let before = self
             .before_b
             .take()
-            .ok_or_else(|| io::Error::other("no exact pre-scroll B evidence"))?;
-        let a_grid = grid(image_bytes(page, Slot::A)?)?;
-        let b_grid = grid(image_bytes(page, Slot::B)?)?;
+            .ok_or_else(|| io::Error::other("no exact pre-scroll B evidence"))??;
+        let a_grid = pane_grid(page, Slot::A, "A-final")?;
+        let b_grid = pane_grid(page, Slot::B, "B-final")?;
         let witnesses: Vec<_> = b_grid
             .iter()
             .zip(&before)
@@ -281,11 +281,16 @@ fn exact_state(page: &SplitWindow, window: &Window) -> io::Result<(u64, u64, u64
     Ok((a.signature, b.signature, focus))
 }
 
-fn image_bytes(page: &SplitWindow, slot: Slot) -> io::Result<&[u8]> {
-    page.panes[index(slot)]
+fn pane_grid(page: &SplitWindow, slot: Slot, stage: &str) -> io::Result<Grid> {
+    let bgra = page.panes[index(slot)]
         .as_ref()
         .and_then(|pane| pane.image.as_bytes(0))
-        .ok_or_else(|| io::Error::other("missing current installed AE02 image"))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "missing current installed AE02 image: {stage}, expected {WIDTH}x{HEIGHT}"
+            ))
+        })?;
+    grid(bgra, stage)
 }
 
 fn distinct(a: Option<[u8; 3]>, b: Option<[u8; 3]>) -> bool {
@@ -293,9 +298,13 @@ fn distinct(a: Option<[u8; 3]>, b: Option<[u8; 3]>) -> bool {
         .is_some_and(|(a, b)| a.into_iter().zip(b).any(|(x, y)| x.abs_diff(y) > 24))
 }
 
-fn grid(bgra: &[u8]) -> io::Result<Grid> {
-    if bgra.len() != WIDTH as usize * HEIGHT as usize * 4 {
-        return Err(io::Error::other("invalid installed AE02 image extent"));
+fn grid(bgra: &[u8], stage: &str) -> io::Result<Grid> {
+    let expected = WIDTH as usize * HEIGHT as usize * 4;
+    if bgra.len() != expected {
+        return Err(io::Error::other(format!(
+            "invalid installed AE02 image extent: {stage}, expected {WIDTH}x{HEIGHT} ({expected} bytes), actual {} bytes",
+            bgra.len()
+        )));
     }
     let rgba = |x, y| {
         let i: usize = (y * WIDTH as usize + x) * 4;
@@ -319,17 +328,80 @@ fn grid(bgra: &[u8]) -> io::Result<Grid> {
             samples.push(uniform.then_some([r, g, b]));
         }
     }
-    if samples.iter().flatten().count() < 100
-        || samples.iter().flatten().all(|rgb| {
-            !samples
-                .iter()
-                .flatten()
-                .any(|other| distinct(Some(*rgb), Some(*other)))
-        })
-    {
-        return Err(io::Error::other(
-            "insufficient stable colored landmarks across AE02 pane",
-        ));
+    let stable_opaque = samples.iter().flatten().count();
+    let has_distinct_pair = samples.iter().flatten().any(|rgb| {
+        samples
+            .iter()
+            .flatten()
+            .any(|other| distinct(Some(*rgb), Some(*other)))
+    });
+    if stable_opaque < 100 || !has_distinct_pair {
+        let total = samples.len();
+        return Err(io::Error::other(format!(
+            "insufficient stable colored landmarks across AE02 pane: {stage}, {WIDTH}x{HEIGHT}, stable_opaque_samples={stable_opaque}/{total}, distinct_color_pair={has_distinct_pair}"
+        )));
     }
     Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Numerical input for the classifier only, never a captured frame or screenshot.
+    fn with_opaque_samples(count: usize, color_delta: u8) -> Vec<u8> {
+        let mut bgra = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+        for (index, (x, y)) in (8..176)
+            .step_by(16)
+            .flat_map(|y| (8..320).step_by(16).map(move |x| (x, y)))
+            .take(count)
+            .enumerate()
+        {
+            let blue = if index == 0 { 40 + color_delta } else { 40 };
+            for row in y - 1..=y + 1 {
+                for col in x - 1..=x + 1 {
+                    let i = (row * WIDTH as usize + col) * 4;
+                    bgra[i..i + 4].copy_from_slice(&[blue, 60, 80, 255]);
+                }
+            }
+        }
+        bgra
+    }
+
+    #[test]
+    fn uniform_color_reports_the_named_stage_and_size() {
+        let bgra = [40_u8, 60, 80, 255].repeat(WIDTH as usize * HEIGHT as usize);
+        for stage in ["A-final", "B-final", "B-before"] {
+            let error = grid(&bgra, stage).unwrap_err().to_string();
+            assert!(error.contains(&format!(": {stage}, 320x180,")), "{error}");
+            assert!(error.contains("stable_opaque_samples=220/220"), "{error}");
+            assert!(error.contains("distinct_color_pair=false"), "{error}");
+        }
+    }
+
+    #[test]
+    fn low_sample_count_reports_the_pair_and_still_rejects() {
+        let error = grid(&with_opaque_samples(99, 25), "B-before")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("stable_opaque_samples=99/220"), "{error}");
+        assert!(error.contains("distinct_color_pair=true"), "{error}");
+    }
+
+    #[test]
+    fn acceptance_stays_at_100_samples_and_strictly_more_than_24_delta() {
+        assert!(grid(&with_opaque_samples(100, 24), "A-final").is_err());
+        let samples = grid(&with_opaque_samples(100, 25), "A-final").unwrap();
+        assert_eq!(samples.iter().flatten().count(), 100);
+        assert_eq!(samples[0], Some([80, 60, 65]));
+    }
+
+    #[test]
+    fn malformed_extent_reports_the_expected_geometry_for_its_stage() {
+        let error = grid(&[0; 4], "B-final").unwrap_err().to_string();
+        assert!(
+            error.contains("B-final, expected 320x180 (230400 bytes), actual 4 bytes"),
+            "{error}"
+        );
+    }
 }
