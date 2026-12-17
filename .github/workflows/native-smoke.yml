@@ -602,6 +602,30 @@ jobs:
           run_probe --palette-history-unknown | tee "$report"
           expected='Aether: stock palette left Unknown history unavailable'
           test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+      - name: Capture stock Known and Unknown command palette history
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) python -X utf8 scripts/dev/owned-x11-smoke.py --palette-history-preview-windows ;;
+            Linux) python3 -X utf8 scripts/dev/owned-x11-smoke.py --palette-history-preview ;;
+            *) echo 'Owned palette capture needs a native Windows/Linux runner'; exit 1 ;;
+          esac
+      - name: Upload the owned command palette history captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-palette-history-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-palette-history/known-back.png
+            ${{ runner.temp }}/aether-owned-palette-history/known-forward.png
+            ${{ runner.temp }}/aether-owned-palette-history/unknown.png
+            ${{ runner.temp }}/aether-owned-palette-history/evidence.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host

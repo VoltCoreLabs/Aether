@@ -1,4 +1,5 @@
 //! Stock-only history through the real palette in an owned native GPUI window.
+use super::startup::capture::{Phase, WindowCapture};
 use super::{
     ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId,
     bind_chrome_keys, history_press, toolbar,
@@ -29,10 +30,20 @@ impl Mode {
 
 pub(super) fn try_run() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mode = if args.iter().any(|arg| arg == "--palette-history-controls") {
-        Mode::Reported
+    let (mode, capture_ci) = if args.iter().any(|arg| arg == "--palette-history-controls") {
+        (Mode::Reported, false)
     } else if args.iter().any(|arg| arg == "--palette-history-unknown") {
-        Mode::Unknown
+        (Mode::Unknown, false)
+    } else if args
+        .iter()
+        .any(|arg| arg == "--palette-history-controls-capture-ci")
+    {
+        (Mode::Reported, true)
+    } else if args
+        .iter()
+        .any(|arg| arg == "--palette-history-unknown-capture-ci")
+    {
+        (Mode::Unknown, true)
     } else {
         return false;
     };
@@ -43,6 +54,8 @@ pub(super) fn try_run() -> bool {
             && std::env::var_os("AETHER_OWN_WINDOW_CAPTURE_DIR").is_none(),
         "the palette history probe needs the built stock host and no capture override"
     );
+    let capture = capture_ci
+        .then(|| WindowCapture::palette_from_hosted_ci().expect("private hosted palette capture"));
     let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../engine-host/target/debug")
         .join(format!(
@@ -62,8 +75,8 @@ pub(super) fn try_run() -> bool {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
         let options = WindowOptions {
-            show: false,
-            focus: false,
+            show: capture.is_some(),
+            focus: capture.is_some(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(640.), px(480.)),
@@ -76,7 +89,7 @@ pub(super) fn try_run() -> bool {
         });
         cx.spawn(async move |cx| {
             match open.await {
-                Ok(handle) => finished.set(check(handle.into(), cx, mode).await),
+                Ok(handle) => finished.set(check(handle.into(), cx, mode, capture).await),
                 Err(error) => eprintln!("Opening own stock palette window failed: {error}"),
             }
             cx.update(|cx| cx.quit());
@@ -190,6 +203,7 @@ struct Probe {
     before: Option<(String, HistoryAvailability)>,
     unknown_first_about: Option<UnknownProbeState>,
     unknown_before_enter: Option<UnknownProbeState>,
+    capture: Option<WindowCapture>,
 }
 
 fn live(page: &StartPage, address: &str, history: HistoryAvailability) -> bool {
@@ -332,11 +346,49 @@ impl Probe {
             }
             Stage::Search(attempt) => {
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                if let (Some(capture), Attempt::Unknown(Direction::Back)) =
+                    (&mut self.capture, attempt)
+                {
+                    // Capture the complete unfiltered command list, then still
+                    // exercise both of the original negative search/Enter paths.
+                    assert!(
+                        live(page, &self.about, HistoryAvailability::Unknown)
+                            && page.requested_zoom == 100
+                    );
+                    if !capture
+                        .palette_checkpoint(Phase::Unknown, window, page.toolbar_density.metrics())
+                        .expect("Unknown palette capture")
+                    {
+                        return false;
+                    }
+                }
                 history_press(window, cx, "text", Some(attempt.direction().label().into()));
                 self.stage = Stage::Enter(attempt);
             }
             Stage::Enter(attempt) => {
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                if let (Some(capture), Attempt::Reported(direction)) = (&mut self.capture, attempt)
+                {
+                    let (phase, address, history) = match direction {
+                        Direction::Back => (
+                            Phase::KnownBack,
+                            &self.about,
+                            self.mode.history(true, false),
+                        ),
+                        Direction::Forward => (
+                            Phase::KnownForward,
+                            &self.start,
+                            self.mode.history(false, true),
+                        ),
+                    };
+                    assert!(live(page, address, history));
+                    if !capture
+                        .palette_checkpoint(phase, window, page.toolbar_density.metrics())
+                        .expect("Known palette capture")
+                    {
+                        return false;
+                    }
+                }
                 observe_palette_ax(window, attempt);
                 if matches!(attempt, Attempt::Unknown(_)) {
                     self.unknown_before_enter = Some(self.unknown_state(page, window));
@@ -445,7 +497,12 @@ impl Probe {
     }
 }
 
-async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, mode: Mode) -> bool {
+async fn check(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    mode: Mode,
+    capture: Option<WindowCapture>,
+) -> bool {
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut probe = Probe {
         mode,
@@ -457,6 +514,7 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, mode: Mode) -> bool {
         before: None,
         unknown_first_about: None,
         unknown_before_enter: None,
+        capture,
     };
     while Instant::now() < deadline {
         cx.background_executor()

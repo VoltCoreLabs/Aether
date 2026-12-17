@@ -612,6 +612,175 @@ mod toolbar_evidence {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) struct PaletteReceipt {
+        view: [usize; 2],
+        center: usize,
+        search: usize,
+        first: usize,
+        third: usize,
+        label: usize,
+        radius: usize,
+        colors: [u32; 4],
+        unknown: bool,
+    }
+
+    impl PaletteReceipt {
+        pub(super) fn parse(receipt: &str, pid: u32, phase: &str) -> Option<Self> {
+            let fields: Vec<_> = receipt.split_ascii_whitespace().collect();
+            let [
+                "palette-v1",
+                owner,
+                stage,
+                w,
+                h,
+                center,
+                search,
+                first,
+                third,
+                label,
+                radius,
+                accent,
+                active,
+                surface,
+                text,
+            ] = fields.as_slice()
+            else {
+                return None;
+            };
+            let color = |hex: &str| {
+                (hex.len() == 6)
+                    .then(|| u32::from_str_radix(hex, 16).ok())
+                    .flatten()
+            };
+            if *stage != phase
+                || !matches!(phase, "known-back" | "known-forward" | "unknown")
+                || owner.parse::<u32>().ok()? != pid
+            {
+                return None;
+            }
+            let value = Self {
+                view: [w.parse().ok()?, h.parse().ok()?],
+                center: center.parse().ok()?,
+                search: search.parse().ok()?,
+                first: first.parse().ok()?,
+                third: third.parse().ok()?,
+                label: label.parse().ok()?,
+                radius: radius.parse().ok()?,
+                colors: [
+                    color(accent)?,
+                    color(active)?,
+                    color(surface)?,
+                    color(text)?,
+                ],
+                unknown: phase == "unknown",
+            };
+            let [w, h] = value.view;
+            let r = value.radius;
+            ((320..=1250).contains(&w)
+                && (240..=750).contains(&h)
+                && (4..=20).contains(&r)
+                && value.center.abs_diff(w / 2) <= 1
+                && (32..=120).contains(&value.search)
+                && value.first > value.search + r
+                && value.third > value.first + r
+                && value.third < h.saturating_sub(r)
+                && (12..=w / 3).contains(&value.label)
+                && value.label + 8 * r < w)
+                .then_some(value)
+        }
+
+        pub(super) fn supports_frame(self, width: u32, height: u32) -> bool {
+            let [w, h] = self.view;
+            (w..=(w + 24).min(1280)).contains(&(width as usize))
+                && (h..=(h + 56).min(800)).contains(&(height as usize))
+        }
+
+        pub(super) fn check(
+            self,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> Result<(), &'static str> {
+            if !self.supports_frame(width, height)
+                || bgra.len() != width as usize * height as usize * 4
+            {
+                return Err("unexpected-owned-palette-extent-or-readback");
+            }
+            let (width, height) = (width as usize, height as usize);
+            let [w, h] = self.view;
+            let [accent, active, surface, text] = self.colors;
+            let matches = |x: usize, y: usize, rgb: u32, tolerance: u8| {
+                let pixel = &bgra[(y * width + x) * 4..][..4];
+                pixel[3] >= 240
+                    && [0, 8, 16]
+                        .into_iter()
+                        .zip(pixel)
+                        .all(|(shift, channel)| channel.abs_diff((rgb >> shift) as u8) <= tolerance)
+            };
+            for top in 0..=height - h {
+                for left in 0..=width - w {
+                    let center = left + self.center;
+                    let search = top + self.search;
+                    if !(search - 2..=search + 2).any(|y| matches(center, y, accent, 15))
+                        || !matches(center, top + self.first, active, 10)
+                    {
+                        continue;
+                    }
+                    if self.unknown {
+                        let row = top + self.third;
+                        let label = left + self.label;
+                        let r = self.radius;
+                        // The full unfiltered list keeps a visible third command.
+                        let ink = (row - r..=row + r)
+                            .any(|y| (label..label + 8 * r).any(|x| matches(x, y, text, 24)));
+                        if !matches(center, row, surface, 10) || !ink {
+                            continue;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            Err("focused-palette-stage-pixels-not-present")
+        }
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy)]
+    pub(super) enum ChromeReceipt {
+        Toolbar(ToolbarReceipt),
+        Palette(PaletteReceipt),
+    }
+
+    #[cfg(windows)]
+    impl ChromeReceipt {
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Self::Toolbar(_) => "startup toolbar",
+                Self::Palette(_) => "palette history",
+            }
+        }
+
+        pub(super) fn supports_frame(self, width: u32, height: u32) -> bool {
+            match self {
+                Self::Toolbar(receipt) => receipt.supports_frame(width, height),
+                Self::Palette(receipt) => receipt.supports_frame(width, height),
+            }
+        }
+
+        pub(super) fn check(
+            self,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> Result<(), &'static str> {
+            match self {
+                Self::Toolbar(receipt) => receipt.check(width, height, bgra),
+                Self::Palette(receipt) => receipt.check(width, height, bgra),
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -627,6 +796,45 @@ mod toolbar_evidence {
             assert!(
                 ToolbarReceipt::parse(&HELD.replace(" 26 10 ", " 26 99 "), 17, "held").is_none()
             );
+        }
+
+        #[test]
+        fn palette_receipts_require_actual_focus_selection_and_unknown_list_ink() {
+            let line =
+                "palette-v1 17 unknown 640 480 320 70 131 223 28 10 8063c9 e8e1fa fdfdff 25242c\n";
+            let palette = PaletteReceipt::parse(line, 17, "unknown").unwrap();
+            assert!(PaletteReceipt::parse(line, 18, "unknown").is_none());
+            assert!(PaletteReceipt::parse(line, 17, "known-back").is_none());
+            let known =
+                PaletteReceipt::parse(&line.replace("unknown", "known-back"), 17, "known-back")
+                    .unwrap();
+            let mut pixels = vec![255; 640 * 480 * 4];
+            let set = |data: &mut [u8], x: usize, y: usize, rgb: u32| {
+                let at = (y * 640 + x) * 4;
+                data[at..at + 4].copy_from_slice(&[
+                    rgb as u8,
+                    (rgb >> 8) as u8,
+                    (rgb >> 16) as u8,
+                    255,
+                ]);
+            };
+            assert!(palette.check(640, 480, &pixels).is_err());
+            set(&mut pixels, 320, 70, 0x8063c9);
+            set(&mut pixels, 320, 131, 0xe8e1fa);
+            assert!(known.check(640, 480, &pixels).is_ok());
+            assert!(palette.check(640, 480, &pixels).is_err());
+            set(&mut pixels, 320, 223, 0xfdfdff);
+            set(&mut pixels, 46, 221, 0x25242c);
+            assert!(palette.check(640, 480, &pixels).is_ok());
+            #[cfg(windows)]
+            {
+                let dispatch = ChromeReceipt::Palette(palette);
+                assert_eq!(dispatch.name(), "palette history");
+                assert!(dispatch.supports_frame(640, 480));
+                assert!(dispatch.check(640, 480, &pixels).is_ok());
+                let old = ChromeReceipt::Toolbar(ToolbarReceipt::parse(HELD, 17, "held").unwrap());
+                assert_eq!(old.name(), "startup toolbar");
+            }
         }
 
         #[test]
@@ -668,7 +876,7 @@ mod wgc {
     use super::{
         evidence::{self, Extent},
         split_evidence::Receipt,
-        toolbar_evidence::ToolbarReceipt,
+        toolbar_evidence::{ChromeReceipt, PaletteReceipt, ToolbarReceipt},
     };
     use std::{
         env,
@@ -697,15 +905,15 @@ mod wgc {
         pid: u32,
         extent: Option<Extent>,
         split: Option<Receipt>,
-        toolbar: Option<ToolbarReceipt>,
+        toolbar: Option<ChromeReceipt>,
         output: PathBuf,
         written: Arc<AtomicBool>,
     }
 
     impl OwnedWindow {
         fn name(&self) -> &'static str {
-            if self.toolbar.is_some() {
-                "startup toolbar"
+            if let Some(chrome) = self.toolbar {
+                chrome.name()
             } else if self.split.is_some() {
                 "split"
             } else {
@@ -849,7 +1057,7 @@ mod wgc {
             return Err("capture-is-hosted-windows-ci-only".into());
         }
         let args: Vec<_> = env::args().skip(1).collect();
-        let (pid, hwnd, extent, toolbar_phase) = match args.as_slice() {
+        let (pid, hwnd, extent, chrome_phase) = match args.as_slice() {
             [pid, hwnd, width, height, dpi] => {
                 let extent = Extent {
                     width: width.parse().map_err(|_| "invalid-dwm-width")?,
@@ -865,7 +1073,13 @@ mod wgc {
             [mode, pid, hwnd, phase]
                 if mode == "--toolbar-startup" && matches!(phase.as_str(), "held" | "ready") =>
             {
-                (pid, hwnd, None, Some(phase.as_str()))
+                (pid, hwnd, None, Some((false, phase.as_str())))
+            }
+            [mode, pid, hwnd, phase]
+                if mode == "--palette-history"
+                    && matches!(phase.as_str(), "known-back" | "known-forward" | "unknown") =>
+            {
+                (pid, hwnd, None, Some((true, phase.as_str())))
             }
             _ => {
                 return Err("expected an explicit owned capture profile and exact PID/HWND".into());
@@ -883,15 +1097,18 @@ mod wgc {
         let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing-runner-temp")?);
         let (output, split, toolbar) = if extent.is_some() {
             (temp.join("aether-sidebar-wgc.pending.png"), None, None)
-        } else if let Some(phase) = toolbar_phase {
+        } else if let Some((palette, phase)) = chrome_phase {
             if env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
                 return Err("toolbar-capture-requires-github-hosted-windows".into());
             }
-            let dir = PathBuf::from(
-                env::var_os("AETHER_STARTUP_CAPTURE_DIR").ok_or("missing-toolbar-evidence-dir")?,
-            )
-            .canonicalize()
-            .map_err(|_| "invalid-toolbar-evidence-dir")?;
+            let variable = if palette {
+                "AETHER_PALETTE_CAPTURE_DIR"
+            } else {
+                "AETHER_STARTUP_CAPTURE_DIR"
+            };
+            let dir = PathBuf::from(env::var_os(variable).ok_or("missing-chrome-evidence-dir")?)
+                .canonicalize()
+                .map_err(|_| "invalid-toolbar-evidence-dir")?;
             let temp = temp.canonicalize().map_err(|_| "missing-runner-temp")?;
             if dir == temp || !dir.starts_with(&temp) {
                 return Err("toolbar-evidence-dir-is-not-private".into());
@@ -905,13 +1122,15 @@ mod wgc {
             fs::File::open(receipt)
                 .and_then(|file| file.take(161).read_to_string(&mut text))
                 .map_err(|_| "read-toolbar-receipt-failed")?;
+            let receipt = if palette {
+                PaletteReceipt::parse(&text, pid, phase).map(ChromeReceipt::Palette)
+            } else {
+                ToolbarReceipt::parse(&text, pid, phase).map(ChromeReceipt::Toolbar)
+            };
             (
                 dir.join(format!("{phase}.png")),
                 None,
-                Some(
-                    ToolbarReceipt::parse(&text, pid, phase)
-                        .ok_or("toolbar-receipt-mismatches-owned-phase")?,
-                ),
+                Some(receipt.ok_or("chrome-receipt-mismatches-owned-phase")?),
             )
         } else {
             let dir = PathBuf::from(

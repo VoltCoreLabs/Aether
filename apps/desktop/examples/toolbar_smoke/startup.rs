@@ -15,7 +15,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 #[path = "startup_capture.rs"]
-mod capture;
+pub(super) mod capture;
 #[path = "startup_fixture.rs"]
 mod fixture;
 
