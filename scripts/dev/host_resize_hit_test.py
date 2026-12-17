@@ -122,7 +122,7 @@ def wait_link(source, start):
     raise ValueError("Host exited before a unique link was visible after resize")
 
 
-def wait_about(source, start):
+def wait_about(source, start, *, require_complete=True):
     about = start + b"about"
     arrived = title = complete = False
     for tag, data in source:
@@ -138,12 +138,35 @@ def wait_about(source, start):
             title = data == ABOUT_TITLE
         elif data.startswith(b"AETHER_LOAD="):
             complete = arrived and data == COMPLETE
-        if arrived and title and complete:
+        if arrived and title and (complete or not require_complete):
             return
     raise ValueError("Host exited before the local about page completed")
 
 
-def verify_click(stdout, stdin, notify):
+def wait_link_after_back(source, start):
+    about = start + b"about"
+    arrived = title = False
+    for tag, data in source:
+        if tag == b"E":
+            if data.startswith(b"AETHER_URL="):
+                if data != start and (data != about or arrived):
+                    raise ValueError("Back reached an unexpected address")
+                arrived = data == start
+            elif data.startswith(b"AETHER_TITLE="):
+                title = data == TITLE
+        elif arrived and title and struct.unpack_from("<II", data) == SIZE:
+            if point := locate_link(memoryview(data)[8:]):
+                return point
+    raise ValueError("Host exited before the returned start page had a unique visible link")
+
+
+def click(stdin, x, y):
+    for tag in (b"M", b"D", b"U"):
+        stdin.write(struct.pack("<cfff", tag, x, y, 0.0))
+    stdin.flush()
+
+
+def verify_click(stdout, stdin, notify, *, roundtrip=False):
     source = packets(stdout)
     start = wait_start(source)
     notify(None)
@@ -151,18 +174,35 @@ def verify_click(stdout, stdin, notify):
     stdin.flush()
     x, y = wait_link(source, start)
     notify((x, y))
-    for tag in (b"M", b"D", b"U"):
-        stdin.write(struct.pack("<cfff", tag, x, y, 0.0))
-    stdin.flush()
+    click(stdin, x, y)
     wait_about(source, start)
     notify(None)
+    if roundtrip:
+        stdin.write(struct.pack("<c12x", b"b"))  # AE01 Control::Back.
+        stdin.flush()
+        x, y = wait_link_after_back(source, start)
+        notify((x, y))
+        click(stdin, x, y)
+        # A cached history target does not have to send a new Complete.
+        wait_about(source, start, require_complete=False)
+        notify(None)
 
 
-def run_probe(binary, directory):
+def run_probe(binary, directory, *, roundtrip=False):
     env = dict(os.environ, AETHER_GPU="0", AETHER_THEME="light")
     if os.name != "nt":
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-    notices = queue.Queue(maxsize=4)
+    phases = [
+        ("the initial local page", 20),
+        ("a visible link after resize", 10),
+        ("the local about page after click", 10),
+    ]
+    if roundtrip:
+        phases += [
+            ("the start page and a visible link after Back", 10),
+            ("the local about page after the second click", 10),
+        ]
+    notices = queue.Queue(maxsize=len(phases) + 1)
     host = subprocess.Popen(
         [binary, "--stream"],
         cwd=directory,
@@ -173,7 +213,7 @@ def run_probe(binary, directory):
 
     def drive():
         try:
-            verify_click(host.stdout, host.stdin, notices.put)
+            verify_click(host.stdout, host.stdin, notices.put, roundtrip=roundtrip)
             while host.stdout.read(65536):
                 pass
         except ValueError as exc:
@@ -185,11 +225,7 @@ def run_probe(binary, directory):
     reader.start()
     results = []
     try:
-        for phase, timeout in [
-            ("the initial local page", 20),
-            ("a visible link after resize", 10),
-            ("the local about page after click", 10),
-        ]:
+        for phase, timeout in phases:
             try:
                 result = notices.get(timeout=timeout)
             except queue.Empty:
@@ -213,12 +249,14 @@ def run_probe(binary, directory):
             raise ValueError("Host output did not close")
         host.stdin.close()
         host.stdout.close()
-    return results[1]
+    return (results[1], results[3]) if roundtrip else results[1]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--roundtrip", action="store_true",
+                        help="also go Back and click the link on the returned local start page")
     args = parser.parse_args()
     if sys.platform not in ("win32", "linux"):
         parser.error("resize hit test requires Windows or Linux")
@@ -228,11 +266,15 @@ def main():
         parser.error(f"--binary must point to a built {name}")
     try:
         with tempfile.TemporaryDirectory(prefix="aether-host-hit-") as directory:
-            x, y = run_probe(binary, directory)
+            result = run_probe(binary, directory, roundtrip=args.roundtrip)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "Cannot launch or reap owned host"
         parser.exit(1, reason + "\n")
-    print(json.dumps({"scale": 1, "viewport": SIZE, "click": [x, y], "local_about_loaded": True}))
+    first_click, second_click = result if args.roundtrip else (result, None)
+    report = {"scale": 1, "viewport": SIZE, "click": first_click, "local_about_loaded": True}
+    if second_click is not None:
+        report["roundtrip"] = {"click": second_click, "local_about_reopened": True}
+    print(json.dumps(report))
 
 
 if __name__ == "__main__":
