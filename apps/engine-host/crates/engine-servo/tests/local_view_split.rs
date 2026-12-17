@@ -107,11 +107,66 @@ fn expect_motion(pair: &mut LocalViewPair, pages: &mut Pages, selected: Slot, sp
     }
 }
 
+#[derive(Default)]
+struct FirstLocalViewReady {
+    title_matches: bool,
+    url_matches: bool,
+}
+
+impl FirstLocalViewReady {
+    fn record_title(&mut self, title: Option<&str>) {
+        self.title_matches = title == Some("Local");
+    }
+
+    fn record_url(&mut self, current: &str, expected: &str) {
+        self.url_matches = current == expected;
+    }
+
+    fn is_ready(&self) -> bool {
+        self.title_matches && self.url_matches
+    }
+}
+
+#[test]
+fn first_local_view_waits_for_title_and_url_in_either_order() {
+    const EXPECTED: &str = "http://127.0.0.1:41234/";
+    for title_first in [true, false] {
+        let mut ready = FirstLocalViewReady::default();
+        assert!(!ready.is_ready());
+        if title_first {
+            ready.record_title(Some("Local"));
+        } else {
+            ready.record_url(EXPECTED, EXPECTED);
+        }
+        assert!(!ready.is_ready());
+        if title_first {
+            ready.record_url(EXPECTED, EXPECTED);
+        } else {
+            ready.record_title(Some("Local"));
+        }
+        assert!(ready.is_ready());
+    }
+}
+
+#[test]
+fn first_local_view_requires_the_current_exact_own_url() {
+    const EXPECTED: &str = "http://127.0.0.1:41234/";
+    let mut ready = FirstLocalViewReady::default();
+    ready.record_title(Some("Local"));
+    for other in ["http://127.0.0.1:41235/", "http://127.0.0.1:41234/about"] {
+        ready.record_url(EXPECTED, EXPECTED);
+        assert!(ready.is_ready());
+        ready.record_url(other, EXPECTED);
+        assert!(!ready.is_ready());
+    }
+}
+
 #[test]
 fn two_live_surfaces_keep_slot_identity_and_only_one_focus() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port().try_into().unwrap();
+    let expected_url = format!("http://127.0.0.1:{port}/");
     let mut pages = Pages {
         listener,
         documents: 0,
@@ -120,10 +175,26 @@ fn two_live_surfaces_keep_slot_identity_and_only_one_focus() {
     engine.open_local(port);
     engine.focus(true);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while engine.title().as_deref() != Some("Local") {
-        assert!(Instant::now() < deadline, "initial local page timed out");
+    let mut ready = FirstLocalViewReady::default();
+    while !ready.is_ready() {
+        assert!(
+            Instant::now() < deadline,
+            "initial local page timed out: title_matches={} url_matches={}",
+            ready.title_matches,
+            ready.url_matches
+        );
         pages.serve_one();
         engine.tick();
+        // Servo can report a title before it updates the active history URL.
+        // Match the newest URL, like the origin check in from_active.
+        for event in engine.events() {
+            match event {
+                Event::Url(url) => ready.record_url(url.as_str(), &expected_url),
+                Event::Error(_) => panic!("Servo reported an error"),
+                _ => {}
+            }
+        }
+        ready.record_title(engine.title().as_deref());
         let _ = engine.take_frame();
         engine.wait(Duration::from_millis(10));
     }
