@@ -15,7 +15,12 @@ from tempfile import TemporaryDirectory
 _HOST = "127.0.0.1"
 _HEADER_LIMIT = 8192
 _CONNECTION_TIMEOUT = 1.5
-_PAGE = b"<!doctype html><meta charset=utf-8><title>Aether Local HTTPS</title>"
+_PAGE = (
+    b"<!doctype html><meta charset=utf-8><title>Aether Local HTTPS</title>"
+    b"<style>html,body{height:100%;margin:0}body{background:linear-gradient("
+    b"90deg,#175b3d 0%,#175b3d 50%,#266890 50%,#266890 100%)}</style>"
+    b"<body><main>Aether Local HTTPS</main></body>"
+)
 _CERT_CONFIG = """\
 [req]
 distinguished_name = subject
