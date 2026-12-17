@@ -487,11 +487,45 @@ impl Views {
         Ok(events)
     }
 
-    fn resize_selected(&mut self, extent: Extent) -> bool {
-        if let Self::Pair { pair, .. } = self {
-            pair.resize(extent.width(), extent.height(), 1.)
+    fn resize_slot(&mut self, slot: Slot, extent: Extent) -> io::Result<bool> {
+        if let Self::Pair { first, pair } = self {
+            pair.resize_visible_slot(engine_slot(*first, slot), extent.width(), extent.height())
+                .map_err(io::Error::other)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn request_ready_screenshot(
+        &self,
+        slot: Slot,
+        key: FrameKey,
+        extent: Extent,
+        sink: ResizeReply,
+    ) -> bool {
+        if let Self::Pair { first, pair } = self {
+            pair.request_ready_slot_screenshot(engine_slot(*first, slot), move |image| {
+                let frame = image
+                    .filter(|image| image.dimensions() == (extent.width(), extent.height()))
+                    .map(|image| Captured {
+                        key,
+                        extent,
+                        pixels: image.into_raw(),
+                    })
+                    .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
+                sink.replace(Some(frame));
+            })
         } else {
             false
+        }
+    }
+
+    fn paint_pending_screenshot(&self, slot: Slot) -> io::Result<()> {
+        if let Self::Pair { first, pair } = self {
+            pair.paint_pending_slot_screenshot(engine_slot(*first, slot))
+                .map_err(io::Error::other)
+        } else {
+            Err(io::Error::other("AE02 resize lost its local view pair"))
         }
     }
 
@@ -692,21 +726,20 @@ impl Host {
         self.views().engine().focus(false);
     }
 
-    fn resize(&mut self, previous: Surface, viewport: Viewport) -> bool {
+    fn resize(&mut self, previous: Surface, viewport: Viewport) -> io::Result<bool> {
         let slot = previous.view.slot;
         let i = index(slot);
         let Some(binding) = self.bound[i] else {
-            return false;
+            return Ok(false);
         };
         let extent = viewport.extent();
         if previous != binding.surface
             || !self.split
-            || self.views().selected() != Some(slot)
             || viewport.scale() != 1.
             || extent == binding.extent
             || extent.rgba_bytes() > initial_extent().rgba_bytes()
         {
-            return false;
+            return Ok(false);
         }
         let Some(size) = previous
             .size
@@ -714,12 +747,16 @@ impl Host {
             .checked_add(1)
             .and_then(SizeGeneration::new)
         else {
-            return false;
+            return Ok(false);
         };
-        if !self.views_mut().resize_selected(extent) {
-            return false;
+        if !self.views_mut().resize_slot(slot, extent)? {
+            return Ok(false);
         }
-        self.clear_focus();
+        // A different visible slot changes neither the selected route nor
+        // its already-confirmed focus. Resizing the focused slot does both.
+        if self.views().selected() == Some(slot) {
+            self.clear_focus();
+        }
         let surface = Surface {
             view: previous.view,
             size,
@@ -731,7 +768,7 @@ impl Host {
             deadline: Instant::now() + RESIZE_LIMIT,
             reply: None,
         });
-        true
+        Ok(true)
     }
 
     fn change(&mut self, change: Change) -> io::Result<bool> {
@@ -764,7 +801,7 @@ impl Host {
                 }
             }
             // Applied means the resize was requested, not that it painted.
-            Change::Resize(previous, viewport) => Ok(self.resize(previous, viewport)),
+            Change::Resize(previous, viewport) => self.resize(previous, viewport),
             Change::Close(_) | Change::Select(_) => Ok(false),
         }
     }
@@ -804,7 +841,10 @@ impl Host {
         let view = input.surface.view;
         if !self.focus_valid
             || self.views().selected() != Some(view.slot)
-            || self.resize.is_some()
+            || self
+                .resize
+                .as_ref()
+                .is_some_and(|resize| resize.surface.view == view)
             || self.bound[index(view.slot)].is_none_or(|binding| input.surface != binding.surface)
             || !self.focused.permits(self.session, &input)
         {
@@ -930,24 +970,14 @@ impl Host {
             let sink = Rc::clone(&reply);
             if !self
                 .views()
-                .engine()
-                .request_ready_screenshot(move |image| {
-                    let frame = image
-                        .filter(|image| image.dimensions() == (extent.width(), extent.height()))
-                        .map(|image| Captured {
-                            key,
-                            extent,
-                            pixels: image.into_raw(),
-                        })
-                        .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
-                    sink.replace(Some(frame));
-                })
+                .request_ready_screenshot(resize.surface.view.slot, key, extent, sink)
             {
-                return Err(io::Error::other("AE02 selected view cannot capture resize"));
+                return Err(io::Error::other("AE02 view cannot capture resize"));
             }
             resize.reply = Some(reply);
         }
-        self.views().engine().paint_pending_screenshot();
+        self.views()
+            .paint_pending_screenshot(resize.surface.view.slot)?;
         let completed = resize
             .reply
             .as_ref()
