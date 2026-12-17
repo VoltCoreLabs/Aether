@@ -1118,7 +1118,7 @@ fn main() -> io::Result<()> {
         client,
         notices,
         joined,
-    } = Transport::launch(&path)?;
+    } = Transport::launch(&path, mode)?;
     let shutdown = client.clone();
     let failed = Rc::new(Cell::new(false));
     let app_failed = failed.clone();

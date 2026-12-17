@@ -1,4 +1,5 @@
 //! Private transport for the fixed, local AE02 demo.
+use super::RunMode;
 use std::{
     io::{self, BufReader, Read, Write},
     num::NonZeroUsize,
@@ -324,8 +325,25 @@ pub(super) struct Transport {
     pub(super) joined: JoinHandle<io::Result<()>>,
 }
 
+fn local_host_command(executable: &Path, mode: RunMode) -> Process {
+    let theme = match mode {
+        RunMode::Manual => "light-lavender",
+        // The fixed pixel checks use the built-in pages' base light tokens.
+        RunMode::Check => "light",
+    };
+    let mut command = Process::new(executable);
+    command
+        .args(["--stream", "--split-v2"])
+        .env_remove("AETHER_GPU")
+        .env("AETHER_THEME", theme)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
 impl Transport {
-    pub(super) fn launch(path: &Path) -> io::Result<Self> {
+    pub(super) fn launch(path: &Path, mode: RunMode) -> io::Result<Self> {
         // Only a deliberately supplied local binary: no PATH search, default
         // engine launcher, build fallback, AE01 probing, or external URL.
         let executable = path.canonicalize()?;
@@ -339,16 +357,7 @@ impl Transport {
                 return Err(io::Error::other("missing adjacent AE02 ANGLE DLL"));
             }
         }
-        let mut host = OwnedHost(
-            Process::new(executable)
-                .args(["--stream", "--split-v2"])
-                .env_remove("AETHER_GPU")
-                .env("AETHER_THEME", "light-lavender")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
+        let mut host = OwnedHost(local_host_command(&executable, mode).spawn()?);
         let stdin = host.0.stdin.take().ok_or_else(closed)?;
         let stdout = host.0.stdout.take().ok_or_else(closed)?;
         let (commands, to_host) = async_channel::bounded(LANE_CAPACITY);
@@ -409,6 +418,31 @@ impl Transport {
 mod tests {
     use super::*;
     use render_bridge::split::{Change, FrameKey, FrameSequence, RequestId};
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn native_check_uses_base_fixture_theme_but_manual_keeps_lavender() {
+        for (args, theme) in [
+            (&["--check", "trusted host"][..], "light"),
+            (&["trusted host"][..], "light-lavender"),
+        ] {
+            let (mode, path) = crate::options(args.iter().copied().map(OsString::from)).unwrap();
+            let child = local_host_command(&path, mode);
+            assert_eq!(child.get_program(), OsStr::new("trusted host"));
+            assert!(
+                child
+                    .get_args()
+                    .eq(["--stream", "--split-v2"].map(OsStr::new))
+            );
+            let env = |key: &str| {
+                child
+                    .get_envs()
+                    .find_map(|(name, value)| (name == key).then_some(value))
+            };
+            assert_eq!(env("AETHER_THEME"), Some(Some(OsStr::new(theme))));
+            assert_eq!(env("AETHER_GPU"), Some(None));
+        }
+    }
 
     fn frame_key(slot: Slot) -> FrameKey {
         FrameKey {
