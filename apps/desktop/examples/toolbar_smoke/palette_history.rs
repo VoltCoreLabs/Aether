@@ -352,7 +352,8 @@ impl Probe {
                     return true;
                 }
                 // Place focus on the surviving native chrome, not the retired view.
-                window.focus(&page.address_focus, cx);
+                let address = page.address_focus.clone();
+                window.focus(&address, cx);
                 self.stage = Stage::Open(Attempt::Eof(Direction::Back));
             }
             _ => {}
