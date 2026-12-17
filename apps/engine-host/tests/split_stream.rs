@@ -6,7 +6,7 @@ use std::io::Read;
 #[cfg(feature = "split-v2")]
 use std::io::Write;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,14 @@ fn run_host(
     args: &[&str],
     drive: impl FnOnce(ChildStdin, BufReader<ChildStdout>) + Send + 'static,
 ) {
+    run_host_with_deadline_context(args, drive, || {});
+}
+
+fn run_host_with_deadline_context(
+    args: &[&str],
+    drive: impl FnOnce(ChildStdin, BufReader<ChildStdout>) + Send + 'static,
+    on_deadline: impl FnOnce(),
+) {
     let mut host = OwnedHost::start(args);
     let stdin = host.0.stdin.take().unwrap();
     let stdout = BufReader::new(host.0.stdout.take().unwrap());
@@ -69,6 +77,9 @@ fn run_host(
         let _ = done.try_send(());
     });
     let outcome = done_rx.recv_timeout(TEST_DEADLINE);
+    if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)) {
+        on_deadline();
+    }
     if outcome.is_err() {
         // Only this test's child can hold the pipe open. Reap it before
         // joining the protocol driver, including after a panic.
@@ -123,6 +134,103 @@ fn the_actual_default_stream_still_uses_ae01() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PageKeyStage {
+    FirstFrame,
+    Down,
+    Up,
+}
+
+#[derive(Debug, Default)]
+struct PageKeyFrames {
+    seen: usize,
+    last_frame: Option<(usize, u32, u32)>,
+    eligible: usize,
+    with_badge: usize,
+    last_eligible_badge_row: Option<usize>,
+    badge_row_range: Option<(usize, usize)>,
+    accepted_row: Option<usize>,
+}
+
+#[derive(Default)]
+struct PageKeyProgress {
+    stage: Option<PageKeyStage>,
+    committed_about: bool,
+    frames_read: usize,
+    stages: [PageKeyFrames; 3],
+}
+
+impl PageKeyProgress {
+    fn record(
+        &mut self,
+        stage: PageKeyStage,
+        (width, height): (u32, u32),
+        eligible_badge: Option<Option<usize>>,
+        accepted_row: Option<usize>,
+    ) {
+        self.frames_read += 1;
+        let frames = &mut self.stages[stage as usize];
+        frames.seen += 1;
+        frames.last_frame = Some((self.frames_read, width, height));
+        if let Some(badge) = eligible_badge {
+            frames.eligible += 1;
+            frames.last_eligible_badge_row = badge;
+            if let Some(row) = badge {
+                frames.with_badge += 1;
+                frames.badge_row_range = Some(
+                    frames
+                        .badge_row_range
+                        .map_or((row, row), |(min, max)| (min.min(row), max.max(row))),
+                );
+            }
+        }
+        if accepted_row.is_some() {
+            frames.accepted_row = accepted_row;
+        }
+    }
+
+    fn summary(&self) -> String {
+        let [first, down, up] = &self.stages;
+        // AE01 does not carry a generation. Ordinal counts only stdout frames
+        // read during these proof stages, not renderer/viewport epochs.
+        format!(
+            "AE01 page keys: stage={:?} committed_about={} frames_read={} \
+             last_frame=(ordinal,width,height), no wire generation; \
+             FirstFrame={first:?}; Down={down:?}; Up={up:?}",
+            self.stage, self.committed_about, self.frames_read
+        )
+    }
+}
+
+#[test]
+fn page_key_deadline_context_distinguishes_ineligible_and_missing_badge_frames() {
+    use PageKeyStage::{Down, FirstFrame, Up};
+    let mut progress = PageKeyProgress {
+        stage: Some(Down),
+        committed_about: true,
+        ..PageKeyProgress::default()
+    };
+    progress.record(FirstFrame, (320, 180), None, None);
+    progress.record(FirstFrame, (320, 176), Some(Some(41)), Some(41));
+    progress.record(Down, (320, 176), Some(Some(34)), None);
+    progress.record(Down, (320, 176), Some(None), None);
+    progress.record(Down, (320, 176), Some(Some(37)), None);
+    progress.record(Down, (320, 176), Some(None), None);
+    let first = &progress.stages[FirstFrame as usize];
+    assert_eq!((first.seen, first.eligible, first.with_badge), (2, 1, 1));
+    assert_eq!(first.accepted_row, Some(41));
+    let down = &progress.stages[Down as usize];
+    assert_eq!(down.last_frame, Some((6, 320, 176)));
+    assert_eq!((down.seen, down.eligible, down.with_badge), (4, 4, 2));
+    assert_eq!(down.badge_row_range, Some((34, 37)));
+    assert_eq!(down.last_eligible_badge_row, None);
+    assert_eq!(down.accepted_row, None);
+    assert_eq!(progress.stages[Up as usize].seen, 0);
+    let message = progress.summary();
+    assert!(message.contains("stage=Some(Down) committed_about=true frames_read=6"));
+    assert!(message.contains("no wire generation"));
+}
+
 #[test]
 fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
     use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
@@ -147,9 +255,11 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
         })
     }
 
-    run_host(
+    let progress = Arc::new(Mutex::new(PageKeyProgress::default()));
+    let driver_progress = Arc::clone(&progress);
+    run_host_with_deadline_context(
         &["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG],
-        |mut input, mut output| {
+        move |mut input, mut output| {
             legacy::handshake(&mut output).unwrap();
             let mut start = None;
             let mut advertised = false;
@@ -172,42 +282,62 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
             send(Control::Resize(320, HEIGHT as u32, 1.));
             send(Control::Navigate(about.clone()));
             let mut committed = false;
-            let mut badge_at = |wanted: &dyn Fn(usize) -> bool| loop {
-                match legacy::read_packet(&mut output).unwrap() {
-                    Packet::Event(text) if text == PAGE_SCROLL_KEYS_EVENT => {
-                        panic!("page keys were advertised twice")
-                    }
-                    Packet::Event(text) => {
-                        if let Some(address) = text.strip_prefix("AETHER_URL=") {
-                            if committed {
-                                assert_eq!(address, about, "page scroll navigated");
+            let mut badge_at = |stage, wanted: &dyn Fn(usize) -> bool| {
+                driver_progress.lock().unwrap().stage = Some(stage);
+                loop {
+                    let packet = legacy::read_packet(&mut output)
+                        .unwrap_or_else(|error| panic!("AE01 {stage:?} read failed: {error}"));
+                    match packet {
+                        Packet::Event(text) if text == PAGE_SCROLL_KEYS_EVENT => {
+                            panic!("page keys were advertised twice")
+                        }
+                        Packet::Event(text) => {
+                            if let Some(address) = text.strip_prefix("AETHER_URL=") {
+                                if committed {
+                                    assert_eq!(address, about, "page scroll navigated");
+                                }
+                                committed |= address == about;
+                                driver_progress.lock().unwrap().committed_about = committed;
                             }
-                            committed |= address == about;
+                            assert!(!text.starts_with("AETHER_ERROR="), "local page failed");
                         }
-                        assert!(!text.starts_with("AETHER_ERROR="), "local page failed");
-                    }
-                    Packet::Frame {
-                        width: 320,
-                        height,
-                        rgba,
-                    } if height == HEIGHT as u32 && committed => {
-                        if let Some(row) = badge_row(&rgba)
-                            && wanted(row)
-                        {
-                            break row;
+                        Packet::Frame {
+                            width,
+                            height,
+                            rgba,
+                        } => {
+                            let eligible_badge =
+                                (width == 320 && height == HEIGHT as u32 && committed)
+                                    .then(|| badge_row(&rgba));
+                            let accepted = eligible_badge.flatten().filter(|&row| wanted(row));
+                            driver_progress.lock().unwrap().record(
+                                stage,
+                                (width, height),
+                                eligible_badge,
+                                accepted,
+                            );
+                            if let Some(row) = accepted {
+                                break row;
+                            }
                         }
                     }
-                    Packet::Frame { .. } => {}
                 }
             };
-            let initial_row = badge_at(&|row| row > 24);
+            let initial_row = badge_at(PageKeyStage::FirstFrame, &|row| row > 24);
             send(Control::Focus(true));
             send(Control::PageDown);
-            let down_row = badge_at(&|row| row + 12 <= initial_row);
+            let down_row = badge_at(PageKeyStage::Down, &|row| row + 12 <= initial_row);
             send(Control::PageUp);
-            assert!(badge_at(&|row| row == initial_row) > down_row);
+            assert!(badge_at(PageKeyStage::Up, &|row| row == initial_row) > down_row);
             drop(input);
             std::io::copy(&mut output, &mut std::io::sink()).unwrap();
+        },
+        || {
+            let context = progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .summary();
+            eprintln!("{context}");
         },
     );
 }
