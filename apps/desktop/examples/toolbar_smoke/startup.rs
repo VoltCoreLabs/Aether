@@ -10,6 +10,7 @@ use gpui::{
 use render_bridge::control::Control;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 #[path = "startup_fixture.rs"]
@@ -91,13 +92,13 @@ fn toolbar_stops(
     cx: &mut App,
     address: &FocusHandle,
     web: &FocusHandle,
-) -> Option<usize> {
+) -> Option<Vec<Option<FocusHandle>>> {
     window.focus(address, cx);
-    let mut toolbar = 0;
+    let mut toolbar = Vec::new();
     for _ in 0..16 {
         history_press(window, cx, "tab", None);
         if !web.is_focused(window) {
-            toolbar += 1;
+            toolbar.push(window.focused(cx));
         }
         if address.is_focused(window) {
             return Some(toolbar);
@@ -106,12 +107,22 @@ fn toolbar_stops(
     None
 }
 
-fn click_navigation_strip(window: &mut Window, cx: &mut App, width: f32, height: f32) {
-    // Same positions before and after the frame. The post-release receipt
-    // proves that all three of these rendered targets actually dispatch.
-    for column in [0., 1., 2.] {
+struct PointerAudit<'a> {
+    sender: &'a SyncSender<Control>,
+    tab_focus: [Option<&'a FocusHandle>; 3],
+}
+
+fn click_navigation_strip(
+    window: &mut Window,
+    cx: &mut App,
+    width: f32,
+    height: f32,
+    audit: Option<PointerAudit<'_>>,
+) {
+    for (index, column) in [0., 1., 2.].into_iter().enumerate() {
         let position = point(px(8. + width / 2. + column * (width + 4.)), px(height / 2.));
-        window.dispatch_event(
+        let before = audit.as_ref().and_then(|_| window.focused(cx));
+        let down = window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 position,
                 button: MouseButton::Left,
@@ -120,7 +131,8 @@ fn click_navigation_strip(window: &mut Window, cx: &mut App, width: f32, height:
             }),
             cx,
         );
-        window.dispatch_event(
+        let at_down = audit.as_ref().and_then(|_| window.focused(cx));
+        let up = window.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
                 position,
                 button: MouseButton::Left,
@@ -129,6 +141,25 @@ fn click_navigation_strip(window: &mut Window, cx: &mut App, width: f32, height:
             }),
             cx,
         );
+        if let Some(audit) = &audit {
+            let target = fixture::POINTER_TARGETS[index];
+            let after = window.focused(cx);
+            let expected = audit.tab_focus[index];
+            println!(
+                "Aether startup toolbar ready pointer {target}: logical_point={position:?} \
+                 tab_focus={expected:?} before={before:?} down={at_down:?} up={after:?} \
+                 matches_tab_on_down={} down_default_prevented={} up_default_prevented={}",
+                expected.is_some_and(|handle| at_down.as_ref() == Some(handle)),
+                down.default_prevented,
+                up.default_prevented,
+            );
+            // FIFO observation only: the same next click is dispatched without
+            // waiting for an acknowledgement or retrying any input.
+            audit
+                .sender
+                .try_send(Control::Text(fixture::POINTER_FENCES[index]))
+                .expect("ready pointer FIFO fence");
+        }
     }
 }
 
@@ -188,8 +219,8 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                     let metrics = page.toolbar_density.metrics();
                     probe_wait_reasons(window);
                     held_stops = Some(toolbar_stops(window, cx, &address, &web)
-                        .expect("waiting toolbar Tab cycle"));
-                    click_navigation_strip(window, cx, metrics.button, metrics.height);
+                        .expect("waiting toolbar Tab cycle").len());
+                    click_navigation_strip(window, cx, metrics.button, metrics.height, None);
                     for key in ["ctrl-r", "f5", "alt-left", "alt-right"] {
                         history_press(window, cx, key, None);
                     }
@@ -211,14 +242,31 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                     let sender = page.input.as_ref().expect("same ready stream").clone();
                     let (address, web) = (page.address_focus.clone(), page.focus.clone());
                     let metrics = page.toolbar_density.metrics();
+                    let stops = toolbar_stops(window, cx, &address, &web).expect("ready toolbar Tab cycle");
                     assert_eq!(
-                        toolbar_stops(window, cx, &address, &web),
+                        Some(stops.len()),
                         held_stops.map(|held| held + 3),
                         "exactly the three navigation stops must reappear with the first frame"
                     );
-                    click_navigation_strip(window, cx, metrics.button, metrics.height);
+                    // Navigation buttons precede the address field in the drawn
+                    // toolbar. Reuse the actual forward Tab walk already made.
+                    let [.., back, forward, reload, _] = stops.as_slice() else {
+                        panic!("ready toolbar Tab cycle did not contain the navigation strip");
+                    };
+                    println!(
+                        "Aether startup toolbar ready viewport={:?} scale={} visible={} active={} \
+                         (logical viewport, not measured button bounds)",
+                        window.viewport_size(), window.scale_factor(),
+                        window.is_visible(), window.is_window_active(),
+                    );
+                    click_navigation_strip(window, cx, metrics.button, metrics.height, Some(PointerAudit {
+                        sender: &sender,
+                        tab_focus: [back.as_ref(), forward.as_ref(), reload.as_ref()],
+                    }));
                     window.focus(&web, cx);
                     assert!(web.is_focused(window));
+                    sender.try_send(Control::Text(fixture::BEGIN_SHORTCUTS))
+                        .expect("ready pointer/shortcut FIFO boundary");
                     for key in ["ctrl-r", "f5", "alt-left", "alt-right"] {
                         history_press(window, cx, key, None);
                     }

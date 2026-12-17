@@ -5,6 +5,9 @@ use std::io::{self, Read, Write};
 
 pub(super) const PRE_AUDIT: char = 'P';
 pub(super) const RELEASE: char = 'R';
+pub(super) const POINTER_FENCES: [char; 3] = ['1', '2', '3'];
+pub(super) const POINTER_TARGETS: [&str; 3] = ["Back", "Forward", "Reload"];
+pub(super) const BEGIN_SHORTCUTS: char = 'K';
 pub(super) const POST_AUDIT: char = 'C';
 pub(super) const HOLDING: &str = "toolbar fixture: first frame held";
 pub(super) const PRE_OK: &str = "toolbar fixture: held input audit passed";
@@ -56,6 +59,8 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Resul
     title(output, HOLDING)?;
     let mut state = State::Held;
     let mut received = 0;
+    let mut clicks_audited = 0;
+    let mut shortcuts = false;
     while let Some(command) = Control::read(input)? {
         match command {
             Control::Text(PRE_AUDIT) if state == State::Held => {
@@ -67,14 +72,53 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Resul
                 frame(output)?;
                 title(output, LIVE)?;
             }
-            Control::Text(POST_AUDIT) if state == State::Released && received == EXPECTED.len() => {
+            Control::Text(marker) if POINTER_FENCES.contains(&marker) => {
+                let target = POINTER_TARGETS
+                    .get(clicks_audited)
+                    .unwrap_or(&"extra pointer");
+                if state != State::Released
+                    || POINTER_FENCES.get(clicks_audited) != Some(&marker)
+                    || received != clicks_audited + 1
+                {
+                    return Err(io::Error::other(format!(
+                        "ready pointer fence {target}: marker={marker:?}, audited={clicks_audited}, received={received}"
+                    )));
+                }
+                clicks_audited += 1;
+            }
+            Control::Text(BEGIN_SHORTCUTS)
+                if state == State::Released
+                    && clicks_audited == POINTER_FENCES.len()
+                    && received == clicks_audited
+                    && !shortcuts =>
+            {
+                shortcuts = true;
+            }
+            Control::Text(POST_AUDIT)
+                if state == State::Released && shortcuts && received == EXPECTED.len() =>
+            {
                 state = State::Checked;
                 title(output, POST_OK)?;
             }
             Control::Back | Control::Forward | Control::Reload => {
-                if state != State::Released || EXPECTED.get(received) != Some(&command) {
+                let expected = EXPECTED.get(received);
+                if state != State::Released
+                    || expected != Some(&command)
+                    || (!shortcuts
+                        && (clicks_audited == POINTER_FENCES.len() || received != clicks_audited))
+                {
+                    let source = if state != State::Released {
+                        "outside ready input"
+                    } else if shortcuts {
+                        "shortcut"
+                    } else {
+                        POINTER_TARGETS
+                            .get(clicks_audited)
+                            .copied()
+                            .unwrap_or("before shortcut boundary")
+                    };
                     return Err(io::Error::other(format!(
-                        "unexpected toolbar command at fixture index {received}: {command:?}"
+                        "unexpected toolbar command at fixture index {received}: source={source}, got={command:?}, expected={expected:?}"
                     )));
                 }
                 received += 1;
@@ -115,8 +159,21 @@ mod tests {
         let input = commands(
             [Control::Text(PRE_AUDIT), Control::Text(RELEASE)]
                 .into_iter()
-                .chain(EXPECTED)
-                .chain([Control::Focus(true), Control::Text(POST_AUDIT)]),
+                .chain([
+                    Control::Back,
+                    Control::Text(POINTER_FENCES[0]),
+                    Control::Forward,
+                    Control::Text(POINTER_FENCES[1]),
+                    Control::Reload,
+                    Control::Text(POINTER_FENCES[2]),
+                    Control::Text(BEGIN_SHORTCUTS),
+                    Control::Focus(true),
+                    Control::Reload,
+                    Control::Reload,
+                    Control::Back,
+                    Control::Forward,
+                    Control::Text(POST_AUDIT),
+                ]),
         );
         let mut output = Vec::new();
         serve(&mut input.as_slice(), &mut output).unwrap();
@@ -159,6 +216,60 @@ mod tests {
                 assert!(wire.is_empty(), "the fixture emitted a premature frame");
             }
         }
+    }
+
+    #[test]
+    fn ready_pointer_fence_identifies_a_miss_before_a_later_reload() {
+        for (events, clue) in [
+            (
+                vec![Control::Text(POINTER_FENCES[0]), Control::Reload],
+                "ready pointer fence Back",
+            ),
+            (
+                vec![Control::Reload, Control::Text(POINTER_FENCES[0])],
+                "source=Back, got=Reload",
+            ),
+            (
+                vec![
+                    Control::Back,
+                    Control::Text(POINTER_FENCES[0]),
+                    Control::Text(POINTER_FENCES[1]),
+                ],
+                "ready pointer fence Forward",
+            ),
+        ] {
+            let input = commands(
+                [Control::Text(PRE_AUDIT), Control::Text(RELEASE)]
+                    .into_iter()
+                    .chain(events),
+            );
+            let mut output = Vec::new();
+            let error = serve(&mut input.as_slice(), &mut output).unwrap_err();
+            assert!(error.to_string().contains(clue), "{error}");
+        }
+    }
+
+    #[test]
+    fn shortcut_commands_cannot_arrive_before_the_boundary() {
+        let input = commands([
+            Control::Text(PRE_AUDIT),
+            Control::Text(RELEASE),
+            Control::Back,
+            Control::Text(POINTER_FENCES[0]),
+            Control::Forward,
+            Control::Text(POINTER_FENCES[1]),
+            Control::Reload,
+            Control::Text(POINTER_FENCES[2]),
+            Control::Reload,
+        ]);
+        let mut output = Vec::new();
+        let error = serve(&mut input.as_slice(), &mut output).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("source=before shortcut boundary"),
+            "{error}"
+        );
     }
 
     #[test]
