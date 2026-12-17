@@ -282,6 +282,88 @@ impl LocalViewPair {
         self.engine.resize(width, height, scale)
     }
 
+    /// Resize one visible software slot without selecting or focusing it.
+    pub fn resize_visible_slot(
+        &mut self,
+        slot: Slot,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, &'static str> {
+        if self.engine.visible_view().is_none() {
+            return Ok(false);
+        }
+        if slot == self.selected {
+            return Ok(self.resize(width, height, 1.));
+        }
+        self.sync_peer_visibility();
+        if self.parked.probe.hidden.get()
+            || !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+        {
+            return Ok(false);
+        }
+        self.with_parked_context(|| {
+            let view = &self.parked.view;
+            let mut factor = view.hidpi_scale_factor();
+            factor.0 = 1.;
+            view.set_hidpi_scale_factor(factor);
+            view.resize((width, height).into());
+        })?;
+        self.parked.size = (width, height);
+        Ok(true)
+    }
+
+    /// The callback owns Servo's fenced pixels for the requested slot only.
+    pub fn request_ready_slot_screenshot(
+        &self,
+        slot: Slot,
+        reply: impl FnOnce(Option<servo::RgbaImage>) + 'static,
+    ) -> bool {
+        if slot == self.selected {
+            return self.engine.request_ready_screenshot(reply);
+        }
+        if self.parked.probe.hidden.get() {
+            return false;
+        }
+        self.parked
+            .view
+            .take_screenshot(None, |result| reply(result.ok()));
+        true
+    }
+
+    /// Allow the fenced screenshot paint to run without another RGBA readback.
+    pub fn paint_pending_slot_screenshot(&self, slot: Slot) -> Result<(), &'static str> {
+        if slot == self.selected {
+            self.engine.paint_pending_screenshot();
+            return Ok(());
+        }
+        let peer = &self.parked;
+        if peer.probe.hidden.get() {
+            return Err("cannot paint a hidden split peer");
+        }
+        if peer.probe.frame.get() == FrameState::Ready {
+            self.with_parked_context(|| {
+                peer.probe.frame.set(FrameState::Consumed);
+                peer.view.paint();
+            })?;
+        }
+        Ok(())
+    }
+
+    fn with_parked_context(&self, work: impl FnOnce()) -> Result<(), &'static str> {
+        let activate = self.parked.context.make_current();
+        if activate.is_ok() {
+            work();
+        }
+        // An unsuccessful activation can also leave the selected context
+        // non-current. Treat any failed restore as an unusable session.
+        self.engine
+            .context
+            .make_current()
+            .map_err(|_| "restore selected local surface")?;
+        activate.map_err(|_| "activate split peer surface")
+    }
+
     /// Pump both documents. Drain peer notifications separately so they cannot
     /// accumulate between switches or masquerade as active-view events.
     pub fn tick(&mut self) -> Result<Vec<Event>, &'static str> {
