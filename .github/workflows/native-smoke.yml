@@ -325,12 +325,28 @@ jobs:
             wait "$owned" 2>/dev/null || true
           }
           trap cleanup EXIT
-          id=$(timeout 15s xdotool search --sync --all --onlyvisible --pid "$owned" --name '^Aether • AE02 local split$') ||
-            { echo 'AE02 Xvfb: owned visible window not found'; exit 1; }
-          [[ "$id" =~ ^[0-9]+$ ]] || { echo 'AE02 Xvfb: expected exactly one owned window'; exit 1; }
-          test "$(xdotool getwindowpid "$id")" = "$owned" &&
-            timeout 5s xdotool windowfocus --sync "$id" ||
-            { echo 'AE02 Xvfb: owned window did not receive focus'; exit 1; }
+          if ! id=$(timeout 15s xdotool search --sync --all --onlyvisible --pid "$owned"); then
+            if jobs -pr | grep -Fxq "$owned"; then
+              echo 'AE02 Xvfb: own process still alive, no mapped PID window'
+            else
+              status=0
+              wait "$owned" || status=$?
+              printf 'AE02 Xvfb: own process exited before a mapped PID window (exit=%s)\n' "$status"
+            fi
+            exit 1
+          fi
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo 'AE02 Xvfb: mapped PID window was absent or ambiguous'; exit 1; }
+          # search --name reads legacy WM_NAME as STRING. getwindowname
+          # prefers _NET_WM_NAME, where GPUI publishes the UTF-8 title.
+          title=$(timeout 3s xdotool getwindowname "$id") &&
+            [[ "$title" == 'Aether • AE02 local split' ]] ||
+            { echo 'AE02 Xvfb: mapped PID window did not have the exact UTF-8 title'; exit 1; }
+          test "$(timeout 3s xdotool getwindowpid "$id")" = "$owned" &&
+            timeout 5s xdotool windowfocus --sync "$id" &&
+            test "$(timeout 3s xdotool getwindowfocus -f)" = "$id" &&
+            test "$(timeout 3s xdotool getwindowpid "$id")" = "$owned" ||
+            { echo 'AE02 Xvfb: could not confirm focus on the mapped PID window'; exit 1; }
+          echo 'AE02 Xvfb: one owned mapped window, exact title and focus confirmed'
           wait "$owned"
           """
                   command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
