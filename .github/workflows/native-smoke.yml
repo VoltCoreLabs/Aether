@@ -196,7 +196,7 @@ jobs:
           unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
           report="$evidence/aether-toolbar-startup.log"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            "$smoke" --startup-toolbar-navigation | tee "$report"
+            "$smoke" --startup-toolbar-navigation-windows-ci | tee "$report"
           else
             xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
               "$smoke" --startup-toolbar-navigation | tee "$report"

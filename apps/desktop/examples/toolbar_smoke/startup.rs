@@ -1,4 +1,4 @@
-//! Drive the actual browser toolbar on its own hidden native window.
+//! Drive the actual browser toolbar on its own native test window.
 use super::{
     App, ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId, Window,
     bind_chrome_keys, history_press, toolbar,
@@ -9,6 +9,7 @@ use gpui::{
 };
 use render_bridge::control::Control;
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::rc::Rc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -22,6 +23,66 @@ const STOCK_SHAPED_HISTORY: HistoryAvailability = HistoryAvailability::Snapshot 
     forward: true,
 };
 
+fn hosted_windows_fixture(
+    target_windows: bool,
+    github_actions: Option<&OsStr>,
+    runner_os: Option<&OsStr>,
+    runner_environment: Option<&OsStr>,
+) -> bool {
+    target_windows
+        && github_actions == Some(OsStr::new("true"))
+        && runner_os == Some(OsStr::new("Windows"))
+        && runner_environment == Some(OsStr::new("github-hosted"))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NativePlacement {
+    width: f32,
+    height: f32,
+    scale: f32,
+    visible: bool,
+    active: bool,
+}
+
+impl NativePlacement {
+    fn covers_navigation_strip(self, button_width: f32, toolbar_height: f32) -> bool {
+        // Match the left inset, three buttons and two gaps used by the click probe.
+        let strip_width = 8. + 3. * button_width + 2. * 4.;
+        self.visible
+            && self.active
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.scale.is_finite()
+            && self.width >= strip_width
+            && self.height >= toolbar_height
+            && self.scale > 0.
+    }
+}
+
+fn check_native_placement(
+    window: &Window,
+    button_width: f32,
+    toolbar_height: f32,
+    checkpoint: &'static str,
+    blocked: &mut Option<(&'static str, NativePlacement)>,
+) -> bool {
+    let size = window.viewport_size();
+    let placement = NativePlacement {
+        width: size.width.into(),
+        height: size.height.into(),
+        scale: window.scale_factor(),
+        visible: window.is_visible(),
+        active: window.is_window_active(),
+    };
+    if !placement.covers_navigation_strip(button_width, toolbar_height) {
+        *blocked = Some((checkpoint, placement));
+        return false;
+    }
+    *blocked = None;
+    println!("Aether startup toolbar Windows CI {checkpoint} native placement: {placement:?}");
+    true
+}
+
 pub(super) fn try_run() -> bool {
     if std::env::args_os()
         .skip(1)
@@ -32,10 +93,24 @@ pub(super) fn try_run() -> bool {
         return true;
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !args.iter().any(|arg| arg == "--startup-toolbar-navigation") {
+    let windows_ci = args
+        .iter()
+        .any(|arg| arg == "--startup-toolbar-navigation-windows-ci");
+    if !windows_ci && !args.iter().any(|arg| arg == "--startup-toolbar-navigation") {
         return false;
     }
     assert_eq!(args.len(), 1, "the native startup probe is its own mode");
+    if windows_ci {
+        assert!(
+            hosted_windows_fixture(
+                cfg!(windows),
+                std::env::var_os("GITHUB_ACTIONS").as_deref(),
+                std::env::var_os("RUNNER_OS").as_deref(),
+                std::env::var_os("RUNNER_ENVIRONMENT").as_deref(),
+            ),
+            "the visible toolbar fixture requires a GitHub-hosted Windows runner"
+        );
+    }
     assert!(
         std::env::var_os("AETHER_ENGINE_HOST").is_none()
             && std::env::var_os("AETHER_WEBVIEW").is_none(),
@@ -51,9 +126,7 @@ pub(super) fn try_run() -> bool {
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
-        let options = WindowOptions {
-            show: false,
-            focus: false,
+        let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(840.), px(480.)),
@@ -61,12 +134,18 @@ pub(super) fn try_run() -> bool {
             ))),
             ..WindowOptions::default()
         };
+        // Apply Windows' native placement on open with the default show/focus.
+        // Do not call activate_window: GPUI's Windows implementation injects Alt.
+        if !windows_ci {
+            options.show = false;
+            options.focus = false;
+        }
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx))
         });
         cx.spawn(async move |cx| {
             match open.await {
-                Ok(handle) => finished.set(check(handle.into(), cx).await),
+                Ok(handle) => finished.set(check(handle.into(), cx, windows_ci).await),
                 Err(error) => eprintln!("Opening own startup toolbar window failed: {error}"),
             }
             cx.update(|cx| cx.quit());
@@ -181,11 +260,12 @@ fn probe_wait_reasons(window: &Window) {
     println!("Aether startup toolbar: three wait labels found in the real GPUI AccessKit update");
 }
 
-async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
+async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp, windows_ci: bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut stage = Stage::WaitingForHeld;
     let mut route: Option<StreamRoute> = None;
     let mut held_stops = None;
+    let mut blocked_placement = None;
     while Instant::now() < deadline {
         cx.background_executor()
             .timer(Duration::from_millis(32))
@@ -210,13 +290,18 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                     && page.history == STOCK_SHAPED_HISTORY =>
                 {
                     assert!(page.content_surface() == ContentSurface::AwaitingFrame && page.frame.is_none());
+                    let metrics = page.toolbar_density.metrics();
+                    if windows_ci && !check_native_placement(
+                        window, metrics.button, metrics.height, "held", &mut blocked_placement,
+                    ) {
+                        return None;
+                    }
                     let sender = page.input.as_ref().expect("live waiting stream").clone();
                     route = Some(StreamRoute {
                         binding: page.registry.for_tab(page.tab).expect("waiting route binding"),
                         epoch: page.registry.engine_epoch(),
                     });
                     let (address, web) = (page.address_focus.clone(), page.focus.clone());
-                    let metrics = page.toolbar_density.metrics();
                     probe_wait_reasons(window);
                     held_stops = Some(toolbar_stops(window, cx, &address, &web)
                         .expect("waiting toolbar Tab cycle").len());
@@ -239,9 +324,14 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
                     && page.content_surface() == ContentSurface::Live =>
                 {
                     assert!(page.frame.is_some() && page.history == STOCK_SHAPED_HISTORY);
+                    let metrics = page.toolbar_density.metrics();
+                    if windows_ci && !check_native_placement(
+                        window, metrics.button, metrics.height, "ready", &mut blocked_placement,
+                    ) {
+                        return None;
+                    }
                     let sender = page.input.as_ref().expect("same ready stream").clone();
                     let (address, web) = (page.address_focus.clone(), page.focus.clone());
-                    let metrics = page.toolbar_density.metrics();
                     let stops = toolbar_stops(window, cx, &address, &web).expect("ready toolbar Tab cycle");
                     assert_eq!(
                         Some(stops.len()),
@@ -294,6 +384,86 @@ async fn check(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
             }
         }
     }
+    if let Some((checkpoint, placement)) = blocked_placement {
+        eprintln!(
+            "Aether startup toolbar Windows CI blocked at {checkpoint} before input: {placement:?}"
+        );
+    }
     eprintln!("Native toolbar startup probe deadline: {stage:?}");
     false
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{NativePlacement, OsStr, hosted_windows_fixture};
+
+    #[test]
+    fn visible_fixture_only_accepts_a_hosted_windows_job() {
+        let actions = Some(OsStr::new("true"));
+        let windows = Some(OsStr::new("Windows"));
+        let hosted = Some(OsStr::new("github-hosted"));
+        assert!(hosted_windows_fixture(true, actions, windows, hosted));
+        assert!(!hosted_windows_fixture(false, actions, windows, hosted));
+        assert!(!hosted_windows_fixture(true, None, windows, hosted));
+        assert!(!hosted_windows_fixture(true, actions, None, hosted));
+        assert!(!hosted_windows_fixture(true, actions, windows, None));
+        assert!(!hosted_windows_fixture(
+            true,
+            actions,
+            windows,
+            Some(OsStr::new("self-hosted"))
+        ));
+    }
+
+    #[test]
+    fn visible_active_finite_viewport_covers_the_entire_strip() {
+        let usable = NativePlacement {
+            width: 840.,
+            height: 480.,
+            scale: 1.25,
+            visible: true,
+            active: true,
+        };
+        assert!(usable.covers_navigation_strip(36., 52.));
+        for unusable in [
+            NativePlacement {
+                visible: false,
+                ..usable
+            },
+            NativePlacement {
+                active: false,
+                ..usable
+            },
+            NativePlacement {
+                width: i32::MIN as f32,
+                ..usable
+            },
+            NativePlacement {
+                height: f32::NAN,
+                ..usable
+            },
+            NativePlacement {
+                width: f32::INFINITY,
+                ..usable
+            },
+            NativePlacement {
+                width: 123.,
+                ..usable
+            },
+            NativePlacement {
+                height: 51.,
+                ..usable
+            },
+            NativePlacement {
+                scale: 0.,
+                ..usable
+            },
+            NativePlacement {
+                scale: f32::INFINITY,
+                ..usable
+            },
+        ] {
+            assert!(!unusable.covers_navigation_strip(36., 52.), "{unusable:?}");
+        }
+    }
 }
