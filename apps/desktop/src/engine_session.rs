@@ -7,6 +7,22 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::{thread, time::Duration};
 
+#[derive(Clone)]
+pub(crate) struct EngineLaunch {
+    pub(crate) executable: PathBuf,
+    pub(crate) report_history: bool,
+}
+
+impl From<PathBuf> for EngineLaunch {
+    fn from(executable: PathBuf) -> Self {
+        // Explicit overrides and fixtures keep compatibility with plain AE01.
+        Self {
+            executable,
+            report_history: false,
+        }
+    }
+}
+
 pub(super) enum StopReceipt {
     NeverStarted,
     Reaped,
@@ -20,7 +36,8 @@ pub(super) struct EngineSession {
 }
 
 impl EngineSession {
-    pub(super) fn spawn(engine_host: PathBuf) -> Self {
+    pub(super) fn spawn(engine_host: impl Into<EngineLaunch>) -> Self {
+        let engine_host = engine_host.into();
         let (packet_tx, packets) = async_channel::bounded(2);
         let (commands, command_rx) = mpsc::sync_channel(128);
         let (stop_tx, stopped) = async_channel::bounded(1);
@@ -36,13 +53,21 @@ impl EngineSession {
     }
 }
 
+fn host_command(engine_host: &EngineLaunch) -> Command {
+    let mut command = Command::new(&engine_host.executable);
+    command.arg("--stream");
+    if engine_host.report_history {
+        command.arg("--history-availability");
+    }
+    command
+}
+
 fn run_owned_host(
-    engine_host: PathBuf,
+    engine_host: EngineLaunch,
     packets: async_channel::Sender<Packet>,
     commands: Receiver<Control>,
 ) -> StopReceipt {
-    let Ok(mut child) = Command::new(engine_host)
-        .arg("--stream")
+    let Ok(mut child) = host_command(&engine_host)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -81,4 +106,32 @@ fn run_owned_host(
         return StopReceipt::Reaped;
     }
     StopReceipt::NotReaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_a_selected_stock_launch_opts_into_history() {
+        let path = PathBuf::from("trusted host");
+        let override_or_fixture = EngineLaunch::from(path.clone());
+        let ordinary_stock = EngineLaunch {
+            executable: path,
+            report_history: true,
+        };
+        let plain = host_command(&override_or_fixture);
+        let stock = host_command(&ordinary_stock);
+        assert_eq!(plain.get_program(), OsStr::new("trusted host"));
+        assert_eq!(stock.get_program(), plain.get_program());
+        assert_eq!(
+            plain.get_args().collect::<Vec<_>>(),
+            [OsStr::new("--stream")]
+        );
+        assert_eq!(
+            stock.get_args().collect::<Vec<_>>(),
+            [OsStr::new("--stream"), OsStr::new("--history-availability")]
+        );
+    }
 }
