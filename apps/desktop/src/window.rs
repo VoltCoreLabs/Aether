@@ -2,7 +2,7 @@
 mod command_palette;
 #[path = "engine_session.rs"]
 mod engine_session;
-pub(crate) use engine_session::EngineLaunch;
+pub use engine_session::EngineLaunch;
 #[path = "frame_trace.rs"]
 mod frame_trace;
 #[path = "retained_tab.rs"]
@@ -664,7 +664,7 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
-pub(crate) fn run(tab: TabId, engine_host: EngineLaunch) {
+pub fn run(tab: TabId, engine_host: EngineLaunch) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);

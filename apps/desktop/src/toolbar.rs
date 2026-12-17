@@ -337,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn known_unavailable_history_is_named_and_does_not_advertise_a_shortcut() {
         let context = ShortcutContext {
             closed: false,

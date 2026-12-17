@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::{thread, time::Duration};
 
 #[derive(Clone)]
-pub(crate) struct EngineLaunch {
+pub struct EngineLaunch {
     pub(crate) executable: PathBuf,
     pub(crate) report_history: bool,
 }
