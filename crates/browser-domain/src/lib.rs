@@ -250,6 +250,14 @@ pub enum BrowserCommand {
         window_id: WindowId,
         tab_id: TabId,
     },
+    /// Close the exact nonempty selection from [`BrowserWindow::tab_range`]
+    /// in one operation. The IDs must still be contiguous in strip order.
+    /// For closed history, the last ID in that order is the most recent.
+    /// The caller still owns native view teardown, as for [`Self::CloseTab`].
+    CloseTabRange {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+    },
     RestoreClosedTab {
         window_id: WindowId,
         tab_id: TabId,
@@ -362,6 +370,11 @@ pub enum BrowserEvent {
     TabClosed {
         window_id: WindowId,
         tab_id: TabId,
+    },
+    /// Atomic close of the original IDs in strip order, never new neighbors.
+    TabRangeClosed {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
     },
     TabRestored {
         window_id: WindowId,
@@ -598,6 +611,9 @@ impl BrowserState {
             BrowserCommand::CloseTab { window_id, tab_id } => {
                 BrowserEvent::TabClosed { window_id, tab_id }
             }
+            BrowserCommand::CloseTabRange { window_id, tabs } => {
+                BrowserEvent::TabRangeClosed { window_id, tabs }
+            }
             BrowserCommand::RestoreClosedTab { window_id, tab_id } => {
                 BrowserEvent::TabRestored { window_id, tab_id }
             }
@@ -829,20 +845,10 @@ impl BrowserState {
                 self.highest_tab_id = self.highest_tab_id.max(Some(id));
             }
             BrowserEvent::TabClosed { window_id, tab_id } => {
-                let window = self
-                    .windows
-                    .get_mut(&window_id)
-                    .ok_or(BrowserError::WindowNotFound)?;
-                let tab = self.tabs.get(&tab_id).ok_or(BrowserError::TabNotFound)?;
-                if tab.window_id != window_id {
-                    return Err(BrowserError::TabNotInWindow);
-                }
-                window.collapse_split_on_close(tab_id);
-                self.tabs.remove(&tab_id);
-                window.tabs.retain(|t| *t != tab_id);
-                window.mru.retain(|t| *t != tab_id);
-                window.closed.insert(0, tab_id);
-                window.closed.truncate(RECENTLY_CLOSED_LIMIT);
+                self.close_tab_range(window_id, &[tab_id])?
+            }
+            BrowserEvent::TabRangeClosed { window_id, tabs } => {
+                self.close_tab_range(window_id, &tabs)?
             }
             BrowserEvent::TabRestored { window_id, tab_id } => {
                 let window = self
@@ -931,6 +937,50 @@ impl BrowserState {
                 window.split = split;
             }
         }
+        Ok(())
+    }
+
+    fn close_tab_range(&mut self, window_id: WindowId, tabs: &[TabId]) -> Result<(), BrowserError> {
+        let window = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(BrowserError::WindowNotFound)?;
+        let first = *tabs.first().ok_or(BrowserError::InvalidTabRange)?;
+        for id in tabs {
+            let tab = self.tabs.get(id).ok_or(BrowserError::TabNotFound)?;
+            if tab.window_id != window_id {
+                return Err(BrowserError::TabNotInWindow);
+            }
+        }
+        let start = window
+            .tabs
+            .iter()
+            .position(|&id| id == first)
+            .ok_or(BrowserError::InvalidTabRange)?;
+        if !window.tabs[start..].starts_with(tabs) {
+            return Err(BrowserError::InvalidTabRange);
+        }
+
+        // All validation precedes any change, including focus and history.
+        let closing: HashSet<_> = tabs.iter().copied().collect();
+        if let Some(pair) = window.split {
+            let [first, second] = pair.tabs();
+            match (closing.contains(&first), closing.contains(&second)) {
+                (true, true) => window.split = None,
+                (true, false) => window.collapse_split_on_close(first),
+                (false, true) => window.collapse_split_on_close(second),
+                (false, false) => {}
+            }
+        }
+        for id in tabs {
+            self.tabs.remove(id);
+        }
+        window.tabs.drain(start..start + tabs.len());
+        window.mru.retain(|id| !closing.contains(id));
+        window
+            .closed
+            .splice(..0, tabs.iter().rev().copied().take(RECENTLY_CLOSED_LIMIT));
+        window.closed.truncate(RECENTLY_CLOSED_LIMIT);
         Ok(())
     }
 
