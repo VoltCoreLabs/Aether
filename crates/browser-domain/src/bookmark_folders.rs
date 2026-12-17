@@ -1,0 +1,177 @@
+//! In-memory, profile-local folder hierarchy for bookmarks.
+//!
+//! This is separate from the workspace tree for open tabs. It neither owns
+//! saved pages nor provides storage, import or export.
+
+use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+
+use super::{BrowserState, Profile, ProfileId, ProfileMode, move_before, normalized_name};
+
+id_type!(BookmarkFolderId);
+
+#[derive(Debug)]
+pub struct BookmarkFolder {
+    parent: Option<BookmarkFolderId>,
+    name: String,
+    children: Vec<BookmarkFolderId>,
+}
+
+impl BookmarkFolder {
+    pub fn parent(&self) -> Option<BookmarkFolderId> {
+        self.parent
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BookmarkFolderError {
+    ProfileNotFound,
+    PrivateProfile,
+    DifferentOpening,
+    DuplicateId,
+    EmptyName,
+    FolderNotFound,
+    DifferentParent,
+}
+
+/// Ordered folders for one live regular profile. Folder IDs are local to
+/// this tree. Ordinary state clones preserve the profile's live opening;
+/// independently created or replayed profiles do not inherit this tree.
+pub struct BookmarkFolders {
+    owner: ProfileId,
+    opening: Arc<()>,
+    roots: Vec<BookmarkFolderId>,
+    folders: HashMap<BookmarkFolderId, BookmarkFolder>,
+}
+
+impl BookmarkFolders {
+    pub fn new(state: &BrowserState, owner: ProfileId) -> Result<Self, BookmarkFolderError> {
+        let profile = regular_profile(state, owner)?;
+        Ok(Self {
+            owner,
+            opening: Arc::clone(&profile.opening),
+            roots: Vec::new(),
+            folders: HashMap::new(),
+        })
+    }
+
+    pub fn folder(
+        &self,
+        state: &BrowserState,
+        id: BookmarkFolderId,
+    ) -> Result<&BookmarkFolder, BookmarkFolderError> {
+        self.check_opening(state)?;
+        self.folders
+            .get(&id)
+            .ok_or(BookmarkFolderError::FolderNotFound)
+    }
+
+    /// Direct children in display order; None selects the root list.
+    pub fn children(
+        &self,
+        state: &BrowserState,
+        parent: Option<BookmarkFolderId>,
+    ) -> Result<&[BookmarkFolderId], BookmarkFolderError> {
+        match parent {
+            Some(id) => Ok(&self.folder(state, id)?.children),
+            None => {
+                self.check_opening(state)?;
+                Ok(&self.roots)
+            }
+        }
+    }
+
+    /// Append a new folder to its parent's list (or to the root list).
+    /// Only IDs identify folders; labels do not participate in lookup.
+    pub fn create(
+        &mut self,
+        state: &BrowserState,
+        id: BookmarkFolderId,
+        parent: Option<BookmarkFolderId>,
+        name: String,
+    ) -> Result<(), BookmarkFolderError> {
+        self.check_opening(state)?;
+        if self.folders.contains_key(&id) {
+            return Err(BookmarkFolderError::DuplicateId);
+        }
+        let name = normalized_name(name).map_err(|_| BookmarkFolderError::EmptyName)?;
+        self.children_mut(parent)?.push(id);
+        self.folders.insert(
+            id,
+            BookmarkFolder {
+                parent,
+                name,
+                children: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Move a folder before a sibling or to the end of its existing list.
+    /// The expected parent is checked even when appending. This never changes
+    /// ownership, names, parents or the order of the folder's descendants.
+    pub fn reorder(
+        &mut self,
+        state: &BrowserState,
+        id: BookmarkFolderId,
+        parent: Option<BookmarkFolderId>,
+        before: Option<BookmarkFolderId>,
+    ) -> Result<(), BookmarkFolderError> {
+        let order = self.children(state, parent)?;
+        let position = |target| {
+            let item = self
+                .folders
+                .get(&target)
+                .ok_or(BookmarkFolderError::FolderNotFound)?;
+            if item.parent != parent {
+                return Err(BookmarkFolderError::DifferentParent);
+            }
+            order
+                .iter()
+                .position(|&id| id == target)
+                .ok_or(BookmarkFolderError::FolderNotFound)
+        };
+        let from = position(id)?;
+        let to = before.map(position).transpose()?.unwrap_or(order.len());
+        move_before(self.children_mut(parent)?, from, to);
+        Ok(())
+    }
+
+    fn children_mut(
+        &mut self,
+        parent: Option<BookmarkFolderId>,
+    ) -> Result<&mut Vec<BookmarkFolderId>, BookmarkFolderError> {
+        match parent {
+            Some(id) => self
+                .folders
+                .get_mut(&id)
+                .map(|folder| &mut folder.children)
+                .ok_or(BookmarkFolderError::FolderNotFound),
+            None => Ok(&mut self.roots),
+        }
+    }
+
+    fn check_opening(&self, state: &BrowserState) -> Result<(), BookmarkFolderError> {
+        let profile = regular_profile(state, self.owner)?;
+        if !Arc::ptr_eq(&self.opening, &profile.opening) {
+            return Err(BookmarkFolderError::DifferentOpening);
+        }
+        Ok(())
+    }
+}
+
+fn regular_profile(
+    state: &BrowserState,
+    owner: ProfileId,
+) -> Result<&Profile, BookmarkFolderError> {
+    let profile = state
+        .profile(owner)
+        .ok_or(BookmarkFolderError::ProfileNotFound)?;
+    if profile.mode() != ProfileMode::Regular {
+        return Err(BookmarkFolderError::PrivateProfile);
+    }
+    Ok(profile)
+}

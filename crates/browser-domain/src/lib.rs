@@ -994,6 +994,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
         Ok(name.to_owned())
     }
 }
+pub mod bookmark_folders;
 pub mod folders;
 pub mod presentation;
 pub mod profile_storage_id;
