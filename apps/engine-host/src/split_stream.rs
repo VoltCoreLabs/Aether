@@ -504,11 +504,17 @@ impl Views {
     }
 
     fn resize_slot(&mut self, slot: Slot, extent: Extent) -> io::Result<bool> {
-        if let Self::Pair { first, pair } = self {
-            pair.resize_visible_slot(engine_slot(*first, slot), extent.width(), extent.height())
-                .map_err(io::Error::other)
-        } else {
-            Ok(false)
+        match self {
+            Self::Pair { first, pair } => pair
+                .resize_visible_slot(engine_slot(*first, slot), extent.width(), extent.height())
+                .map_err(io::Error::other),
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot && engine.visible_local_extent().is_some() => {
+                Ok(engine.resize(extent.width(), extent.height(), 1.))
+            }
+            Self::Single { .. } => Ok(false),
         }
     }
 
@@ -519,31 +525,47 @@ impl Views {
         extent: Extent,
         sink: FrameReply,
     ) -> bool {
-        if let Self::Pair { first, pair } = self {
-            pair.request_ready_slot_screenshot(engine_slot(*first, slot), move |image| {
-                let frame = image
-                    .filter(|image| image.dimensions() == (extent.width(), extent.height()))
-                    .map(|image| Captured {
-                        key,
-                        extent,
-                        pixels: image.into_raw(),
-                    })
-                    .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
-                sink.replace(Some(frame));
-            })
-        } else {
-            false
+        let dimensions = (extent.width(), extent.height());
+        let complete = move |image: Option<((u32, u32), Vec<u8>)>| {
+            let frame = image
+                .filter(|(size, _)| *size == dimensions)
+                .map(|(_, pixels)| Captured {
+                    key,
+                    extent,
+                    pixels,
+                })
+                .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
+            sink.replace(Some(frame));
+        };
+        match self {
+            Self::Pair { first, pair } => {
+                pair.request_ready_slot_screenshot(engine_slot(*first, slot), move |image| {
+                    complete(image.map(|image| (image.dimensions(), image.into_raw())));
+                })
+            }
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot => engine.request_ready_screenshot(move |image| {
+                complete(image.map(|image| (image.dimensions(), image.into_raw())));
+            }),
+            Self::Single { .. } => false,
         }
     }
 
     fn paint_pending_screenshot(&self, slot: Slot) -> io::Result<()> {
-        if let Self::Pair { first, pair } = self {
-            pair.paint_pending_slot_screenshot(engine_slot(*first, slot))
-                .map_err(io::Error::other)
-        } else {
-            Err(io::Error::other(
-                "AE02 frame fence lost its local view pair",
-            ))
+        match self {
+            Self::Pair { first, pair } => pair
+                .paint_pending_slot_screenshot(engine_slot(*first, slot))
+                .map_err(io::Error::other),
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot => {
+                engine.paint_pending_screenshot();
+                Ok(())
+            }
+            Self::Single { .. } => Err(io::Error::other("AE02 frame fence lost its local view")),
         }
     }
 
@@ -774,7 +796,10 @@ impl Host {
         };
         let extent = viewport.extent();
         if previous != binding.surface
-            || !self.split
+            || (!self.split
+                && (self.views().selected() != Some(slot)
+                    || self.views().visible_extent(slot)
+                        != Some((binding.extent.width(), binding.extent.height()))))
             || viewport.scale() != 1.
             || extent == binding.extent
             || extent.rgba_bytes() > initial_extent().rgba_bytes()
@@ -948,16 +973,38 @@ impl Host {
     }
 
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
+        if let Command::Change(request, _) | Command::History(request, ..) = &packet.body {
+            if self.request.is_some_and(|previous| previous >= *request) {
+                return output.event(msg(self.session, Event::Rejected(*request)));
+            }
+            self.request = Some(*request);
+        }
+
         let event = match packet.body {
             Command::Change(request, change) => {
-                if self.request.is_some_and(|previous| previous >= request) {
+                if self.change(change)? {
+                    Event::Applied(request)
+                } else {
+                    Event::Rejected(request)
+                }
+            }
+            Command::History(request, view, direction) => {
+                // A toolbar action targets the visible selection, not the
+                // current web keyboard focus. Never select a tab as a side effect.
+                if !self.current(view) || self.views().selected() != Some(view.slot) {
                     Event::Rejected(request)
                 } else {
-                    self.request = Some(request);
-                    if self.change(change)? {
-                        Event::Applied(request)
-                    } else {
-                        Event::Rejected(request)
+                    let engine = self.views().engine();
+                    match (direction, engine.history_availability()) {
+                        (split::HistoryDirection::Back, Some(history)) if history.back => {
+                            engine.go_back();
+                            Event::Applied(request)
+                        }
+                        (split::HistoryDirection::Forward, Some(history)) if history.forward => {
+                            engine.go_forward();
+                            Event::Applied(request)
+                        }
+                        _ => Event::Rejected(request),
                     }
                 }
             }
