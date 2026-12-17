@@ -73,6 +73,68 @@ class ResizeHitTest(unittest.TestCase):
             struct.pack("<cfff", tag, 181, 394, 0.0) for tag in (b"M", b"D", b"U")
         ))
 
+    def test_roundtrip_uses_back_then_clicks_coordinates_from_return_frame(self):
+        commands, phases = io.BytesIO(), []
+        stdout = io.BytesIO(
+            start() + frame(SIZE, [(149, 399, 65)]) + about()
+            + frame(SIZE, [(151, 405, 65)])  # Before Back is confirmed.
+            + event(TITLE) + event(BASE) + frame(SIZE, [(175, 421, 65)])
+            + about(complete=False)
+        )
+        verify_click(stdout, commands, phases.append, roundtrip=True)
+        self.assertEqual(phases, [None, (181, 394), None, (207, 416), None])
+
+        def click(x, y):
+            return b"".join(struct.pack("<cfff", tag, x, y, 0.0) for tag in (b"M", b"D", b"U"))
+
+        self.assertEqual(commands.getvalue(),
+                         struct.pack("<cIIf", b"R", *SIZE, 1.0)
+                         + click(181, 394) + b"b" + bytes(12) + click(207, 416))
+
+    def test_roundtrip_requires_same_start_title_and_post_return_frame(self):
+        for response in (
+            event(b"AETHER_URL=http://127.0.0.1:32101/") + event(TITLE)
+            + frame(SIZE, [(175, 421, 65)]),
+            event(BASE) + event(ABOUT_TITLE) + frame(SIZE, [(175, 421, 65)]),
+            frame(SIZE, [(175, 421, 65)]) + event(BASE) + event(TITLE),
+        ):
+            commands, phases = io.BytesIO(), []
+            wire = start() + frame(SIZE, [(149, 399, 65)]) + about() + response
+            with self.subTest(length=len(response)), self.assertRaises(ValueError):
+                verify_click(io.BytesIO(wire), commands, phases.append, roundtrip=True)
+            self.assertEqual(phases, [None, (181, 394), None])
+            self.assertEqual(len(commands.getvalue()), 5 * 13)
+            self.assertEqual(commands.getvalue()[-13:], b"b" + bytes(12))
+
+    def test_roundtrip_requires_second_about_on_exact_same_origin(self):
+        wire = (start() + frame(SIZE, [(149, 399, 65)]) + about()
+                + event(BASE) + event(TITLE) + frame(SIZE, [(175, 421, 65)])
+                + about(address=b"AETHER_URL=http://127.0.0.1:32101/about"))
+        with self.assertRaisesRegex(ValueError, "Click reached an unexpected address"):
+            verify_click(io.BytesIO(wire), io.BytesIO(), lambda _: None, roundtrip=True)
+
+    def test_roundtrip_has_bounded_return_and_second_click_waits(self):
+        for notifications, phase in (
+            ([None, (181, 394), None], "the start page and a visible link after Back"),
+            ([None, (181, 394), None, (207, 416)], "the local about page after the second click"),
+        ):
+            host = Mock(stdout=io.BytesIO(b""), stdin=io.BytesIO())
+            host.poll.return_value = None
+            with (
+                self.subTest(phase=phase),
+                patch("host_resize_hit_test.subprocess.Popen", return_value=host),
+                patch("host_resize_hit_test.queue.Queue.get",
+                      side_effect=[*notifications, queue.Empty]) as receive,
+                self.assertRaisesRegex(ValueError, "Timed out waiting for " + phase),
+            ):
+                run_probe("synthetic-exe", "fixture", roundtrip=True)
+            self.assertEqual([kw["timeout"] for _, kw in receive.call_args_list],
+                             [20] + [10] * len(notifications))
+            host.kill.assert_called_once()
+            host.wait.assert_called_once_with(timeout=3)
+            self.assertTrue(host.stdout.closed)
+            self.assertTrue(host.stdin.closed)
+
     def test_no_click_on_ambiguous_frame_and_no_untrusted_origin_at_start(self):
         for payload, resized in (
             (start() + frame(SIZE, [(149, 399, 65), (149, 429, 65)]), True),
