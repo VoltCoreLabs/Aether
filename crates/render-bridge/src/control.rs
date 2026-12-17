@@ -24,15 +24,18 @@ pub enum Control {
     Show,
 }
 impl Control {
+    /// Check the serialized AE01 navigation payload without allocating a frame.
+    /// This is a transport bound, not a policy about which addresses may load.
+    pub fn can_encode_navigation(url: &str) -> bool {
+        (1..=MAX_NAVIGATION_BYTES).contains(&url.len()) && !url.chars().any(char::is_control)
+    }
+
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         if let Self::Navigate(url) = &self {
-            let bytes = url.as_bytes();
-            if bytes.is_empty()
-                || bytes.len() > MAX_NAVIGATION_BYTES
-                || url.chars().any(char::is_control)
-            {
+            if !Self::can_encode_navigation(url) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
+            let bytes = url.as_bytes();
             let mut frame = Vec::with_capacity(5 + bytes.len());
             frame.push(b'N');
             frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -265,6 +268,22 @@ mod tests {
             frame[1..3].copy_from_slice(&percent.to_le_bytes());
             assert_eq!(Control::decode(frame), None);
         }
+    }
+
+    #[test]
+    fn navigation_preflight_checks_the_existing_payload_boundaries() {
+        let start = "http://127.0.0.1/";
+        let boundary = format!("{start}{}", "a".repeat(MAX_NAVIGATION_BYTES - start.len()));
+        let longer = format!("{boundary}a");
+        assert!(Control::can_encode_navigation(&boundary));
+        for rejected in ["", "http://127.0.0.1/\u{0085}", longer.as_str()] {
+            assert!(!Control::can_encode_navigation(rejected));
+        }
+
+        // A valid boundary operand still survives the unchanged memory codec.
+        let control = Control::Navigate(boundary);
+        let mut bytes = Cursor::new(control.encode().unwrap());
+        assert_eq!(Control::read(&mut bytes).unwrap(), Some(control));
     }
 
     #[test]

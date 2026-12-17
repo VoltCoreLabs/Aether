@@ -287,6 +287,7 @@ fn confirm_address(current: &mut String, draft: &mut Editor, url: &url::Url) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AddressQueueError {
+    Invalid,
     Busy,
     Disconnected,
 }
@@ -298,8 +299,12 @@ fn enqueue_address(
 ) -> Result<(), AddressQueueError> {
     use std::sync::mpsc::TrySendError;
 
+    let canonical = url.as_str();
+    if !Control::can_encode_navigation(canonical) {
+        return Err(AddressQueueError::Invalid);
+    }
     let input = input.ok_or(AddressQueueError::Disconnected)?;
-    match input.try_send(Control::Navigate(url.to_string())) {
+    match input.try_send(Control::Navigate(canonical.into())) {
         Ok(()) => {
             draft.cancel();
             Ok(())
@@ -876,6 +881,7 @@ impl StartPage {
     }
 
     fn submit_address(&mut self, cx: &mut Context<Self>) {
+        const INVALID_ADDRESS_STATUS: &str = "Проверьте адрес и повторите попытку";
         if self.closed {
             self.status = "Сначала восстановите закрытую вкладку".into();
             cx.notify();
@@ -891,6 +897,9 @@ impl StartPage {
                     // Only the engine's URL event confirms a new page address.
                     match enqueue_address(self.input.as_ref(), &url, &mut self.address_input) {
                         Ok(()) => self.status.clear(),
+                        Err(AddressQueueError::Invalid) => {
+                            self.status = INVALID_ADDRESS_STATUS.into();
+                        }
                         Err(AddressQueueError::Busy) => {
                             self.status = "Браузер занят. Попробуйте ещё раз.".into();
                         }
@@ -908,7 +917,7 @@ impl StartPage {
             Err(error) => {
                 self.status = match error {
                     omnibox::Error::Empty => "Введите адрес страницы",
-                    omnibox::Error::Invalid => "Проверьте адрес и повторите попытку",
+                    omnibox::Error::Invalid => INVALID_ADDRESS_STATUS,
                     omnibox::Error::Unsupported => "Этот тип адреса не поддерживается",
                 }
                 .into();
@@ -1570,6 +1579,66 @@ mod navigation_tests {
             );
             assert_eq!(draft.value(""), about.as_str());
         }
+    }
+
+    #[test]
+    fn invalid_canonical_address_leaves_draft_and_queue_available_for_correction() {
+        let start = url::Url::parse("http://127.0.0.1:8080/").unwrap();
+        let about = start.join("about").unwrap();
+        let mut confirmed = start.to_string();
+        let mut draft = Editor::default();
+        let typed = format!("{}{}", start.as_str(), "é".repeat(400));
+        assert!(Control::can_encode_navigation(&typed));
+        draft.select_all();
+        draft.insert(&confirmed, &typed);
+        draft.edit(&confirmed, omnibox::EditKey::Left);
+        let caret = draft.selection(&confirmed);
+        let Intent::Navigate(canonical) = omnibox::parse(draft.value(&confirmed)).unwrap() else {
+            panic!("expected an ordinary local URL");
+        };
+        assert!(allows_local_navigation(&start, &canonical));
+        assert!(!Control::can_encode_navigation(canonical.as_str()));
+
+        // This is only an in-memory queue, not a Servo process or wire stream.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        for input in [Some(&sender), None] {
+            assert_eq!(
+                enqueue_address(input, &canonical, &mut draft),
+                Err(AddressQueueError::Invalid)
+            );
+            assert!(
+                draft.value(&confirmed) == typed,
+                "invalid submit must retain the draft"
+            );
+            assert_eq!(draft.selection(&confirmed), caret);
+            assert_eq!(confirmed, start.as_str());
+            assert_eq!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            );
+        }
+        sender.try_send(Control::Reload).unwrap();
+        assert_eq!(
+            enqueue_address(Some(&sender), &canonical, &mut draft),
+            Err(AddressQueueError::Invalid)
+        );
+        assert!(
+            draft.value(&confirmed) == typed,
+            "invalid submit must retain the draft"
+        );
+        assert_eq!(draft.selection(&confirmed), caret);
+        assert_eq!(receiver.try_recv().unwrap(), Control::Reload);
+
+        draft.select_all();
+        draft.insert(&confirmed, about.as_str());
+        assert_eq!(enqueue_address(Some(&sender), &about, &mut draft), Ok(()));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Control::Navigate(about.to_string())
+        );
+        assert_eq!(confirmed, start.as_str());
+        confirm_address(&mut confirmed, &mut draft, &about);
+        assert_eq!(confirmed, about.as_str());
     }
 
     #[test]
