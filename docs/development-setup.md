@@ -31,11 +31,20 @@ bash scripts/dev/bootstrap-linux.sh --print
 
 ## Windows x86_64
 
-CI target — `x86_64-pc-windows-msvc` на `windows-2025`. Нужны rustup с MSVC
-target, Visual Studio Build Tools с workload **Desktop development with C++**,
-MSVC linker и Windows SDK. Для скриптов проекта используйте Git Bash; для
-`pair-smoke.ps1` — PowerShell. Локальный отчёт платформы в status.md фиксирует
-версию проверенного Windows runtime, но не устанавливает minimum OS.
+CI target — `x86_64-pc-windows-msvc` на `windows-2025`. Для сборки нужны
+rustup, PowerShell 7 (`pwsh`), Visual Studio Build Tools с workload
+**Desktop development with C++**, компонент MSVC v143 **14.44 x64/x86**,
+Windows SDK и доступный `libclang.dll` для bindgen.
+
+Обычный `cargo run --locked` при необходимости вызывает
+`scripts/dev/build-windows-engine.ps1`. Скрипт берёт закреплённый Rust
+из workspace движка, выбирает установленный v143 14.44 через
+`engine-cargo-v143.cmd` и копирует DLL ANGLE из точного результата Cargo
+к исполняемому файлу. Он не меняет системные настройки, PATH или политику
+исполнения PowerShell. Чтобы подготовить комплект явно, запустите скрипт из
+корня checkout в PowerShell 7; `-Release` выбирает release вместо debug.
+Готовый комплект требует системный [VC++ runtime x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/),
+но не Rust, Build Tools или PowerShell. Версия runner не задаёт минимум ОС.
 
 Проверка host и native примеров:
 

@@ -64,9 +64,21 @@ jobs:
           $ico=(Get-ChildItem target/debug/build -Recurse -Filter aether.ico | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
           python scripts/dev/test-windows-icon.py target/debug/aether.exe $ico
           if ($LASTEXITCODE) { exit 1 }
-          Push-Location apps/engine-host
-          cargo build --locked
-          Pop-Location
+          ./scripts/dev/build-windows-engine.ps1
+          # Let the ordinary launcher find its bundle next to aether.exe.
+          $bundleFiles = foreach ($name in @('aether-engine-host.exe', 'libEGL.dll', 'libGLESv2.dll')) {
+            $source = Join-Path 'apps/engine-host/target/debug' $name
+            if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing Windows bundle file: $name" }
+            [pscustomobject]@{ Source = $source; Destination = (Join-Path 'target/debug' $name) }
+          }
+          foreach ($file in $bundleFiles) {
+            $sourceHash = (Get-FileHash -LiteralPath $file.Source -Algorithm SHA256).Hash
+            Copy-Item -LiteralPath $file.Source -Destination $file.Destination -Force
+            if ((Get-FileHash -LiteralPath $file.Destination -Algorithm SHA256).Hash -cne $sourceHash) {
+              throw "The staged Windows bundle differs from its Cargo artifact: $($file.Destination)"
+            }
+            Write-Output "Aether Windows bundle $($file.Destination) sha256=$sourceHash"
+          }
           ./scripts/dev/pair-smoke.ps1
       - name: Capture staged Servo frames and verify embedded resources
         if: runner.os == 'Linux'
@@ -116,9 +128,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then
-            # This executable was built without test features by the Windows
-            # launcher step. Check ordinary WGL AE01 before cargo test can
-            # replace the binary with the dev ANGLE/WARP version.
+            # Launch the staged ordinary Windows bundle outside Cargo, before
+            # the feature-matrix tests can replace the default host executable.
             AETHER_SMOKE_BINARY=target/debug/aether-engine-host.exe \
               python -X utf8 ../../scripts/dev/webview-smoke.py --error-history
           fi

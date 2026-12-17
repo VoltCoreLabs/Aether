@@ -11,7 +11,7 @@ publish = false
 unsafe_code = "forbid"
 
 [features]
-split-v2 = ["engine-servo/local-views", "dep:servo"]
+split-v2 = ["engine-servo/local-views"]
 
 [dependencies]
 engine-servo = { version = "=0.1.0-dev", path = "crates/engine-servo" }
@@ -19,14 +19,9 @@ render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
 browser-engine = { version = "=0.1.0-dev", path = "crates/browser-engine" }
 url = "2.5.9"
 
-# The Win32 WGL backend prints to stdout during context creation. Keep the
-# normal host on its existing backend; only the AE02 build opts into ANGLE.
+# WGL's software surface still requires hardware interop on Windows.
+# Use Servo's ANGLE/WARP default for the ordinary host, not just its tests.
 [target.'cfg(windows)'.dependencies]
-servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"], optional = true }
-
-# Windows test runners have no hardware WGL/DX interop. Use Servo's own
-# ANGLE/WARP software adapter for dev targets only; normal host builds keep WGL.
-[target.'cfg(windows)'.dev-dependencies]
 servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
 
 [patch.crates-io]
