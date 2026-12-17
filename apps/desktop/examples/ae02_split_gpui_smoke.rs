@@ -16,12 +16,25 @@ use std::{
 };
 
 use aether::theme::Theme;
-use gpui::{
-    App, Context, Render, RenderImage, Role, Window, WindowAppearance, WindowBounds, WindowOptions,
-    div, prelude::*, px, rgb, size,
+use browser_domain::{
+    BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
+    registry::{Binding, Registry, ViewId},
+    split::{Axis, Split, VisibleLayout},
 };
-use render_bridge::split::{Change, Command, Event, Frame, FrameKey, PageField, RequestId, Slot};
-use transport::{Client, HEIGHT, Notice, Transport, WIDTH, index, surface};
+use gpui::{
+    App, Bounds, ClickEvent, Context, FocusHandle, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Render, RenderImage, Role,
+    ScrollDelta, ScrollEvent, TouchPhase, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, rgb, size,
+};
+use render_bridge::{
+    control::Control,
+    split::{
+        Change, Command, Event, Focus, FocusGate, FocusGeneration, Frame, FrameKey, Message,
+        PageField, RequestId, RoutedInput, Slot, WebInput,
+    },
+};
+use transport::{Client, HEIGHT, Notice, SESSION, Transport, WIDTH, index, surface};
 
 const SLOTS: [Slot; 2] = [Slot::A, Slot::B];
 const OPEN_A: RequestId = RequestId::new(1).unwrap();
@@ -214,9 +227,170 @@ struct PaneImage {
     evidence: Option<FrameEvidence>,
 }
 
+struct Routes {
+    browser: BrowserState,
+    window: WindowId,
+    registry: Registry,
+    bindings: [Binding; 2],
+    gate: FocusGate,
+    request: Option<Focus>,
+    displayed: Option<Focus>,
+}
+
+impl Routes {
+    fn new() -> Self {
+        let mut browser = BrowserState::default();
+        let profile_id = ProfileId::new(1).unwrap();
+        let workspace_id = WorkspaceId::new(1).unwrap();
+        let window = WindowId::new(1).unwrap();
+        let tabs = SLOTS.map(|slot| TabId::new(index(slot) as u64 + 1).unwrap());
+        for command in [
+            BrowserCommand::CreateProfile {
+                id: profile_id,
+                name: "AE02 diagnostic".into(),
+            },
+            BrowserCommand::CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: "Local".into(),
+            },
+            BrowserCommand::OpenWindow {
+                id: window,
+                profile_id,
+                workspace_id,
+            },
+            BrowserCommand::OpenTab {
+                id: tabs[0],
+                window_id: window,
+            },
+            BrowserCommand::OpenTab {
+                id: tabs[1],
+                window_id: window,
+            },
+            BrowserCommand::SetSplit {
+                window_id: window,
+                split: Split::new(tabs, Axis::Horizontal, 50),
+            },
+            BrowserCommand::ActivateTab {
+                window_id: window,
+                tab_id: tabs[0],
+            },
+        ] {
+            browser.dispatch(command).expect("fixed AE02 demo domain");
+        }
+        let mut registry = Registry::default();
+        let bindings = tabs.map(|tab| {
+            let view = ViewId::new(tab.get()).expect("fixed AE02 view id");
+            registry
+                .bind(&browser, window, tab, view)
+                .expect("fixed local AE02 binding")
+        });
+        Self {
+            browser,
+            window,
+            registry,
+            bindings,
+            gate: FocusGate::new(SESSION),
+            request: None,
+            displayed: None,
+        }
+    }
+
+    fn layout(&self) -> Option<VisibleLayout> {
+        self.browser.window(self.window)?.visible_layout()
+    }
+
+    fn report_window(&mut self, active: bool) -> io::Result<()> {
+        if (self.browser.focused_window() == Some(self.window)) != active {
+            self.browser
+                .dispatch(BrowserCommand::ReportWindowFocus {
+                    window_id: self.window,
+                    focused: active,
+                })
+                .map_err(|_| bad("local model refused the native window activation"))?;
+        }
+        Ok(())
+    }
+
+    fn activate(&mut self, shown: Option<VisibleLayout>, slot: Slot) -> io::Result<bool> {
+        let Some(shown) = shown.filter(|layout| Some(*layout) == self.layout()) else {
+            return Ok(false);
+        };
+        if let Some(command) = shown.activation_command(&self.browser, self.window, index(slot)) {
+            self.browser
+                .dispatch(command)
+                .map_err(|_| bad("local model refused the pane activation"))?;
+        }
+        Ok(self.matches(slot))
+    }
+
+    fn matches(&self, slot: Slot) -> bool {
+        self.registry.matches_focused_pane(
+            &self.browser,
+            self.window,
+            index(slot),
+            self.bindings[index(slot)],
+        )
+    }
+
+    fn update_focus(&mut self, slot: Option<Slot>) -> io::Result<Option<Command>> {
+        let target = slot
+            .filter(|&slot| self.matches(slot))
+            .map(|slot| surface(slot).view);
+        if self.request.and_then(|focus| focus.target) == target {
+            return Ok(None);
+        }
+        let generation = self
+            .request
+            .map_or(Some(1), |focus| focus.generation.get().checked_add(1))
+            .and_then(FocusGeneration::new)
+            .ok_or_else(|| bad("local split focus generation exhausted"))?;
+        let focus = Focus { generation, target };
+        if !self.gate.request(Message {
+            session: SESSION,
+            body: focus,
+        }) {
+            return Err(bad("local split focus generation was not accepted"));
+        }
+        self.request = Some(focus);
+        self.displayed = None;
+        Ok(Some(Command::SetFocus(focus)))
+    }
+
+    fn focus_reply(&mut self, message: &Message<Event>) -> io::Result<()> {
+        if self.gate.reply(message) {
+            match message.body {
+                Event::FocusConfirmed(focus) => self.displayed = Some(focus),
+                Event::FocusRejected(_) => {
+                    return Err(bad("the host rejected the current local focus"));
+                }
+                _ => return Err(bad("unexpected local focus receipt")),
+            }
+        }
+        // A superseded focus reply cannot make an earlier target usable again.
+        Ok(())
+    }
+
+    fn input(&self, slot: Slot, control: Control) -> Option<RoutedInput> {
+        if !self.matches(slot) {
+            return None;
+        }
+        let routed = RoutedInput {
+            surface: surface(slot),
+            focus: self.request?.generation,
+            input: WebInput::new(control).ok()?,
+        };
+        self.gate.permits(SESSION, &routed).then_some(routed)
+    }
+}
+
 struct SplitWindow {
     state: PairState,
     mode: RunMode,
+    routes: Routes,
+    hits: HitBoxes,
+    focus: [FocusHandle; 2],
+    armed: Option<(Slot, FocusGeneration)>,
     panes: [Option<PaneImage>; 2],
     link: Client,
     failed: Rc<Cell<bool>>,
@@ -232,20 +406,22 @@ impl SplitWindow {
                 .state
                 .hello()
                 .and_then(|command| self.link.send(command)),
+            Notice::Event(event)
+                if self.state.phase == Phase::Visible
+                    && matches!(
+                        event.body,
+                        Event::FocusConfirmed(_) | Event::FocusRejected(_)
+                    ) =>
+            {
+                self.routes.focus_reply(&event)
+            }
             Notice::Event(event) => self
                 .state
                 .event(event.body)
                 .and_then(|command| command.map_or(Ok(()), |command| self.link.send(command))),
             Notice::Pixels(lease) => lease.transfer(|frame| self.install(frame, cx)),
         };
-        if let Err(error) = result
-            && !self.link.is_stopping()
-        {
-            self.failed.set(true);
-            eprintln!("AE02 split example: {error}");
-            self.link.stop();
-            self.clear(cx);
-        }
+        self.failure(result, cx);
         cx.notify();
     }
 
@@ -291,9 +467,190 @@ impl SplitWindow {
         for image in self.panes.iter_mut().filter_map(Option::take) {
             cx.drop_image(image.image, None);
         }
+        self.armed = None;
+        self.routes.displayed = None;
         self.state.phase = Phase::Stopped;
         self.state.pages = [None, None];
         cx.notify();
+    }
+}
+
+type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+fn record_bounds(bounds: BoundsCell) -> impl IntoElement {
+    gpui::canvas(move |rect, _, _| bounds.set(Some(rect)), |_, (), _, _| {})
+        .absolute()
+        .inset_0()
+}
+
+#[derive(Default)]
+struct HitBoxes {
+    tabs: [BoundsCell; 2],
+    views: [BoundsCell; 2],
+    stop: BoundsCell,
+}
+
+impl HitBoxes {
+    fn viewport_point(&self, slot: Slot, value: Point<Pixels>) -> Option<(f32, f32)> {
+        let rect = self.views[index(slot)].get()?;
+        let offset = value - rect.origin;
+        let (x, y) = (f32::from(offset.x), f32::from(offset.y));
+        (rect.contains(&value)
+            && (0.0..WIDTH as f32).contains(&x)
+            && (0.0..HEIGHT as f32).contains(&y))
+        .then_some((x, y))
+    }
+}
+
+impl SplitWindow {
+    fn panes_ready(&self) -> bool {
+        self.state.phase == Phase::Visible
+            && self.panes.iter().all(Option::is_some)
+            && self.state.pages.iter().all(Option::is_some)
+    }
+
+    fn failure(&mut self, result: io::Result<()>, cx: &mut Context<Self>) {
+        if let Err(error) = result
+            && !self.link.is_stopping()
+        {
+            self.failed.set(true);
+            eprintln!("AE02 split example: {error}");
+            self.link.stop();
+            self.clear(cx);
+        }
+    }
+
+    fn sync_native_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link.is_stopping() {
+            return;
+        }
+        let result = (|| {
+            self.routes.report_window(window.is_window_active())?;
+            let target = SLOTS.into_iter().find(|&slot| {
+                self.panes_ready()
+                    && self.focus[index(slot)].is_focused(window)
+                    && self.routes.matches(slot)
+            });
+            if let Some(command) = self.routes.update_focus(target)? {
+                self.armed = None;
+                self.link.send(command)?;
+            }
+            Ok(())
+        })();
+        self.failure(result, cx);
+        cx.notify();
+    }
+
+    fn select(
+        &mut self,
+        slot: Slot,
+        shown: Option<VisibleLayout>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.panes_ready() || self.link.is_stopping() || !window.is_window_active() {
+            return;
+        }
+        let result = (|| {
+            self.routes.report_window(true)?;
+            if self.routes.activate(shown, slot)? {
+                window.focus(&self.focus[index(slot)], cx);
+                self.sync_native_focus(window, cx);
+            }
+            Ok(())
+        })();
+        self.failure(result, cx);
+    }
+
+    fn pointer(
+        &self,
+        slot: Slot,
+        point: Point<Pixels>,
+        kind: u8,
+        amount: f32,
+        window: &Window,
+    ) -> Option<RoutedInput> {
+        if self.link.is_stopping()
+            || !self.panes_ready()
+            || !window.is_window_active()
+            || !self.focus[index(slot)].is_focused(window)
+            || self.panes[index(slot)].as_ref()?.key.tag.surface != surface(slot)
+        {
+            return None;
+        }
+        let (x, y) = self.hits.viewport_point(slot, point)?;
+        self.routes
+            .input(slot, Control::Pointer(kind, x, y, amount))
+    }
+
+    fn content_down(
+        &mut self,
+        slot: Slot,
+        snapshot: Option<VisibleLayout>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.armed = None;
+        if event.modifiers != Modifiers::default() || event.first_mouse {
+            return;
+        }
+        if let Some(input) = self.pointer(slot, event.position, b'D', 0., window) {
+            self.armed = Some((slot, input.focus));
+        } else if self.hits.viewport_point(slot, event.position).is_some() {
+            // The first click may select a pane, but is never replayed to it.
+            self.select(slot, snapshot, window, cx);
+        }
+    }
+
+    fn content_click(
+        &mut self,
+        slot: Slot,
+        event: &ClickEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((armed_slot, focus)) = self.armed.take() else {
+            return;
+        };
+        let ClickEvent::Mouse(mouse) = event else {
+            return;
+        };
+        if armed_slot != slot || mouse.up.modifiers != Modifiers::default() {
+            return;
+        }
+        let (Some(movement), Some(down), Some(up)) = (
+            self.pointer(slot, mouse.down.position, b'M', 0., window),
+            self.pointer(slot, mouse.down.position, b'D', 0., window),
+            self.pointer(slot, mouse.up.position, b'U', 0., window),
+        ) else {
+            return;
+        };
+        if [movement.focus, down.focus, up.focus] != [focus; 3] {
+            return;
+        }
+        let result = self.link.click([movement, down, up]);
+        self.failure(result, cx);
+    }
+
+    fn content_scroll(
+        &mut self,
+        slot: Slot,
+        event: &ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers != Modifiers::default() {
+            return;
+        }
+        let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
+        if dy == 0. {
+            return;
+        }
+        if let Some(input) = self.pointer(slot, event.position, b'W', dy, window) {
+            let result = self.link.send(Command::Input(input));
+            self.failure(result, cx);
+        }
     }
 }
 
@@ -303,9 +660,8 @@ impl Render for SplitWindow {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ));
-        let show = self.state.phase == Phase::Visible
-            && self.panes.iter().all(Option::is_some)
-            && self.state.pages.iter().all(Option::is_some);
+        let show = self.panes_ready();
+        let snapshot = self.routes.layout();
         let status = match self.state.phase {
             Phase::Stopped if self.failed.get() => "Проверка прервана",
             Phase::Stopped => "Поток закрыт",
@@ -330,6 +686,7 @@ impl Render for SplitWindow {
                     .child(
                         div()
                             .id("ae02-stop")
+                            .relative()
                             .role(Role::Button)
                             .aria_label("Остановить локальный host")
                             .px(px(12.))
@@ -337,7 +694,8 @@ impl Render for SplitWindow {
                             .rounded(px(11.))
                             .bg(rgb(colors.surface))
                             .on_click(cx.listener(|page, _, _, _| page.link.stop()))
-                            .child("Остановить host"),
+                            .child("Остановить host")
+                            .child(record_bounds(self.hits.stop.clone())),
                     ),
             )
             .child(
@@ -346,11 +704,34 @@ impl Render for SplitWindow {
                     .gap(px(12.))
                     .children(SLOTS.into_iter().map(|slot| {
                         let i = index(slot);
-                        let (card, viewport, label) = match slot {
-                            Slot::A => ("ae02-pane-a", "ae02-viewport-a", "Панель A"),
-                            Slot::B => ("ae02-pane-b", "ae02-viewport-b", "Панель B"),
+                        let (card, choose, viewport, label) = match slot {
+                            Slot::A => (
+                                "ae02-pane-a",
+                                "ae02-choose-a",
+                                "ae02-viewport-a",
+                                "Панель A",
+                            ),
+                            Slot::B => (
+                                "ae02-pane-b",
+                                "ae02-choose-b",
+                                "ae02-viewport-b",
+                                "Панель B",
+                            ),
                         };
                         let path = self.state.pages[i].map_or("—", LocalPage::path);
+                        let chosen = self.routes.matches(slot) && self.focus[i].is_focused(window);
+                        let confirmed = chosen
+                            && self
+                                .routes
+                                .displayed
+                                .is_some_and(|focus| focus.target == Some(surface(slot).view));
+                        let focus_text = if confirmed {
+                            " · ввод готов"
+                        } else if chosen {
+                            " · ждём фокус"
+                        } else {
+                            ""
+                        };
                         div()
                             .id(card)
                             .flex_none()
@@ -362,12 +743,45 @@ impl Render for SplitWindow {
                             .border_1()
                             .border_color(rgb(colors.border))
                             .bg(rgb(colors.surface))
-                            .child(div().child(format!("{label} · {path}")))
+                            .child(
+                                div()
+                                    .id(choose)
+                                    .role(Role::Button)
+                                    .aria_label(format!("Выбрать {label}"))
+                                    .relative()
+                                    .px(px(6.))
+                                    .py(px(4.))
+                                    .rounded(px(10.))
+                                    .bg(rgb(if confirmed {
+                                        colors.active
+                                    } else {
+                                        colors.surface
+                                    }))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.select(slot, snapshot, window, cx)
+                                    }))
+                                    .child(format!("{label} · {path}{focus_text}"))
+                                    .child(record_bounds(self.hits.tabs[i].clone())),
+                            )
                             .child(
                                 div()
                                     .id(viewport)
                                     .role(Role::WebView)
                                     .aria_label(label)
+                                    .relative()
+                                    .track_focus(&self.focus[i])
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, event, window, cx| {
+                                            view.content_down(slot, snapshot, event, window, cx);
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |view, event, window, cx| {
+                                        view.content_click(slot, event, window, cx);
+                                    }))
+                                    .on_scroll(cx.listener(move |view, event, window, cx| {
+                                        view.content_scroll(slot, event, window, cx);
+                                    }))
                                     .w(px(WIDTH as f32))
                                     .h(px(HEIGHT as f32))
                                     .overflow_hidden()
@@ -377,7 +791,8 @@ impl Render for SplitWindow {
                                         |pane, frame| {
                                             pane.child(gpui::img(frame.image.clone()).size_full())
                                         },
-                                    ),
+                                    )
+                                    .child(record_bounds(self.hits.views[i].clone())),
                             )
                     })),
             )
@@ -411,10 +826,33 @@ fn options(mut args: impl Iterator<Item = OsString>) -> io::Result<(RunMode, Pat
     Ok((mode, path))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CheckStage {
+    Pair,
+    FocusA,
+    LinkAfterScroll {
+        sequence: u64,
+    },
+    About,
+    FocusB,
+    ScrollB {
+        a_pixels: u64,
+        b_pixels: u64,
+        b_sequence: u64,
+    },
+    Eof,
+}
+
+enum CheckAction {
+    Click(Point<Pixels>),
+    Scroll(Point<Pixels>),
+}
+
 struct Check {
     page: gpui::Entity<SplitWindow>,
     deadline: Instant,
-    saw_pair: bool,
+    stage: CheckStage,
+    passed: Rc<Cell<bool>>,
 }
 
 impl Check {
@@ -424,27 +862,206 @@ impl Check {
 
     fn advance(mut self, window: &mut Window, cx: &mut App) {
         let page = self.page.read(cx);
-        if matches!(page.state.phase, Phase::Stopped) || page.failed.get() {
-            eprintln!("AE02 GPUI check lost the local host before finishing");
+        if matches!(self.stage, CheckStage::Eof)
+            && page.state.phase == Phase::Stopped
+            && page.panes.iter().all(Option::is_none)
+            && !page.failed.get()
+        {
+            println!("Aether AE02 GPUI check: EOF cleared both images");
+            self.passed.set(true);
+            window.remove_window();
+            return;
+        }
+        if page.state.phase == Phase::Stopped || page.failed.get() {
+            eprintln!(
+                "AE02 GPUI check lost the own local host at {:?}",
+                self.stage
+            );
             window.remove_window();
             return;
         }
         if Instant::now() >= self.deadline {
-            eprintln!(
-                "AE02 GPUI check timed out (owned local pair observed: {})",
-                self.saw_pair
-            );
+            eprintln!("AE02 GPUI check timed out at {:?}", self.stage);
             window.remove_window();
             return;
         }
-        if !self.saw_pair && page.starting_pair_is_painted() {
-            self.saw_pair = true;
-            println!(
-                "Aether AE02 GPUI check: attached live A/B start images to the diagnostic window"
-            );
+        let action = self.next_action(page, window);
+        match action {
+            Ok(Some(action)) => dispatch(window, cx, action),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("AE02 GPUI check: {error}");
+                window.remove_window();
+                return;
+            }
         }
         window.refresh();
         self.schedule(window);
+    }
+
+    fn next_action(
+        &mut self,
+        page: &SplitWindow,
+        window: &Window,
+    ) -> io::Result<Option<CheckAction>> {
+        let paths = page.state.pages;
+        let [a, b] = SLOTS.map(|slot| {
+            let item = page.panes[index(slot)].as_ref()?;
+            Some((item.key.tag.sequence.get(), item.evidence?))
+        });
+        let eligible = |slot: Slot| {
+            page.hits.views[index(slot)].get().is_some_and(|view| {
+                page.pointer(slot, view.center(), b'M', 0., window)
+                    .is_some()
+            })
+        };
+        let within = |slot: Slot, x: u32, y: u32| {
+            page.hits.views[index(slot)]
+                .get()
+                .map(|view| view.origin + point(px(x as f32), px(y as f32)))
+        };
+        match self.stage {
+            CheckStage::Pair if window.is_window_active() && page.starting_pair_is_painted() => {
+                if let Some(tab) = page.hits.tabs[0].get() {
+                    println!(
+                        "Aether AE02 GPUI check: attached live A/B start images to the diagnostic window"
+                    );
+                    self.stage = CheckStage::FocusA;
+                    return Ok(Some(CheckAction::Click(tab.center())));
+                }
+            }
+            CheckStage::FocusA if eligible(Slot::A) => {
+                let Some((sequence, pixels)) = a else {
+                    return Ok(None);
+                };
+                if let Some((x, y)) = pixels.link {
+                    if let Some(link) = within(Slot::A, x, y) {
+                        self.stage = CheckStage::About;
+                        return Ok(Some(CheckAction::Click(link)));
+                    }
+                } else if let Some(scroll) = within(Slot::A, 75, 125) {
+                    self.stage = CheckStage::LinkAfterScroll { sequence };
+                    return Ok(Some(CheckAction::Scroll(scroll)));
+                }
+            }
+            CheckStage::LinkAfterScroll { sequence } if eligible(Slot::A) => {
+                if let Some((newer, pixels)) = a
+                    && newer > sequence
+                    && let Some((x, y)) = pixels.link
+                    && let Some(link) = within(Slot::A, x, y)
+                {
+                    self.stage = CheckStage::About;
+                    return Ok(Some(CheckAction::Click(link)));
+                }
+            }
+            CheckStage::About => {
+                if paths[1] != Some(LocalPage::Start) {
+                    return Err(bad("click in A changed B's local page"));
+                }
+                if paths[0] == Some(LocalPage::About)
+                    && a.is_some_and(|(_, p)| p.painted && p.about)
+                    && b.is_some_and(|(_, p)| p.painted && !p.about)
+                    && let Some(tab) = page.hits.tabs[1].get()
+                {
+                    println!(
+                        "Aether AE02 GPUI check: routed A's local click to /about; B stayed on /"
+                    );
+                    self.stage = CheckStage::FocusB;
+                    return Ok(Some(CheckAction::Click(tab.center())));
+                }
+            }
+            CheckStage::FocusB | CheckStage::ScrollB { .. } => {
+                if paths != [Some(LocalPage::About), Some(LocalPage::Start)] {
+                    return Err(bad("selecting or scrolling B changed a local page"));
+                }
+                if let (Some((_, a)), Some((now, b))) = (a, b)
+                    && eligible(Slot::B)
+                {
+                    match self.stage {
+                        CheckStage::FocusB if a.about && !b.about => {
+                            if let Some(scroll) = within(Slot::B, 75, 125) {
+                                self.stage = CheckStage::ScrollB {
+                                    a_pixels: a.signature,
+                                    b_pixels: b.signature,
+                                    b_sequence: now,
+                                };
+                                return Ok(Some(CheckAction::Scroll(scroll)));
+                            }
+                        }
+                        CheckStage::ScrollB {
+                            a_pixels,
+                            b_pixels,
+                            b_sequence,
+                        } => {
+                            if a.signature != a_pixels {
+                                return Err(bad("B's scroll changed A's image"));
+                            }
+                            if now > b_sequence
+                                && b.signature != b_pixels
+                                && b.painted
+                                && !b.about
+                                && a.about
+                                && let Some(stop) = page.hits.stop.get()
+                            {
+                                println!(
+                                    "Aether AE02 GPUI check: B scrolled after its focus receipt; A's /about frame stayed unchanged"
+                                );
+                                self.stage = CheckStage::Eof;
+                                return Ok(Some(CheckAction::Click(stop.center())));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+fn dispatch(window: &mut Window, cx: &mut App, action: CheckAction) {
+    // Programmatic GPUI PlatformInput in the owned native window, not hardware
+    // input. It enters the same hit-testing, focus and WebInput handlers.
+    match action {
+        CheckAction::Click(position) => {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        CheckAction::Scroll(position) => {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-420.))),
+                    touch_phase: TouchPhase::Moved,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
     }
 }
 
@@ -459,6 +1076,7 @@ fn main() -> io::Result<()> {
     let shutdown = client.clone();
     let failed = Rc::new(Cell::new(false));
     let app_failed = failed.clone();
+    let app_checked = checked.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         let on_close = client.clone();
         cx.on_window_closed(move |cx, _| {
@@ -469,14 +1087,23 @@ fn main() -> io::Result<()> {
         })
         .detach();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(712.), px(300.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(736.), px(320.)), cx)),
             is_resizable: false,
             ..WindowOptions::default()
         };
         let open_failed = app_failed.clone();
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether • AE02 local split");
-            let page = cx.new(|cx| {
+            let page = cx.new(|cx: &mut Context<SplitWindow>| {
+                let focus = SLOTS.map(|_| cx.focus_handle());
+                cx.observe_window_activation(window, SplitWindow::sync_native_focus)
+                    .detach();
+                for handle in &focus {
+                    cx.on_focus(handle, window, SplitWindow::sync_native_focus)
+                        .detach();
+                    cx.on_blur(handle, window, SplitWindow::sync_native_focus)
+                        .detach();
+                }
                 cx.spawn(async move |entity, cx| {
                     while let Ok(notice) = notices.recv().await {
                         if entity
@@ -492,6 +1119,10 @@ fn main() -> io::Result<()> {
                 SplitWindow {
                     state: PairState::new(),
                     mode,
+                    routes: Routes::new(),
+                    focus,
+                    hits: HitBoxes::default(),
+                    armed: None,
                     panes: [None, None],
                     link: client,
                     failed: app_failed,
@@ -501,7 +1132,8 @@ fn main() -> io::Result<()> {
                 Check {
                     page: page.clone(),
                     deadline: Instant::now() + CHECK_LIMIT,
-                    saw_pair: false,
+                    stage: CheckStage::Pair,
+                    passed: app_checked,
                 }
                 .schedule(window);
             }
@@ -568,6 +1200,50 @@ mod tests {
         );
         assert!(parse(&["--check"]).is_err());
         assert!(parse(&["--check", "host", "else"]).is_err());
+    }
+
+    #[test]
+    fn only_exact_focus_for_the_current_core_pane_routes_input() {
+        let mut routes = Routes::new();
+        let pointer = || Control::Pointer(b'D', 75., 125., 0.);
+        routes.report_window(true).unwrap();
+        let Some(Command::SetFocus(a)) = routes.update_focus(Some(Slot::A)).unwrap() else {
+            panic!("expected A focus request");
+        };
+        assert_eq!(a.target, Some(surface(Slot::A).view));
+        assert!(routes.input(Slot::A, pointer()).is_none());
+        let reply = |focus| Message {
+            session: SESSION,
+            body: Event::FocusConfirmed(focus),
+        };
+        let wrong = Focus {
+            target: Some(surface(Slot::B).view),
+            ..a
+        };
+        routes.focus_reply(&reply(wrong)).unwrap();
+        assert!(routes.input(Slot::A, pointer()).is_none());
+        routes.focus_reply(&reply(a)).unwrap();
+        assert_eq!(
+            routes.input(Slot::A, pointer()).unwrap().surface,
+            surface(Slot::A)
+        );
+        let layout = routes.layout();
+        assert!(routes.activate(layout, Slot::B).unwrap());
+        let Some(Command::SetFocus(b)) = routes.update_focus(Some(Slot::B)).unwrap() else {
+            panic!("expected a new generation for B");
+        };
+        assert!(b.generation > a.generation);
+        assert!(routes.input(Slot::B, pointer()).is_none());
+        routes.focus_reply(&reply(a)).unwrap();
+        assert!(routes.input(Slot::A, pointer()).is_none());
+        assert!(routes.input(Slot::B, pointer()).is_none());
+        routes.focus_reply(&reply(b)).unwrap();
+        assert_eq!(
+            routes.input(Slot::B, pointer()).unwrap().surface,
+            surface(Slot::B)
+        );
+        routes.report_window(false).unwrap();
+        assert!(routes.input(Slot::B, pointer()).is_none());
     }
 
     #[test]

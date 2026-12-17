@@ -215,6 +215,8 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             evidence=$(cygpath -u "$evidence")
             py=python
+          else
+            sudo apt-get install -y --no-install-recommends xdotool
           fi
           cargo build --locked -p aether --features native-ui --example ae02_split_gpui_smoke \
             --message-format=json-render-diagnostics \
@@ -312,7 +314,28 @@ jobs:
 
               command = [str(smoke), "--check", str(host)]
               if not windows:
-                  command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24"]
+                  # A bare Xvfb has no window manager to honor _NET_ACTIVE_WINDOW.
+                  # Focus only this process's sole matching window, never inject
+                  # external click/scroll events or fall back to another window.
+                  focus_once = """
+          "$@" &
+          owned=$!
+          cleanup() {
+            if jobs -pr | grep -Fxq "$owned"; then kill "$owned" 2>/dev/null || true; fi
+            wait "$owned" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          id=$(timeout 15s xdotool search --sync --all --onlyvisible --pid "$owned" --name '^Aether • AE02 local split$') ||
+            { echo 'AE02 Xvfb: owned visible window not found'; exit 1; }
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo 'AE02 Xvfb: expected exactly one owned window'; exit 1; }
+          test "$(xdotool getwindowpid "$id")" = "$owned" &&
+            timeout 5s xdotool windowfocus --sync "$id" ||
+            { echo 'AE02 Xvfb: owned window did not receive focus'; exit 1; }
+          wait "$owned"
+          """
+                  command[:0] = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24",
+                                 "timeout", "--kill-after=3s", "64s", "bash", "-euo", "pipefail",
+                                 "-c", focus_once, "aether-ae02"]
               result = subprocess.run(command, timeout=75, text=True, encoding="utf-8",
                                       errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               print(result.stdout, end="")

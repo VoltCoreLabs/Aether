@@ -16,7 +16,7 @@ use std::{
 use async_channel::{Receiver as AsyncReceiver, Sender};
 use render_bridge::split::{
     self, BindingGeneration, Command, Event, Extent, Frame, FrameCredits, FrameTag, HostPacket,
-    Message, SessionId, SizeGeneration, Slot, Surface, View,
+    Message, RoutedInput, SessionId, SizeGeneration, Slot, Surface, View,
 };
 
 pub(super) const WIDTH: u32 = 320;
@@ -74,6 +74,7 @@ impl Lease {
 enum WriteRequest {
     Command(Command),
     Ack(FrameTag, SyncSender<()>),
+    Click([RoutedInput; 3]),
 }
 
 enum Signal {
@@ -99,6 +100,15 @@ impl Client {
             return Err(closed());
         }
         enqueue(&self.commands, WriteRequest::Command(command))
+    }
+
+    pub(super) fn click(&self, inputs: [RoutedInput; 3]) -> io::Result<()> {
+        if self.is_stopping() {
+            return Err(closed());
+        }
+        // Already-confirmed press/release stay adjacent on the writer. There
+        // is no staging queue for gestures waiting on a focus receipt.
+        enqueue(&self.commands, WriteRequest::Click(inputs))
     }
 
     pub(super) fn is_stopping(&self) -> bool {
@@ -220,20 +230,31 @@ fn write_records(
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        let (body, written) = match request {
-            WriteRequest::Command(command) => (command, None),
-            WriteRequest::Ack(tag, receipt) => (Command::FrameAck(tag), Some(receipt)),
+        let mut write = |body| {
+            split::write_command(
+                &mut sink,
+                &Message {
+                    session: SESSION,
+                    body,
+                },
+            )
         };
-        split::write_command(
-            &mut sink,
-            &Message {
-                session: SESSION,
-                body,
-            },
-        )?;
-        sink.flush()?;
-        if let Some(written) = written {
-            let _ = written.send(());
+        match request {
+            WriteRequest::Command(command) => {
+                write(command)?;
+                sink.flush()?;
+            }
+            WriteRequest::Ack(tag, receipt) => {
+                write(Command::FrameAck(tag))?;
+                sink.flush()?;
+                let _ = receipt.send(());
+            }
+            WriteRequest::Click(inputs) => {
+                for input in inputs {
+                    write(Command::Input(input))?;
+                }
+                sink.flush()?;
+            }
         }
     }
     Ok(())
