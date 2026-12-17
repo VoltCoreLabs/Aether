@@ -973,16 +973,38 @@ impl Host {
     }
 
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
+        if let Command::Change(request, _) | Command::History(request, ..) = &packet.body {
+            if self.request.is_some_and(|previous| previous >= *request) {
+                return output.event(msg(self.session, Event::Rejected(*request)));
+            }
+            self.request = Some(*request);
+        }
+
         let event = match packet.body {
             Command::Change(request, change) => {
-                if self.request.is_some_and(|previous| previous >= request) {
+                if self.change(change)? {
+                    Event::Applied(request)
+                } else {
+                    Event::Rejected(request)
+                }
+            }
+            Command::History(request, view, direction) => {
+                // A toolbar action targets the visible selection, not the
+                // current web keyboard focus. Never select a tab as a side effect.
+                if !self.current(view) || self.views().selected() != Some(view.slot) {
                     Event::Rejected(request)
                 } else {
-                    self.request = Some(request);
-                    if self.change(change)? {
-                        Event::Applied(request)
-                    } else {
-                        Event::Rejected(request)
+                    let engine = self.views().engine();
+                    match (direction, engine.history_availability()) {
+                        (split::HistoryDirection::Back, Some(history)) if history.back => {
+                            engine.go_back();
+                            Event::Applied(request)
+                        }
+                        (split::HistoryDirection::Forward, Some(history)) if history.forward => {
+                            engine.go_forward();
+                            Event::Applied(request)
+                        }
+                        _ => Event::Rejected(request),
                     }
                 }
             }

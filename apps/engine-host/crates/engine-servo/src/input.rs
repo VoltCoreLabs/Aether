@@ -80,6 +80,13 @@ impl Engine {
     pub fn delete_forward(&self) {
         self.tap_named(servo::NamedKey::Delete);
     }
+    pub fn scroll_page(&self, down: bool) {
+        self.tap_named(if down {
+            servo::NamedKey::PageDown
+        } else {
+            servo::NamedKey::PageUp
+        });
+    }
     fn tap_named(&self, name: servo::NamedKey) {
         let key = Key::Named(name);
         self.key(key.clone(), true);

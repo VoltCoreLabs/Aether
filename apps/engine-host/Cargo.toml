@@ -13,6 +13,10 @@ unsafe_code = "forbid"
 [features]
 split-v2 = ["engine-servo/local-views"]
 
+[[example]]
+name = "ae02_visual_fixture"
+required-features = ["split-v2"]
+
 [dependencies]
 engine-servo = { version = "=0.1.0-dev", path = "crates/engine-servo" }
 render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
