@@ -621,12 +621,58 @@ fn history_tab_stops(window: &mut Window, cx: &mut App, address: &FocusHandle) -
     })
 }
 
+// Optional test-only handoff to the owned-X11 capture tool. Hold at an
+// observed live state until its window-only image has been captured.
+fn history_capture_ready(
+    directory: Option<&std::path::Path>,
+    label: &'static str,
+    scheduled: &mut bool,
+    window: &mut Window,
+) -> std::io::Result<bool> {
+    let Some(directory) = directory else {
+        return Ok(true);
+    };
+    match std::fs::read(directory.join(format!("{label}.ack"))) {
+        Ok(receipt) if receipt == b"captured\n" => return Ok(*scheduled),
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "invalid owned-window capture receipt",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if !*scheduled {
+        let marker = directory.join(format!("{label}.ready"));
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                use std::io::Write;
+                let result = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(marker)
+                    .and_then(|mut file| file.write_all(b"ready\n"));
+                if result.is_err() {
+                    eprintln!("History controls smoke couldn't publish the window capture marker");
+                }
+            });
+            window.refresh();
+        });
+        *scheduled = true;
+        window.refresh();
+    }
+    Ok(false)
+}
+
 async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
     let stock = |back, forward| HistoryAvailability::Snapshot { back, forward };
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut stage = 0;
     let mut empty_tab_stops = None;
     let mut retained = None;
+    let capture_dir =
+        std::env::var_os("AETHER_OWN_WINDOW_CAPTURE_DIR").map(std::path::PathBuf::from);
+    let mut capture_scheduled = [false; 2];
     while Instant::now() < deadline {
         cx.background_executor()
             .timer(Duration::from_millis(32))
@@ -635,6 +681,13 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
             window.draw(cx).clear(cx);
             let entity = view.downcast::<StartPage>().unwrap();
             let page = entity.read(cx);
+            if stage == 10 {
+                return (page.restart_ready
+                    && page.input.is_none()
+                    && page.frame.is_none()
+                    && page.registry.for_tab(page.tab).is_none())
+                .then_some(true);
+            }
             let origin = page.local_origin.as_ref()?;
             let about = origin.join("about").expect("built-in About path");
             if page.loading || page.frame.is_none() {
@@ -645,6 +698,16 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
             }
             let key = match stage {
                 0 if page.address == origin.as_str() && page.history == stock(false, false) => {
+                    match history_capture_ready(
+                        capture_dir.as_deref(),
+                        "start-00",
+                        &mut capture_scheduled[0],
+                        window,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(_) => return Some(false),
+                    }
                     let address = page.address_focus.clone();
                     retained = Some(StreamRoute {
                         binding: page.registry.for_tab(page.tab).expect("live stock stream"),
@@ -671,6 +734,16 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                 }
                 3 if page.address_value() == about.as_str() => "enter",
                 4 if page.address == about.as_str() && page.history == stock(true, false) => {
+                    match history_capture_ready(
+                        capture_dir.as_deref(),
+                        "about-10",
+                        &mut capture_scheduled[1],
+                        window,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(_) => return Some(false),
+                    }
                     let address = page.address_focus.clone();
                     assert_eq!(
                         history_tab_stops(window, cx, &address),
@@ -696,7 +769,14 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                     "alt-right"
                 }
                 9 if page.address == about.as_str() && page.history == stock(true, false) => {
-                    return Some(true);
+                    entity.update(cx, |page, cx| {
+                        // Closing the test command pipe uses normal EOF and
+                        // waits for the real stop receipt before success.
+                        drop(page.input.take());
+                        cx.notify();
+                    });
+                    stage += 1;
+                    return None;
                 }
                 _ => return None,
             };
