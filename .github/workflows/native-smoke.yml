@@ -171,6 +171,96 @@ jobs:
           path: ${{ runner.temp }}/aether-history-screens/
           retention-days: 7
           if-no-files-found: error
+      - name: Verify the stock left sidebar in native GPUI
+        timeout-minutes: 5
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
+          echo "Aether stock sidebar pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          case "$RUNNER_OS" in
+            Linux)
+              cargo build --locked -p aether --bin aether
+              test -x apps/engine-host/target/debug/aether-engine-host
+              test -x target/debug/examples/toolbar_smoke
+              test ! -e target/debug/aether-engine-host && test ! -L target/debug/aether-engine-host
+              ln apps/engine-host/target/debug/aether-engine-host target/debug/aether-engine-host
+              trap 'rm -f -- target/debug/aether-engine-host' EXIT
+              report="$RUNNER_TEMP/aether-stock-sidebar.log"
+              python3 -X utf8 scripts/dev/owned-x11-smoke.py --sidebar-preview | tee "$report"
+              test -s target/servo-evidence/sidebar-preview/left-sidebar-start.png
+              test -s target/servo-evidence/sidebar-preview/evidence.json
+              ;;
+            Windows)
+              evidence=$(cygpath -u "$RUNNER_TEMP")
+              report="$evidence/aether-stock-sidebar.log"
+              app=target/debug/aether.exe
+              smoke=target/debug/examples/toolbar_smoke.exe
+              for name in aether-engine-host.exe libEGL.dll libGLESv2.dll; do
+                source="apps/engine-host/target/debug/$name"
+                bundled="target/debug/$name"
+                test -s "$source"
+                test -s "$bundled"
+                cmp -s "$source" "$bundled"
+                sha256sum "$bundled"
+              done
+              test -s "$app"
+              test -s "$smoke"
+              sha256sum "$app" "$smoke"
+              python -c 'import subprocess,sys; subprocess.run([sys.argv[1], "--left-sidebar-preview"], check=True, timeout=30)' "$(cygpath -aw "$smoke")" | tee "$report"
+              probe="$evidence/aether-sidebar-own-window.ps1"
+              cat > "$probe" <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace AetherSmoke -Name SidebarWindow -MemberDefinition @'
+          [DllImport("user32.dll")]
+          public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
+          [DllImport("user32.dll")]
+          [return: MarshalAs(UnmanagedType.Bool)]
+          public static extern bool IsWindowVisible(IntPtr handle);
+          '@
+          $app = (Resolve-Path -LiteralPath 'target/debug/aether.exe').Path
+          $child = Start-Process -FilePath $app -ArgumentList '--left-sidebar-preview' -PassThru
+          $null = $child.Handle
+          $own = [IntPtr]::Zero
+          try {
+              $deadline = [Diagnostics.Stopwatch]::StartNew()
+              while ($deadline.Elapsed.TotalSeconds -lt 12) {
+                  $child.Refresh()
+                  if ($child.HasExited) { throw 'Stock sidebar CLI exited before mapping its own window.' }
+                  $hwnd = $child.MainWindowHandle
+                  [uint32]$owner = 0
+                  if ($hwnd -ne [IntPtr]::Zero -and
+                      [AetherSmoke.SidebarWindow]::GetWindowThreadProcessId($hwnd, [ref]$owner) -ne 0 -and
+                      $owner -eq $child.Id -and [AetherSmoke.SidebarWindow]::IsWindowVisible($hwnd) -and
+                      $child.MainWindowTitle -ceq 'Aether') {
+                      $own = $hwnd
+                      break
+                  }
+                  Start-Sleep -Milliseconds 80
+              }
+              if ($own -eq [IntPtr]::Zero) { throw 'No visible stock sidebar window for the owned PID.' }
+              Write-Output 'Aether: Windows stock CLI mapped an owned HWND; Windows PNG not verified'
+          } finally {
+              $child.Refresh()
+              if (!$child.HasExited -and $own -ne [IntPtr]::Zero -and $child.MainWindowHandle -eq $own) {
+                  if ($child.CloseMainWindow()) { $null = $child.WaitForExit(3000) }
+              }
+              if (!$child.HasExited) {
+                  $child.Kill()
+                  if (!$child.WaitForExit(5000)) { throw 'Owned stock sidebar CLI did not exit.' }
+              }
+              $child.Dispose()
+          }
+          POWERSHELL
+              pwsh -NoLogo -NoProfile -NonInteractive -File "$(cygpath -aw "$probe")"
+              ;;
+            *) echo 'Stock sidebar smoke requires a supported native runner'; exit 1 ;;
+          esac
+          expected='Aether: stock sidebar click, Tab+Enter, retained tab and narrow viewport passed'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
       - name: Capture staged Servo frames and verify embedded resources
         if: runner.os == 'Linux'
         timeout-minutes: 3

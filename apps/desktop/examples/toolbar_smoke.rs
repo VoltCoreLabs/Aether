@@ -865,20 +865,209 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
     false
 }
 
+// Observe the focus that GPUI assigns to the clicked row; never inject focus
+// directly into the row or WebContent. A later real Tab must find this handle.
+fn click_sidebar_row(
+    window: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+) -> Option<FocusHandle> {
+    window.dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+    let button = gpui::MouseButton::Left;
+    window.dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    let row = window.focused(cx);
+    window.dispatch_event(
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+    row
+}
+
+async fn check_left_sidebar(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(22);
+    let mut stage = "start";
+    let mut retained: Option<StreamRoute> = None;
+    let mut row_focus: Option<FocusHandle> = None;
+    let mut before_resize = None;
+    let mut hit = None;
+    while Instant::now() < deadline {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        let result = handle.update(cx, |view, window, cx| {
+            window.draw(cx).clear(cx);
+            let entity = view.downcast::<StartPage>().unwrap();
+            let page = entity.read(cx);
+            let row = sidebar::single_preview_tab(&page.browser, page.window_id, page.tab);
+            let bounds = page.bounds.get();
+            let inset = page.viewport.inset;
+            let scale = window.scale_factor();
+            let start = page.local_origin.as_ref().is_some_and(|origin| {
+                page.address == origin.as_str() && page.page_title == "Aether" && !page.loading
+            });
+            if let Some(route) = retained {
+                assert!(
+                    route.current(&page.registry, page.tab),
+                    "retained AE01 route"
+                );
+            }
+            match stage {
+                "start" if start && history_capture_viewport(page, scale, None).is_some() => {
+                    let panel = page.left_sidebar_width(window).expect("expanded sidebar");
+                    assert_eq!(panel, sidebar::DEFAULT_WIDTH);
+                    assert_eq!(row, Some(page.tab));
+                    assert_eq!(
+                        page.history,
+                        HistoryAvailability::Snapshot {
+                            back: false,
+                            forward: false
+                        },
+                        "ordinary stock AE01 history opt-in"
+                    );
+                    assert!((f32::from(bounds.origin.x) - (f32::from(panel) + inset)).abs() <= 1.);
+                    assert!(bounds.size.width >= px(f32::from(sidebar::MIN_PAGE_WIDTH)));
+                    retained = Some(StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("live stock stream"),
+                        epoch: page.registry.engine_epoch(),
+                    });
+                    // Center of the first row: sidebar header, spacing and row padding.
+                    hit = Some(gpui::point(px(48.), bounds.origin.y + px(55. - inset)));
+                    history_press(window, cx, "ctrl-l", None);
+                    stage = "click";
+                }
+                "click" => {
+                    let address = page.address_focus.clone();
+                    let web = page.focus.clone();
+                    assert!(address.is_focused(window));
+                    let clicked = click_sidebar_row(window, cx, hit.expect("row hit point"))
+                        .expect("GPUI focused the clicked row");
+                    assert!(clicked != address && clicked != web && web.is_focused(window));
+                    row_focus = Some(clicked);
+                    history_press(window, cx, "ctrl-l", None);
+                    stage = "tab";
+                }
+                "tab" => {
+                    assert!(page.address_focus.is_focused(window));
+                    let row = row_focus.as_ref().expect("clicked row focus");
+                    assert!(
+                        (0..16).any(|_| {
+                            history_press(window, cx, "tab", None);
+                            row.is_focused(window)
+                        }),
+                        "Tab must reach the same clickable row"
+                    );
+                    stage = "enter";
+                }
+                "enter" => {
+                    let web = page.focus.clone();
+                    assert!(row_focus.as_ref().unwrap().is_focused(window));
+                    history_press(window, cx, "enter", None);
+                    assert!(web.is_focused(window), "Enter returns focus to WebContent");
+                    history_press(window, cx, "ctrl-w", None);
+                    stage = "closed";
+                }
+                "closed" => {
+                    assert!(page.closed && row.is_none());
+                    assert_eq!(page.content_surface(), ContentSurface::Closed);
+                    let address = page.address_focus.clone();
+                    let old_row = row_focus.as_ref().unwrap();
+                    assert!(address.is_focused(window));
+                    assert!(
+                        (0..16).any(|_| {
+                            history_press(window, cx, "tab", None);
+                            assert!(!old_row.is_focused(window), "closed row remains a Tab stop");
+                            address.is_focused(window)
+                        }),
+                        "closed toolbar focus cycle"
+                    );
+                    history_press(window, cx, "ctrl-shift-t", None);
+                    stage = "restored";
+                }
+                "restored" if start && history_capture_viewport(page, scale, None).is_some() => {
+                    assert!(!page.closed);
+                    assert_eq!(row, Some(page.tab));
+                    assert!(page.left_sidebar_width(window).is_some());
+                    let web = page.focus.clone();
+                    let address = page.address_focus.clone();
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    history_press(window, cx, "ctrl-l", None);
+                    assert!(address.is_focused(window));
+                    let clicked =
+                        click_sidebar_row(window, cx, hit.expect("restored row hit point"))
+                            .expect("restored row is clickable");
+                    assert!(clicked != address && clicked != web && web.is_focused(window));
+                    window.resize(size(px(480.), px(480.)));
+                    stage = "narrow";
+                }
+                "narrow"
+                    if window.viewport_size().width <= px(500.)
+                        && history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start && !page.closed);
+                    assert_eq!(
+                        row,
+                        Some(page.tab),
+                        "hiding chrome must not close the live tab"
+                    );
+                    assert!(page.left_sidebar_width(window).is_none());
+                    let width = f32::from(window.viewport_size().width);
+                    assert!((f32::from(bounds.origin.x) - inset).abs() <= 1.);
+                    assert!((f32::from(bounds.size.width) - (width - 2. * inset)).abs() <= 1.);
+                    return Some(true);
+                }
+                _ => {}
+            }
+            None
+        });
+        match result {
+            Ok(Some(passed)) => return passed,
+            Ok(None) => {}
+            Err(_) => {
+                eprintln!("Stock left sidebar smoke lost its own window at {stage}");
+                return false;
+            }
+        }
+    }
+    eprintln!("Stock left sidebar smoke timed out at {stage}");
+    false
+}
+
 fn main() {
+    let left_sidebar = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--left-sidebar-preview");
     let history_controls = std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--history-controls");
-    if history_controls {
+    if history_controls || left_sidebar {
         assert_eq!(
             std::env::args_os().skip(1).count(),
             1,
-            "history controls is a separate smoke mode"
+            "stock chrome probes are separate smoke modes"
         );
         assert!(
             std::env::var_os("AETHER_ENGINE_HOST").is_none()
                 && std::env::var_os("AETHER_WEBVIEW").is_none(),
-            "history controls requires the built default stock host, not an override"
+            "stock chrome probes require the built default host, not an override"
         );
     }
     let command_palette = std::env::args_os()
@@ -912,7 +1101,7 @@ fn main() {
                 ))
         });
     assert!(host.is_file(), "Build apps/engine-host in debug mode first");
-    let host = if history_controls {
+    let host = if history_controls || left_sidebar {
         EngineLaunch {
             executable: host,
             report_history: true,
@@ -925,6 +1114,7 @@ fn main() {
     let address_passed = passed.clone();
     let palette_passed = passed.clone();
     let history_passed = passed.clone();
+    let sidebar_passed = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
@@ -934,7 +1124,16 @@ fn main() {
             }
         })
         .detach();
-        let options = if edit_address || command_palette || hidden_restart {
+        let options = if left_sidebar {
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(960.), px(640.)),
+                    cx,
+                ))),
+                ..WindowOptions::default()
+            }
+        } else if edit_address || command_palette || hidden_restart {
             WindowOptions {
                 show: false,
                 focus: false,
@@ -948,7 +1147,11 @@ fn main() {
                 window.resize(size(px(840.), px(480.)));
             }
             window.set_window_title("Aether • Keyboard smoke");
-            let page = cx.new(|cx| StartPage::new(TabId::new(1).unwrap(), host, window, cx));
+            let page = cx.new(|cx| {
+                let mut page = StartPage::new(TabId::new(1).unwrap(), host, window, cx);
+                page.left_sidebar_preview = left_sidebar;
+                page
+            });
             let title_reset_requested = Rc::new(Cell::new(false));
             if disconnect_after_frame {
                 let observed = title_reset_requested.clone();
@@ -965,7 +1168,7 @@ fn main() {
                 })
                 .detach();
             }
-            if !edit_address && !command_palette && !history_controls {
+            if !edit_address && !command_palette && !history_controls && !left_sidebar {
                 KeyboardProbe {
                     page: page.clone(),
                     stage: 0,
@@ -984,6 +1187,10 @@ fn main() {
             page
         });
         cx.spawn(async move |cx| match open.await {
+            Ok(handle) if left_sidebar => {
+                sidebar_passed.set(check_left_sidebar(handle.into(), cx).await);
+                cx.update(|cx| cx.quit());
+            }
             Ok(handle) if history_controls => {
                 history_passed.set(check_history_controls(handle.into(), cx).await);
                 cx.update(|cx| cx.quit());
@@ -1006,7 +1213,9 @@ fn main() {
         .detach();
     });
     assert!(passed.get(), "GPUI smoke failed");
-    if history_controls {
+    if left_sidebar {
+        println!("Aether: stock sidebar click, Tab+Enter, retained tab and narrow viewport passed");
+    } else if history_controls {
         println!("Aether: stock history controls, Tab stops, and retained navigation passed");
     } else if edit_address {
         println!("Aether: address editing, empty draft, local navigation and focus passed");
