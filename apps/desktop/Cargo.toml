@@ -49,6 +49,9 @@ required-features = ["native-ui"]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-capture = "=1.5.0"
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
