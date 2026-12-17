@@ -19,7 +19,12 @@ fn main() {
     let tab = TabId::new(1).expect("initial tab ID must be nonzero");
     #[cfg(feature = "native-ui")]
     match resolve_engine_host() {
-        Ok(engine_host) => window::run(tab, engine_host),
+        Ok(engine_host) => {
+            let left_sidebar_preview = std::env::args_os()
+                .skip(1)
+                .any(|arg| arg == "--left-sidebar-preview");
+            window::run(tab, engine_host, left_sidebar_preview);
+        }
         Err(error) => {
             eprintln!("Не удалось подготовить Servo: {error}");
             std::process::exit(1);
