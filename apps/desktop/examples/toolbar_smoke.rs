@@ -689,16 +689,22 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
 
 // Real stock-only UI coverage: traverse actual focus stops and use the same
 // address field, history shortcuts and retained-tab actions as the browser.
-fn history_press(window: &mut Window, cx: &mut App, key: &'static str, data: Option<String>) {
+fn history_press(
+    window: &mut Window,
+    cx: &mut App,
+    key: &'static str,
+    data: Option<String>,
+) -> bool {
     let mut keystroke = gpui::Keystroke::parse(key).unwrap();
     if let Some(text) = data {
         keystroke.key_char = Some(text);
     }
-    window.dispatch_keystroke(keystroke.clone(), cx);
+    let gpui_handled = window.dispatch_keystroke(keystroke.clone(), cx);
     window.dispatch_event(
         gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
         cx,
     );
+    gpui_handled
 }
 
 fn history_tab_stops(window: &mut Window, cx: &mut App, address: &FocusHandle) -> Option<usize> {
@@ -810,6 +816,115 @@ fn history_capture_ready(
     Ok(false)
 }
 
+struct StockBackObservation {
+    origin_present: bool,
+    address: &'static str,
+    history: &'static str,
+    loading: bool,
+    frame_present: bool,
+    frame_advanced: bool,
+    focus: &'static str,
+    window_active: bool,
+    route: &'static str,
+}
+
+#[derive(Default)]
+struct StockBackWait {
+    gpui_handled: Option<bool>,
+    image_before_back: Option<gpui::ImageId>,
+    last: Option<StockBackObservation>,
+}
+
+impl StockBackWait {
+    fn observe(
+        &mut self,
+        page: &StartPage,
+        window: &Window,
+        cx: &App,
+        retained: Option<StreamRoute>,
+    ) {
+        let origin = page.local_origin.as_ref();
+        let address = match origin {
+            Some(origin) if page.address == origin.as_str() => "start",
+            Some(origin)
+                if origin
+                    .join("about")
+                    .is_ok_and(|url| page.address == url.as_str()) =>
+            {
+                "about"
+            }
+            _ => "other",
+        };
+        let history = match page.history {
+            HistoryAvailability::Unknown => "unknown",
+            HistoryAvailability::Snapshot { back, forward } => match (back, forward) {
+                (false, false) => "00",
+                (false, true) => "01",
+                (true, false) => "10",
+                (true, true) => "11",
+            },
+        };
+        let focus = if page.focus.is_focused(window) {
+            "web"
+        } else if page.address_focus.is_focused(window) {
+            "address"
+        } else if window.focused(cx).is_some() {
+            "other"
+        } else {
+            "none"
+        };
+        let route = match (page.registry.for_tab(page.tab), retained) {
+            (None, _) => "absent",
+            (Some(_), None) => "present",
+            (Some(_), Some(route)) if route.current(&page.registry, page.tab) => "same",
+            (Some(_), Some(_)) => "changed",
+        };
+        let frame = page.frame.as_ref().map(|frame| frame.id);
+        self.last = Some(StockBackObservation {
+            origin_present: origin.is_some(),
+            address,
+            history,
+            loading: page.loading,
+            frame_present: frame.is_some(),
+            // Newer GPUI image only; not a Servo navigation or rendering acknowledgement.
+            frame_advanced: self
+                .image_before_back
+                .zip(frame)
+                .is_some_and(|(before, after)| after.0 > before.0),
+            focus,
+            window_active: window.is_window_active(),
+            route,
+        });
+    }
+
+    fn report_timeout(&self) {
+        let gpui_handled = self.gpui_handled;
+        if let Some(StockBackObservation {
+            origin_present,
+            address,
+            history,
+            loading,
+            frame_present,
+            frame_advanced,
+            focus,
+            window_active,
+            route,
+        }) = &self.last
+        {
+            eprintln!(
+                "Stock history Back stage 6: gpui_handled={gpui_handled:?} (not enqueue/ACK), \
+                 origin_present={origin_present}, address={address}, history={history}, loading={loading}, \
+                 frame_present={frame_present}, frame_advanced={frame_advanced}, focus={focus}, \
+                 window_active={window_active}, route={route}"
+            );
+        } else {
+            eprintln!(
+                "Stock history Back stage 6: gpui_handled={gpui_handled:?} (not enqueue/ACK), last_sample=none"
+            );
+        }
+    }
+}
+
 async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
     let stock = |back, forward| HistoryAvailability::Snapshot { back, forward };
     let deadline = Instant::now() + Duration::from_secs(22);
@@ -820,6 +935,7 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
         std::env::var_os("AETHER_OWN_WINDOW_CAPTURE_DIR").map(std::path::PathBuf::from);
     let mut capture_scheduled = [None; 2];
     let mut image_before_about = None;
+    let mut back_wait = StockBackWait::default();
     while Instant::now() < deadline {
         cx.background_executor()
             .timer(Duration::from_millis(32))
@@ -834,6 +950,10 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                     && page.frame.is_none()
                     && page.registry.for_tab(page.tab).is_none())
                 .then_some(true);
+            }
+            if stage == 6 {
+                // Capture an observation even when the unchanged early gates will wait.
+                back_wait.observe(page, window, cx, retained);
             }
             let origin = page.local_origin.as_ref()?;
             let about = origin.join("about").expect("built-in About path");
@@ -907,7 +1027,10 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                     );
                     "escape"
                 }
-                5 if page.focus.is_focused(window) => "alt-left",
+                5 if page.focus.is_focused(window) => {
+                    back_wait.image_before_back = page.frame.as_ref().map(|frame| frame.id);
+                    "alt-left"
+                }
                 6 if page.address == origin.as_str() && page.history == stock(false, true) => {
                     let address = page.address_focus.clone();
                     assert_eq!(
@@ -936,7 +1059,10 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                 }
                 _ => return None,
             };
-            history_press(window, cx, key, None);
+            let gpui_handled = history_press(window, cx, key, None);
+            if stage == 5 {
+                back_wait.gpui_handled = Some(gpui_handled);
+            }
             stage += 1;
             None
         });
@@ -948,6 +1074,9 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                 return false;
             }
         }
+    }
+    if stage == 6 {
+        back_wait.report_timeout();
     }
     eprintln!("History controls smoke timed out at stage {stage}");
     false
