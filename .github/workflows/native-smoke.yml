@@ -211,6 +211,31 @@ jobs:
           xvfb-run -a cargo test --locked -p engine-servo --features local-views \
             --lib --test local_view_split --test local_view_history --test local_view_open_peer \
             -- --test-threads=1
+      - name: Verify native Servo TLS with its owned loopback fixture
+        working-directory: apps/engine-host
+        timeout-minutes: 8
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "Aether Servo HTTPS os=$RUNNER_OS pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          openssl version
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            records="$(cygpath -u "$RUNNER_TEMP")/aether-servo-https-build.jsonl"
+            MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+              build --locked -p engine-servo --features servo/no-wgl --example loopback_https \
+              --message-format=json-render-diagnostics > "$records"
+            probe=target/debug/examples/loopback_https.exe
+            sha256sum "$probe"
+            python -B -X utf8 ../../scripts/dev/servo-loopback-https.py --binary "$probe" \
+              --windows-cargo-records "$(cygpath -w "$records")"
+          else
+            cargo build --locked -p engine-servo --example loopback_https
+            probe=target/debug/examples/loopback_https
+            sha256sum "$probe"
+            xvfb-run -a python3 -B ../../scripts/dev/servo-loopback-https.py --binary "$probe"
+          fi
       - name: Verify the default AE01 host and opt-in AE02 host
         working-directory: apps/engine-host
         env:
