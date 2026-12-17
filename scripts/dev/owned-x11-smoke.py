@@ -640,6 +640,24 @@ def require_toolbar_host(platform):
         raise RuntimeError("owned toolbar capture requires a GitHub-hosted job")
 
 
+def verify_toolbar_checkout(pr_head, checkout):
+    actual = sp.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], text=True, timeout=3).strip()
+    if actual != checkout:
+        raise RuntimeError("owned toolbar checkout does not match the recorded commit")
+    if pr_head == "not-a-pr":
+        return
+
+    # The hosted checkout has depth one. Inspect this commit's recorded
+    # parents without traversing them or looking at text in its message.
+    raw = sp.check_output(["git", "--no-replace-objects", "cat-file", "-p", checkout], timeout=3)
+    header, separator, _ = raw.partition(b"\n\n")
+    parents = [line.removeprefix(b"parent ") for line in header.splitlines() if line.startswith(b"parent ")]
+    if (not separator or len(parents) != 2
+            or any(not re.fullmatch(rb"[a-f0-9]{40}", parent) for parent in parents)
+            or parents[1] != pr_head.encode("ascii")):
+        raise RuntimeError("owned toolbar checkout does not contain the stated PR head")
+
+
 def run_toolbar(directory, output, pr_head, checkout, windows=False):
     require_toolbar_host("Windows" if windows else "Linux")
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -654,10 +672,7 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False):
             and re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head)
             and re.fullmatch(r"[a-f0-9]{40}", checkout)):
         raise RuntimeError("invalid owned toolbar checkout provenance")
-    commit = sp.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD"], text=True, timeout=3).split()
-    if (not commit or commit[0] != checkout
-            or pr_head not in ("not-a-pr", checkout) and (len(commit) != 3 or commit[2] != pr_head)):
-        raise RuntimeError("owned toolbar checkout does not contain the stated PR head")
+    verify_toolbar_checkout(pr_head, checkout)
     if not windows:
         private_display(directory)
     scratch = directory / "toolbar"
