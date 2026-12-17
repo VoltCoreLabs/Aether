@@ -1,6 +1,7 @@
 use browser_domain::{
     BrowserCommand::{
-        ActivateTab, CloseTab, CreateProfile, CreateWorkspace, OpenTab, OpenWindow, SetSplit,
+        ActivateTab, CloseTab, CloseWindow, CreateProfile, CreateWorkspace, OpenTab, OpenWindow,
+        SetSplit,
     },
     BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
     presentation::Presentation,
@@ -154,4 +155,100 @@ fn both_visible_tabs_have_independent_capture_routes_even_after_swap() {
         }
         assert!(pane.accept(&registry, &next.stamp(seq)));
     }
+}
+
+#[test]
+fn visible_bindings_follow_pane_order_not_focus() {
+    let (mut state, window, pair) = setup();
+    let mut registry = Registry::default();
+    let [first, second, third] = [3, 1, 2].map(|n| {
+        registry
+            .bind(&state, window, tab(n), ViewId::new(n).unwrap())
+            .unwrap()
+    });
+    let slots =
+        |state: &BrowserState| [0, 1].map(|pane| registry.visible_binding(state, window, pane));
+    assert_eq!(slots(&state), [Some(first), Some(second)]);
+
+    state
+        .dispatch(ActivateTab {
+            window_id: window,
+            tab_id: second.tab(),
+        })
+        .unwrap();
+    assert_eq!(slots(&state), [Some(first), Some(second)]);
+
+    state
+        .dispatch(SetSplit {
+            window_id: window,
+            split: Some(pair.swapped()),
+        })
+        .unwrap();
+    assert_eq!(slots(&state), [Some(second), Some(first)]);
+
+    state
+        .dispatch(ActivateTab {
+            window_id: window,
+            tab_id: third.tab(),
+        })
+        .unwrap();
+    assert_eq!(slots(&state), [Some(third), None]);
+}
+
+#[test]
+fn missing_and_retained_bindings_do_not_fill_another_pane() {
+    let (mut state, window, _) = setup();
+    let mut registry = Registry::default();
+    let second = registry
+        .bind(&state, window, tab(1), ViewId::new(1).unwrap())
+        .unwrap();
+    assert_eq!(registry.visible_binding(&state, window, 0), None);
+    assert_eq!(registry.visible_binding(&state, window, 1), Some(second));
+    assert_eq!(registry.visible_binding(&state, window, usize::MAX), None);
+    assert_eq!(
+        registry.visible_binding(&state, WindowId::new(2).unwrap(), 0),
+        None
+    );
+
+    let first = registry
+        .bind(&state, window, tab(3), ViewId::new(3).unwrap())
+        .unwrap();
+    state
+        .dispatch(CloseTab {
+            window_id: window,
+            tab_id: first.tab(),
+        })
+        .unwrap();
+    assert_eq!(registry.for_tab(first.tab()), Some(first));
+    assert_eq!(registry.visible_binding(&state, window, 0), Some(second));
+    assert_eq!(registry.visible_binding(&state, window, 1), None);
+
+    state.dispatch(CloseWindow { window_id: window }).unwrap();
+    assert_eq!(registry.for_tab(second.tab()), Some(second));
+    assert_eq!(registry.visible_binding(&state, window, 0), None);
+}
+
+#[test]
+fn stopped_engine_leaves_visible_slots_unbound_until_replacement_is_bound() {
+    let (state, window, _) = setup();
+    let mut registry = Registry::default();
+    let original = registry
+        .bind(&state, window, tab(3), ViewId::new(1).unwrap())
+        .unwrap();
+    let exited = registry.engine_epoch();
+    assert_eq!(registry.visible_binding(&state, window, 0), Some(original));
+    assert_eq!(registry.invalidate_engine(exited), Ok(true));
+    assert_eq!(registry.visible_binding(&state, window, 0), None);
+    assert_eq!(registry.visible_binding(&state, window, 1), None);
+
+    let replacement = registry
+        .bind(&state, window, original.tab(), original.view())
+        .unwrap();
+    assert_ne!(replacement, original);
+    assert_eq!(registry.invalidate_engine(exited), Ok(false));
+    assert_eq!(
+        registry.visible_binding(&state, window, 0),
+        Some(replacement)
+    );
+    assert_eq!(registry.visible_binding(&state, window, 1), None);
 }
