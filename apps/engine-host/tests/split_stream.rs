@@ -152,9 +152,57 @@ struct PageKeyFrames {
     accepted_row: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PageKeyStartup {
+    root_seen: bool,
+    advertised: bool,
+    initial_history: bool,
+    complete: bool,
+}
+
+impl PageKeyStartup {
+    fn ready(self) -> bool {
+        self.root_seen && self.advertised && self.initial_history && self.complete
+    }
+}
+
+fn page_keys_start_address(
+    output: &mut impl Read,
+    mut observe: impl FnMut(PageKeyStartup),
+) -> String {
+    use render_bridge::control::PAGE_SCROLL_KEYS_EVENT;
+
+    let mut start = None;
+    let mut signals = PageKeyStartup::default();
+    while !signals.ready() {
+        let packet = legacy::read_packet(output).expect("AE01 startup before local navigation");
+        if let Packet::Event(text) = packet {
+            match text.as_str() {
+                PAGE_SCROLL_KEYS_EVENT => {
+                    assert!(!signals.advertised, "page keys were advertised twice");
+                    signals.advertised = true;
+                }
+                "AETHER_HISTORY=00" => signals.initial_history = true,
+                "AETHER_LOAD=Complete" => signals.complete = true,
+                _ => {
+                    if let Some(address) = text.strip_prefix("AETHER_URL=") {
+                        assert!(is_start(address));
+                        start = Some(address.to_owned());
+                        signals.root_seen = true;
+                    }
+                    assert!(!text.starts_with("AETHER_ERROR="), "local startup failed");
+                }
+            }
+            observe(signals);
+        }
+    }
+    start.expect("ready startup has a local root")
+}
+
 #[derive(Default)]
 struct PageKeyProgress {
     stage: Option<PageKeyStage>,
+    startup: PageKeyStartup,
     committed_about: bool,
     frames_read: usize,
     stages: [PageKeyFrames; 3],
@@ -194,10 +242,10 @@ impl PageKeyProgress {
         // AE01 does not carry a generation. Ordinal counts only stdout frames
         // read during these proof stages, not renderer/viewport epochs.
         format!(
-            "AE01 page keys: stage={:?} committed_about={} frames_read={} \
+            "AE01 page keys: stage={:?} committed_about={} frames_read={} startup={:?}; \
              last_frame=(ordinal,width,height), no wire generation; \
              FirstFrame={first:?}; Down={down:?}; Up={up:?}",
-            self.stage, self.committed_about, self.frames_read
+            self.stage, self.committed_about, self.frames_read, self.startup
         )
     }
 }
@@ -232,6 +280,50 @@ fn page_key_deadline_context_distinguishes_ineligible_and_missing_badge_frames()
 }
 
 #[test]
+fn page_key_navigation_waits_for_the_initial_load_and_history() {
+    use render_bridge::control::PAGE_SCROLL_KEYS_EVENT;
+
+    const ROOT: &str = "http://127.0.0.1:41234/";
+    const ROOT_EVENT: &str = "AETHER_URL=http://127.0.0.1:41234/";
+    const HISTORY_READY: &str = "AETHER_HISTORY=00";
+    const LOAD_READY: &str = "AETHER_LOAD=Complete";
+    const NEXT: &str = "AETHER_TITLE=next packet";
+    for (first_signal, second_signal) in [(HISTORY_READY, LOAD_READY), (LOAD_READY, HISTORY_READY)]
+    {
+        let wire: Vec<_> = [
+            ROOT_EVENT,
+            PAGE_SCROLL_KEYS_EVENT,
+            "AETHER_LOAD=HeadParsed",
+            "AETHER_HISTORY=?",
+            first_signal,
+            second_signal,
+            NEXT,
+        ]
+        .into_iter()
+        .flat_map(|text| {
+            legacy::event_header(text.len())
+                .unwrap()
+                .into_iter()
+                .chain(text.bytes())
+        })
+        .collect();
+        let mut packets = wire.as_slice();
+        let mut observations = Vec::new();
+        assert_eq!(
+            page_keys_start_address(&mut packets, |signals| observations.push(signals)),
+            ROOT
+        );
+        assert_eq!(observations.len(), 6);
+        assert!(observations[..5].iter().all(|signals| !signals.ready()));
+        assert!(observations[5].ready());
+        assert!(matches!(
+            legacy::read_packet(&mut packets).unwrap(),
+            Packet::Event(text) if text == NEXT
+        ));
+    }
+}
+
+#[test]
 fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
     use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
     use std::io::Write as _;
@@ -261,20 +353,13 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
         &["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG],
         move |mut input, mut output| {
             legacy::handshake(&mut output).unwrap();
-            let mut start = None;
-            let mut advertised = false;
-            while start.is_none() || !advertised {
-                if let Packet::Event(text) = legacy::read_packet(&mut output).unwrap() {
-                    if text == PAGE_SCROLL_KEYS_EVENT {
-                        assert!(!advertised, "page keys were advertised twice");
-                        advertised = true;
-                    } else if let Some(address) = text.strip_prefix("AETHER_URL=") {
-                        assert!(is_start(address));
-                        start = Some(address.to_owned());
-                    }
-                }
-            }
-            let about = format!("{}about", start.unwrap());
+            // The host announces its address and capabilities before Servo's
+            // initial browsing context exists. Match the history smoke: don't
+            // queue Navigate until Servo has reported actual history and load.
+            let start = page_keys_start_address(&mut output, |signals| {
+                driver_progress.lock().unwrap().startup = signals;
+            });
+            let about = format!("{start}about");
             let mut send = |command: Control| {
                 input.write_all(&command.encode().unwrap()).unwrap();
                 input.flush().unwrap();
