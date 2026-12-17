@@ -482,6 +482,8 @@ pub struct BrowserState {
     highest_window_id: Option<WindowId>,
     tabs: HashMap<TabId, Tab>,
     focused_window: Option<WindowId>,
+    // Retain only the numeric identity, not any private profile metadata.
+    retired_private_profiles: HashSet<ProfileId>,
 }
 
 impl BrowserState {
@@ -558,7 +560,7 @@ impl BrowserState {
         name: String,
         mode: ProfileMode,
     ) -> Result<(), BrowserError> {
-        if self.profiles.contains_key(&id) {
+        if self.profiles.contains_key(&id) || self.retired_private_profiles.contains(&id) {
             return Err(BrowserError::DuplicateProfileId);
         }
         let name = normalized_name(name)?;
@@ -879,6 +881,7 @@ impl BrowserState {
                     .remove(&window_id)
                     .ok_or(BrowserError::WindowNotFound)?;
                 self.retired_windows.insert(window_id);
+                let profile_id = window.profile_id();
                 for id in window.tabs {
                     self.tabs.remove(&id);
                 }
@@ -886,6 +889,7 @@ impl BrowserState {
                 if self.focused_window == Some(window_id) {
                     self.focused_window = None;
                 }
+                self.finish_private_profile_after_close(profile_id);
             }
             BrowserEvent::TabOpened { id, window_id } => {
                 // A closed tab keeps its ID in its window until restored or
@@ -1113,6 +1117,7 @@ pub mod bookmark_folders;
 pub mod folders;
 pub mod history;
 pub mod presentation;
+mod private_lifecycle;
 pub mod profile_storage_id;
 pub mod registry;
 pub mod session;

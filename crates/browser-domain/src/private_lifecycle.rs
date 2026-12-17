@@ -1,0 +1,42 @@
+//! Lifecycle of private profile metadata owned by the in-memory model.
+//! This does not close engine views or remove storage outside the model.
+
+use std::collections::HashSet;
+
+use super::{BrowserState, ProfileId, ProfileMode};
+
+impl BrowserState {
+    /// Called only after a live window has been removed. The same reducer
+    /// applies on replay; no independent cleanup event can remove a profile.
+    pub(super) fn finish_private_profile_after_close(&mut self, profile_id: ProfileId) {
+        if !self
+            .profile(profile_id)
+            .is_some_and(|profile| profile.mode() == ProfileMode::Private)
+            || self
+                .windows
+                .values()
+                .any(|window| window.profile_id() == profile_id)
+        {
+            return;
+        }
+
+        // Resolve ownership from workspaces, not from window or folder order.
+        let owned: HashSet<_> = self
+            .workspaces
+            .iter()
+            .filter_map(|(&id, workspace)| (workspace.profile_id() == profile_id).then_some(id))
+            .collect();
+        self.folders
+            .retain(|_, folder| !owned.contains(&folder.workspace_id()));
+        self.folder_order
+            .retain(|(workspace, _), _| !owned.contains(workspace));
+        for id in owned {
+            if self.workspaces.remove(&id).is_some() {
+                // Keep only the numeric identity for this runtime.
+                self.retired_workspaces.insert(id);
+            }
+        }
+        self.profiles.remove(&profile_id);
+        self.retired_private_profiles.insert(profile_id);
+    }
+}
