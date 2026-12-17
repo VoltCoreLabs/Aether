@@ -182,6 +182,26 @@ impl Registry {
         self.for_tab(tab).filter(|binding| binding.window == window)
     }
 
+    /// Check the model's target immediately before dispatching input. `pane`
+    /// is the zero-based layout position, not a transport slot. `state` must
+    /// be the same model passed to [`Self::bind`].
+    ///
+    /// This does not confirm native web-content focus, transport focus
+    /// generation, or surface coordinates; the input adapter still must.
+    pub fn matches_focused_pane(
+        &self,
+        state: &BrowserState,
+        window: WindowId,
+        pane: usize,
+        expected: Binding,
+    ) -> bool {
+        state.focused_window() == Some(window)
+            && state
+                .window(window)
+                .is_some_and(|model| model.active_tab() == Some(expected.tab()))
+            && self.visible_binding(state, window, pane) == Some(expected)
+    }
+
     /// A newer navigation supersedes the pending one for this tab only.
     pub fn navigate(&mut self, binding: Binding) -> Result<Navigation, RegistryError> {
         if self.lookup(binding.view) != Some(binding) {
