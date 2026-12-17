@@ -898,9 +898,28 @@ impl StartPage {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
-        if !self.address_focus.is_focused(window)
-            || (key.modifiers.modified() && key.modifiers != gpui::Modifiers::shift())
-        {
+        if !self.address_focus.is_focused(window) {
+            return;
+        }
+        if key.modifiers == gpui::Modifiers::control() {
+            if key.key.eq_ignore_ascii_case("c") {
+                if !event.is_held {
+                    omnibox::clipboard::copy(&self.address_input, &self.address, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if key.key.eq_ignore_ascii_case("v") {
+                if !event.is_held
+                    && omnibox::clipboard::paste(&mut self.address_input, &self.address, cx)
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key.modifiers.modified() && key.modifiers != gpui::Modifiers::shift() {
             return;
         }
 

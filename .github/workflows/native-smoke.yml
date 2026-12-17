@@ -279,6 +279,68 @@ jobs:
           path: target/servo-evidence/
           retention-days: 7
           if-no-files-found: warn
+      - name: Verify address clipboard and explicit navigation
+        timeout-minutes: 5
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
+          unset AETHER_FRAME_TRACE AETHER_REDUCE_MOTION AETHER_THEME AETHER_TOOLBAR_DENSITY AETHER_VIEWPORT
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            host=apps/engine-host/target/debug/aether-engine-host.exe
+            smoke=target/debug/examples/toolbar_smoke.exe
+            products=("$smoke" "$host" apps/engine-host/target/debug/libEGL.dll apps/engine-host/target/debug/libGLESv2.dll)
+            python_exec=python
+            command=("$smoke" --edit-address)
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            host=apps/engine-host/target/debug/aether-engine-host
+            smoke=target/debug/examples/toolbar_smoke
+            if [[ ! -x "$host" ]]; then
+              (cd apps/engine-host && cargo build --locked --bin aether-engine-host)
+            fi
+            if [[ ! -x "$smoke" ]]; then
+              cargo build --locked -p aether --example toolbar_smoke
+            fi
+            products=("$smoke" "$host")
+            python_exec=python3
+            mkdir -m 700 "$scratch"/{home,run,config,data,cache}
+            touch "$scratch/authority"
+            chmod 600 "$scratch/authority"
+            unset DISPLAY WAYLAND_DISPLAY XAUTHORITY
+            export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run"
+            export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data" XDG_CACHE_HOME="$scratch/cache"
+            export XDG_SESSION_TYPE=x11
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=$scratch/no-session"
+            export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$scratch/no-system"
+            command=(timeout --kill-after=3s 45s xvfb-run -a -f "$scratch/authority"
+                     -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke" --edit-address)
+          else
+            exit 1
+          fi
+          for product in "${products[@]}"; do
+            test -f "$product"
+          done
+          echo "Aether address clipboard pr_head_sha=${AETHER_PR_HEAD_SHA:-not-a-pr} checkout_sha=$(git rev-parse --verify HEAD)"
+          sha256sum "${products[@]}" | tee "$scratch/products.sha256"
+          "$python_exec" -X utf8 - "${command[@]}" <<'PY'
+          import subprocess
+          import sys
+
+          result = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE,
+                                  text=True, encoding="utf-8", timeout=50)
+          print(result.stdout, end="")
+          if result.returncode:
+              raise SystemExit(result.returncode)
+          marker = "Aether: isolated address clipboard, focus and explicit Enter passed"
+          if result.stdout.splitlines().count(marker) != 1:
+              raise SystemExit("Missing or repeated address clipboard success marker")
+          PY
+          sha256sum --check "$scratch/products.sha256"
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host
@@ -301,6 +363,31 @@ jobs:
           xvfb-run -a cargo test --locked -p engine-servo --features local-views \
             --lib --test local_view_split --test local_view_history --test local_view_open_peer \
             -- --test-threads=1
+      - name: Verify native Servo TLS with its owned loopback fixture
+        working-directory: apps/engine-host
+        timeout-minutes: 8
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "Aether Servo HTTPS os=$RUNNER_OS pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          openssl version
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            records="$(cygpath -u "$RUNNER_TEMP")/aether-servo-https-build.jsonl"
+            MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+              build --locked -p engine-servo --features servo/no-wgl --example loopback_https \
+              --message-format=json-render-diagnostics > "$records"
+            probe=target/debug/examples/loopback_https.exe
+            sha256sum "$probe"
+            python -B -X utf8 ../../scripts/dev/servo-loopback-https.py --binary "$probe" \
+              --windows-cargo-records "$(cygpath -w "$records")"
+          else
+            cargo build --locked -p engine-servo --example loopback_https
+            probe=target/debug/examples/loopback_https
+            sha256sum "$probe"
+            xvfb-run -a python3 -B ../../scripts/dev/servo-loopback-https.py --binary "$probe"
+          fi
       - name: Verify the default AE01 host and opt-in AE02 host
         working-directory: apps/engine-host
         env:

@@ -340,8 +340,12 @@ impl KeyboardProbe {
 
 // Drive the production address field inside this example's own hidden window.
 async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
+    use omnibox::clipboard::Fixture;
     if handle
-        .update(cx, |_, window, _| window.resize(size(px(840.), px(480.))))
+        .update(cx, |_, window, cx| {
+            cx.set_global(Fixture::default());
+            window.resize(size(px(840.), px(480.)));
+        })
         .is_err()
     {
         return false;
@@ -361,7 +365,7 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
             let entity = view.downcast::<StartPage>().unwrap();
             let page = entity.read(cx);
             page.frame.as_ref()?;
-            let origin = page.local_origin.as_ref()?;
+            let origin = page.local_origin.clone()?;
             let about = origin.join("about").unwrap();
             let address = page.address_focus.is_focused(window);
             let web = page.focus.is_focused(window);
@@ -410,18 +414,99 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
                     assert_eq!(page.address_value(), about.as_str());
                     "alt-left"
                 }
-                _ if page.address != origin.as_str() || page.loading => return None,
-                _ => return Some(true),
+                16 if page.address != origin.as_str() || page.loading => return None,
+                16 => {
+                    assert!(web && !address);
+                    cx.global_mut::<Fixture>().item =
+                        Some(gpui::ClipboardItem::new_string(about.to_string()));
+                    "ctrl-v"
+                }
+                17 => {
+                    assert!(web && !address);
+                    assert!(page.address_value() == origin.as_str());
+                    assert!(cx.global::<Fixture>().reads == 0);
+                    "ctrl-c"
+                }
+                18 => {
+                    assert!(cx.global::<Fixture>().writes == 0);
+                    "ctrl-l"
+                }
+                19 => {
+                    assert!(address && !web);
+                    assert!(!page.address_input.selection(&page.address).is_empty());
+                    "ctrl-c"
+                }
+                20 => {
+                    let fixture = cx.global::<Fixture>();
+                    let copied = fixture.item.as_ref().and_then(gpui::ClipboardItem::text);
+                    assert!(copied.as_deref() == Some(origin.as_str()) && fixture.writes == 1);
+                    "end"
+                }
+                21 => {
+                    assert!(page.address_input.selection(&page.address).is_empty());
+                    "ctrl-c"
+                }
+                22 => {
+                    let fixture = cx.global_mut::<Fixture>();
+                    assert!(fixture.writes == 1);
+                    fixture.item = Some(gpui::ClipboardItem::new_string("two\nlines".into()));
+                    "ctrl-v"
+                }
+                23 => {
+                    assert!(page.address_value() == origin.as_str());
+                    let fixture = cx.global_mut::<Fixture>();
+                    assert!(fixture.reads == 1);
+                    fixture.item = Some(gpui::ClipboardItem::new_string(about.to_string()));
+                    "ctrl-alt-v"
+                }
+                24 => {
+                    assert!(page.address_value() == origin.as_str());
+                    assert!(cx.global::<Fixture>().reads == 1);
+                    "ctrl-l"
+                }
+                25 => "ctrl-v",
+                26 => {
+                    assert_eq!(
+                        (cx.global::<Fixture>().reads, cx.global::<Fixture>().writes),
+                        (2, 1)
+                    );
+                    assert!(address && page.address_value() == about.as_str());
+                    assert!(page.address == origin.as_str() && !page.loading);
+                    "enter"
+                }
+                27 if page.address != about.as_str()
+                    || !page.page_title.starts_with("О проекте")
+                    || page.loading =>
+                {
+                    return None;
+                }
+                27 => {
+                    println!("Aether: isolated address clipboard, focus and explicit Enter passed");
+                    return Some(true);
+                }
+                _ => return Some(false),
             };
             let mut keystroke = gpui::Keystroke::parse(key).unwrap();
             if key == "text" {
                 keystroke.key_char = Some(origin.join("aoutx").unwrap().to_string());
             }
+            // Observe the actual paste event at the existing stream boundary
+            // without letting a regression send any command to the live host.
+            let observed = (stage == 25).then(|| {
+                let (send, receive) = std::sync::mpsc::sync_channel(2);
+                let live = entity.update(cx, |page, _| page.input.replace(send));
+                (live, receive)
+            });
             window.dispatch_keystroke(keystroke.clone(), cx);
             window.dispatch_event(
                 gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
                 cx,
             );
+            if let Some((live, receive)) = observed {
+                let emitted = receive.try_recv();
+                entity.update(cx, |page, _| page.input = live);
+                assert!(matches!(emitted, Err(std::sync::mpsc::TryRecvError::Empty)));
+            }
             if stage == 13 {
                 let page = entity.read(cx);
                 assert_eq!(page.status, "Введите адрес страницы");

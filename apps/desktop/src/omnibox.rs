@@ -2,6 +2,8 @@
 use std::ops::Range;
 use url::Url;
 
+const MAX_PASTED_DRAFT_BYTES: usize = 2048;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Intent {
     Navigate(Url),
@@ -74,6 +76,27 @@ impl Editor {
         }
     }
 
+    pub fn selected_text<'a>(&'a self, confirmed: &'a str) -> Option<&'a str> {
+        let selection = self.selection(confirmed);
+        (!selection.is_empty()).then(|| &self.value(confirmed)[selection])
+    }
+
+    /// Paste plain single-line text into the draft, without submitting it.
+    pub fn paste_text(&mut self, confirmed: &str, text: &str) -> bool {
+        let selection = self.selection(confirmed);
+        let kept = self.value(confirmed).len() - selection.len();
+        if text.is_empty()
+            || text.len() > MAX_PASTED_DRAFT_BYTES.saturating_sub(kept)
+            || text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return false;
+        }
+        self.replace(confirmed, selection, text);
+        true
+    }
+
     pub fn edit(&mut self, confirmed: &str, key: EditKey) {
         let selection = self.selection(confirmed);
         let text = self.value(confirmed);
@@ -117,6 +140,60 @@ impl Editor {
         self.draft
             .get_or_insert_with(|| confirmed.to_owned())
             .replace_range(range, text);
+    }
+}
+
+/// Native clipboard actions explicitly requested by the address field.
+#[cfg(feature = "native-ui")]
+pub mod clipboard {
+    use super::Editor;
+    use gpui::{App, ClipboardEntry, ClipboardItem, Global};
+
+    /// In-process only. The owned smoke example installs this before dispatching
+    /// any clipboard key, so its actions never touch the desktop clipboard.
+    #[doc(hidden)]
+    #[derive(Default)]
+    pub struct Fixture {
+        pub item: Option<ClipboardItem>,
+        pub reads: usize,
+        pub writes: usize,
+    }
+
+    impl Global for Fixture {}
+
+    pub fn copy(editor: &Editor, confirmed: &str, cx: &mut App) {
+        let Some(text) = editor.selected_text(confirmed) else {
+            return;
+        };
+        let item = ClipboardItem::new_string(text.to_owned());
+        if cx.has_global::<Fixture>() {
+            let fixture = cx.global_mut::<Fixture>();
+            fixture.item = Some(item);
+            fixture.writes += 1;
+        } else {
+            cx.write_to_clipboard(item);
+        }
+    }
+
+    pub fn paste(editor: &mut Editor, confirmed: &str, cx: &mut App) -> bool {
+        let item = if cx.has_global::<Fixture>() {
+            let fixture = cx.global_mut::<Fixture>();
+            fixture.reads += 1;
+            fixture.item.clone()
+        } else {
+            cx.read_from_clipboard()
+        };
+        let Some(item) = item else { return false };
+        // ClipboardItem::text may concatenate entries or turn file paths into
+        // text. Only a single plain-text entry is an address draft input.
+        let mut text = item.entries().iter().filter_map(|entry| match entry {
+            ClipboardEntry::String(string) => Some(string.text().as_str()),
+            _ => None,
+        });
+        let Some(value) = text.next() else {
+            return false;
+        };
+        text.next().is_none() && editor.paste_text(confirmed, value)
     }
 }
 
@@ -237,6 +314,61 @@ mod tests {
         ));
         editor.cancel();
         assert_eq!(editor.value(current), current);
+    }
+
+    #[test]
+    fn copy_reads_the_selected_visible_draft_and_no_collapsed_selection() {
+        let current = "http://127.0.0.1:8000/";
+        let mut editor = Editor::default();
+        assert!(editor.selected_text(current).is_none());
+        editor.select_all();
+        assert!(editor.selected_text(current) == Some(current));
+        editor.insert(current, "черновик");
+        assert!(editor.selected_text(current).is_none());
+        editor.select_all();
+        assert!(editor.selected_text(current) == Some("черновик"));
+        assert_eq!(editor.value(current), "черновик");
+    }
+
+    #[test]
+    fn paste_inserts_unicode_at_the_caret_or_replaces_the_selection() {
+        let current = "а🦊б";
+        let mut editor = Editor::default();
+        editor.edit(current, Left);
+        assert!(editor.paste_text(current, "日"));
+        assert_eq!(editor.value(current), "а🦊日б");
+        assert_eq!(editor.selection(current), 9..9);
+        editor.select_all();
+        assert!(editor.paste_text(current, "/about"));
+        assert_eq!(editor.value(current), "/about");
+        editor.cancel();
+        assert_eq!(editor.value(current), current);
+    }
+
+    #[test]
+    fn empty_control_multiline_and_oversize_paste_preserve_the_draft() {
+        let current = "http://127.0.0.1:8000/";
+        let mut editor = Editor::default();
+        editor.select_all();
+        for rejected in [
+            "",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\0b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert!(!editor.paste_text(current, rejected));
+            assert_eq!(editor.selection(current), 0..current.len());
+            assert_eq!(editor.value(current), current);
+        }
+        let limit = "x".repeat(2048);
+        let too_long = format!("{limit}y");
+        assert!(!editor.paste_text(current, &too_long));
+        assert!(editor.paste_text(current, &limit));
+        assert!(!editor.paste_text(current, "z"));
+        assert_eq!(editor.value(current).len(), 2048);
     }
 
     #[test]
