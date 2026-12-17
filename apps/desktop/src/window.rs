@@ -154,7 +154,7 @@ enum HistoryAvailability {
 }
 
 impl HistoryAvailability {
-    fn report(&mut self, value: &str, retained_hidden: bool) {
+    fn report(&mut self, value: &str) {
         *self = match value {
             "00" => Self::Snapshot {
                 back: false,
@@ -172,8 +172,8 @@ impl HistoryAvailability {
                 back: true,
                 forward: true,
             },
-            // Hiding the retained view doesn't erase its last live snapshot.
-            "?" if !retained_hidden => Self::Unknown,
+            // "?" means there is no visible snapshot, not that the
+            // latest concrete snapshot for this route is invalid.
             _ => return,
         };
     }
@@ -1195,7 +1195,7 @@ impl StartPage {
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
                                     if this.engine_host.report_history {
-                                        this.history.report(value, this.closed);
+                                        this.history.report(value);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
                                     if let Ok(percent) = value.parse::<u16>()
@@ -1396,46 +1396,51 @@ mod history_availability_tests {
             ("01", false, true),
             ("11", true, true),
         ] {
-            history.report(wire, false);
+            history.report(wire);
             assert_eq!(history.allows(&Control::Back), back);
             assert_eq!(history.allows(&Control::Forward), forward);
         }
-        history.report("10", false);
+        history.report("10");
         for malformed in [" 00", "1", "10 ", "2?", ""] {
-            history.report(malformed, false);
+            history.report(malformed);
             assert!(history.allows(&Control::Back));
             assert!(!history.allows(&Control::Forward));
         }
     }
 
     #[test]
-    fn hidden_retained_view_keeps_its_snapshot_without_ever_queuing_input_closed() {
+    fn retained_view_keeps_its_snapshot_through_a_delayed_unknown_report() {
         let mut history = HistoryAvailability::default();
-        history.report("01", false);
-        history.report("?", true); // hide, not a new process or a new binding
-        assert!(!history.allows(&Control::Back));
-        assert!(history.allows(&Control::Forward));
+        history.report("01");
+        history.report("?"); // Hide: same route, no visible snapshot.
         let (send, receive) = mpsc::sync_channel(4);
         send_control(Some(&send), true, history, Control::Forward);
         assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
 
-        send_control(Some(&send), false, history, Control::Back);
+        let closed = false; // Restore; an older hidden report arrives afterwards.
+        history.report("?");
+        send_control(Some(&send), closed, history, Control::Back);
         assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
-        send_control(Some(&send), false, history, Control::Forward);
+        send_control(Some(&send), closed, history, Control::Forward);
         assert_eq!(receive.try_recv(), Ok(Control::Forward));
 
-        history.report("?", false);
-        send_control(Some(&send), false, history, Control::Back);
+        history.report("10");
+        send_control(Some(&send), closed, history, Control::Back);
         assert_eq!(receive.try_recv(), Ok(Control::Back));
-        let restarted = HistoryAvailability::default();
-        send_control(Some(&send), false, restarted, Control::Forward);
+        send_control(Some(&send), closed, history, Control::Forward);
+        assert_eq!(receive.try_recv(), Err(TryRecvError::Empty));
+
+        let mut restarted = HistoryAvailability::default();
+        restarted.report("?");
+        assert_eq!(restarted, HistoryAvailability::Unknown);
+        send_control(Some(&send), closed, restarted, Control::Forward);
         assert_eq!(receive.try_recv(), Ok(Control::Forward));
     }
 
     #[test]
     fn only_history_controls_use_this_queue_gate() {
         let mut history = HistoryAvailability::default();
-        history.report("00", false);
+        history.report("00");
         let (send, receive) = mpsc::sync_channel(4);
         send_control(Some(&send), false, history, Control::Back);
         send_control(Some(&send), false, history, Control::Forward);

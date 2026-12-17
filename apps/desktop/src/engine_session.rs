@@ -110,11 +110,11 @@ fn run_owned_host(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::ffi::OsStr;
-
     #[test]
     fn only_a_selected_stock_launch_opts_into_history() {
+        use super::{EngineLaunch, host_command};
+        use std::{ffi::OsStr, path::PathBuf};
+
         let path = PathBuf::from("trusted host");
         let override_or_fixture = EngineLaunch::from(path.clone());
         let ordinary_stock = EngineLaunch {
