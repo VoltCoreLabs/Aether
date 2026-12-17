@@ -474,11 +474,201 @@ mod split_evidence {
     }
 }
 
+#[cfg(any(windows, test))]
+mod toolbar_evidence {
+    #[derive(Clone, Copy)]
+    pub(super) struct ToolbarReceipt {
+        view: [usize; 2],
+        centers: [usize; 3],
+        row: usize,
+        radius: usize,
+        secondary: u32,
+        text: u32,
+        held: bool,
+    }
+
+    impl ToolbarReceipt {
+        pub(super) fn parse(receipt: &str, pid: u32, phase: &str) -> Option<Self> {
+            let fields: Vec<_> = receipt.split_ascii_whitespace().collect();
+            let [
+                "toolbar-v1",
+                owner,
+                stage,
+                width,
+                height,
+                back,
+                forward,
+                reload,
+                row,
+                radius,
+                secondary,
+                text,
+            ] = fields.as_slice()
+            else {
+                return None;
+            };
+            let color = |value: &str| {
+                (value.len() == 6)
+                    .then(|| u32::from_str_radix(value, 16).ok())
+                    .flatten()
+            };
+            if *stage != phase
+                || !matches!(phase, "held" | "ready")
+                || owner.parse::<u32>().ok()? != pid
+            {
+                return None;
+            }
+            let result = Self {
+                view: [width.parse().ok()?, height.parse().ok()?],
+                centers: [
+                    back.parse().ok()?,
+                    forward.parse().ok()?,
+                    reload.parse().ok()?,
+                ],
+                row: row.parse().ok()?,
+                radius: radius.parse().ok()?,
+                secondary: color(secondary)?,
+                text: color(text)?,
+                held: phase == "held",
+            };
+            let [w, h] = result.view;
+            let r = result.radius;
+            ((320..=1250).contains(&w)
+                && (240..=750).contains(&h)
+                && (4..=24).contains(&r)
+                && (r..=90).contains(&result.row)
+                && result
+                    .centers
+                    .iter()
+                    .all(|cx| (r..=200).contains(cx) && cx + r < w)
+                && result
+                    .centers
+                    .windows(2)
+                    .all(|pair| pair[1] > pair[0] + 2 * r)
+                && result.secondary != result.text)
+                .then_some(result)
+        }
+
+        pub(super) fn supports_frame(self, width: u32, height: u32) -> bool {
+            let [w, h] = self.view;
+            (w..=(w + 24).min(1280)).contains(&(width as usize))
+                && (h..=(h + 56).min(800)).contains(&(height as usize))
+        }
+
+        pub(super) fn check(
+            self,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> Result<(), &'static str> {
+            if !self.supports_frame(width, height)
+                || bgra.len() != width as usize * height as usize * 4
+            {
+                return Err("unexpected-owned-toolbar-extent-or-readback");
+            }
+            let (width, height) = (width as usize, height as usize);
+            let [w, h] = self.view;
+            let radius = self.radius;
+            let tone = if self.held { self.secondary } else { self.text };
+            let matches = |x: usize, y: usize, rgb: u32, tolerance: u8| {
+                let offset = (y * width + x) * 4;
+                let pixel = &bgra[offset..offset + 4];
+                pixel[3] >= 240
+                    && [0, 8, 16]
+                        .into_iter()
+                        .zip(pixel)
+                        .all(|(shift, channel)| channel.abs_diff((rgb >> shift) as u8) <= tolerance)
+            };
+            // WGC includes the native caption and small frame insets. Look for
+            // all three controls with one shared content offset, never crop.
+            for top in 0..=height - h {
+                for left in 0..=width - w {
+                    let body = [(0, 0), (8, 8), (16, 16)]
+                        .into_iter()
+                        .all(|(dx, dy)| matches(left + w / 2 + dx, top + h / 2 + dy, 0x283c50, 8));
+                    if body == self.held {
+                        continue;
+                    }
+                    let y = top + self.row;
+                    let includes_all = self.centers.iter().all(|center| {
+                        let x = left + center;
+                        let mut ink = 0;
+                        for j in y - radius..=y + radius {
+                            for i in x - radius..=x + radius {
+                                if self.held && matches(i, j, self.text, 12) {
+                                    return false;
+                                }
+                                ink += usize::from(matches(i, j, tone, 18));
+                            }
+                        }
+                        ink >= 2
+                    });
+                    if includes_all {
+                        return Ok(());
+                    }
+                }
+            }
+            Err("toolbar-stage-pixels-not-present")
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HELD: &str = "toolbar-v1 17 held 840 480 26 66 106 26 10 666671 25242c\n";
+        const READY: &str = "toolbar-v1 17 ready 840 480 26 66 106 26 10 666671 25242c\n";
+
+        #[test]
+        fn receipt_requires_exact_owner_and_phase() {
+            assert!(ToolbarReceipt::parse(HELD, 17, "held").is_some());
+            assert!(ToolbarReceipt::parse(HELD, 18, "held").is_none());
+            assert!(ToolbarReceipt::parse(HELD, 17, "ready").is_none());
+            assert!(
+                ToolbarReceipt::parse(&HELD.replace(" 26 10 ", " 26 99 "), 17, "held").is_none()
+            );
+        }
+
+        #[test]
+        fn both_phases_require_three_buttons_and_the_expected_body() {
+            let held = ToolbarReceipt::parse(HELD, 17, "held").unwrap();
+            let ready = ToolbarReceipt::parse(READY, 17, "ready").unwrap();
+            let mut data = vec![255; 842 * 502 * 4];
+            let set = |data: &mut [u8], x: usize, y: usize, color: [u8; 4]| {
+                let start = (y * 842 + x) * 4;
+                data[start..start + 4].copy_from_slice(&color);
+            };
+            for x in [27, 67, 107] {
+                for y in [48, 49] {
+                    set(&mut data, x, y, [0x71, 0x66, 0x66, 255]);
+                }
+            }
+            assert_eq!(held.check(842, 502, &data), Ok(()));
+            assert!(ready.check(842, 502, &data).is_err());
+            for x in [27, 67, 107] {
+                for y in [48, 49] {
+                    set(&mut data, x, y, [0x2c, 0x24, 0x25, 255]);
+                }
+            }
+            // An actual window image is never fabricated by this in-memory validator test.
+            assert!(ready.check(842, 502, &data).is_err());
+            for y in 240..282 {
+                for x in 405..444 {
+                    set(&mut data, x, y, [0x50, 0x3c, 0x28, 255]);
+                }
+            }
+            assert_eq!(ready.check(842, 502, &data), Ok(()));
+            assert!(held.check(842, 502, &data).is_err());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod wgc {
     use super::{
         evidence::{self, Extent},
         split_evidence::Receipt,
+        toolbar_evidence::ToolbarReceipt,
     };
     use std::{
         env,
@@ -507,13 +697,16 @@ mod wgc {
         pid: u32,
         extent: Option<Extent>,
         split: Option<Receipt>,
+        toolbar: Option<ToolbarReceipt>,
         output: PathBuf,
         written: Arc<AtomicBool>,
     }
 
     impl OwnedWindow {
         fn name(&self) -> &'static str {
-            if self.split.is_some() {
+            if self.toolbar.is_some() {
+                "startup toolbar"
+            } else if self.split.is_some() {
                 "split"
             } else {
                 "sidebar"
@@ -578,6 +771,10 @@ mod wgc {
                     );
                     return Err("frame-extent-differs-from-current-dwm-window");
                 }
+            } else if let Some(toolbar) = self.target.toolbar {
+                if !toolbar.supports_frame(width, height) {
+                    return Err("frame-extent-differs-from-current-toolbar-window");
+                }
             } else if !self
                 .target
                 .split
@@ -594,6 +791,8 @@ mod wgc {
             self.target.verify()?;
             let verified = if let Some(extent) = self.target.extent {
                 evidence::check(extent, bgra)
+            } else if let Some(toolbar) = self.target.toolbar {
+                toolbar.check(width, height, bgra)
             } else {
                 self.target
                     .split
@@ -650,7 +849,7 @@ mod wgc {
             return Err("capture-is-hosted-windows-ci-only".into());
         }
         let args: Vec<_> = env::args().skip(1).collect();
-        let (pid, hwnd, extent) = match args.as_slice() {
+        let (pid, hwnd, extent, toolbar_phase) = match args.as_slice() {
             [pid, hwnd, width, height, dpi] => {
                 let extent = Extent {
                     width: width.parse().map_err(|_| "invalid-dwm-width")?,
@@ -660,10 +859,17 @@ mod wgc {
                 if !extent.allowed() {
                     return Err("unexpected-stock-window-extent-or-dpi".into());
                 }
-                (pid, hwnd, Some(extent))
+                (pid, hwnd, Some(extent), None)
             }
-            [mode, pid, hwnd] if mode == "--split-preview" => (pid, hwnd, None),
-            _ => return Err("expected-owned-pid-hwnd-and-dwm-extent-or-explicit-split".into()),
+            [mode, pid, hwnd] if mode == "--split-preview" => (pid, hwnd, None, None),
+            [mode, pid, hwnd, phase]
+                if mode == "--toolbar-startup" && matches!(phase.as_str(), "held" | "ready") =>
+            {
+                (pid, hwnd, None, Some(phase.as_str()))
+            }
+            _ => {
+                return Err("expected an explicit owned capture profile and exact PID/HWND".into());
+            }
         };
         let pid = pid
             .parse::<u32>()
@@ -675,8 +881,38 @@ mod wgc {
             .filter(|&n| n != 0)
             .ok_or("invalid-own-hwnd")?;
         let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing-runner-temp")?);
-        let (output, split) = if extent.is_some() {
-            (temp.join("aether-sidebar-wgc.pending.png"), None)
+        let (output, split, toolbar) = if extent.is_some() {
+            (temp.join("aether-sidebar-wgc.pending.png"), None, None)
+        } else if let Some(phase) = toolbar_phase {
+            if env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
+                return Err("toolbar-capture-requires-github-hosted-windows".into());
+            }
+            let dir = PathBuf::from(
+                env::var_os("AETHER_STARTUP_CAPTURE_DIR").ok_or("missing-toolbar-evidence-dir")?,
+            )
+            .canonicalize()
+            .map_err(|_| "invalid-toolbar-evidence-dir")?;
+            let temp = temp.canonicalize().map_err(|_| "missing-runner-temp")?;
+            if dir == temp || !dir.starts_with(&temp) {
+                return Err("toolbar-evidence-dir-is-not-private".into());
+            }
+            let receipt = dir.join(format!("{phase}.ready"));
+            let info = fs::symlink_metadata(&receipt).map_err(|_| "missing-toolbar-receipt")?;
+            if !info.is_file() || !(1..=160).contains(&info.len()) {
+                return Err("invalid-toolbar-receipt".into());
+            }
+            let mut text = String::new();
+            fs::File::open(receipt)
+                .and_then(|file| file.take(161).read_to_string(&mut text))
+                .map_err(|_| "read-toolbar-receipt-failed")?;
+            (
+                dir.join(format!("{phase}.png")),
+                None,
+                Some(
+                    ToolbarReceipt::parse(&text, pid, phase)
+                        .ok_or("toolbar-receipt-mismatches-owned-phase")?,
+                ),
+            )
         } else {
             let dir = PathBuf::from(
                 env::var_os("AETHER_AE02_CAPTURE_DIR")
@@ -703,6 +939,7 @@ mod wgc {
                     Receipt::parse(&text, pid)
                         .ok_or("owned-split-receipt-does-not-match-final-state")?,
                 ),
+                None,
             )
         };
         if !output.is_absolute() || output.try_exists().unwrap_or(true) {
@@ -713,6 +950,7 @@ mod wgc {
             pid,
             extent,
             split,
+            toolbar,
             output,
             written: Arc::new(AtomicBool::new(false)),
         };

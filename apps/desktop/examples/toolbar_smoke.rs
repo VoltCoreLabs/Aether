@@ -2,6 +2,9 @@
 //! This example shares the binary's private UI rather than exporting test hooks.
 include!("../src/window.rs");
 
+#[path = "toolbar_smoke/startup.rs"]
+mod startup;
+
 use std::time::{Duration, Instant};
 
 struct KeyboardProbe {
@@ -1293,6 +1296,9 @@ async fn check_sidebar(
 }
 
 fn main() {
+    if startup::try_run() {
+        return;
+    }
     let sidebar_preview = PreviewSide::from_args(std::env::args_os().skip(1))
         .expect("choose exactly one side for a stock sidebar probe");
     let sidebar_active = sidebar_preview.is_some();
