@@ -171,7 +171,7 @@ jobs:
           path: ${{ runner.temp }}/aether-history-screens/
           retention-days: 7
           if-no-files-found: error
-      - name: Verify the stock left sidebar in native GPUI
+      - name: Verify both stock sidebar positions in native GPUI
         timeout-minutes: 5
         env:
           AETHER_GPU: '0'
@@ -193,6 +193,8 @@ jobs:
               python3 -X utf8 scripts/dev/owned-x11-smoke.py --sidebar-preview | tee "$report"
               test -s target/servo-evidence/sidebar-preview/left-sidebar-start.png
               test -s target/servo-evidence/sidebar-preview/evidence.json
+              test -s target/servo-evidence/sidebar-preview/right-sidebar-start.png
+              test -s target/servo-evidence/sidebar-preview/right-evidence.json
               ;;
             Windows)
               evidence=$(cygpath -u "$RUNNER_TEMP")
@@ -210,13 +212,16 @@ jobs:
               test -s "$app"
               test -s "$smoke"
               sha256sum "$app" "$smoke"
-              python -c 'import subprocess,sys; subprocess.run([sys.argv[1], "--left-sidebar-preview"], check=True, timeout=30)' "$(cygpath -aw "$smoke")" | tee "$report"
+              for side in left right; do
+                python -c 'import subprocess,sys; subprocess.run(sys.argv[1:], check=True, timeout=30)' "$(cygpath -aw "$smoke")" "--$side-sidebar-preview" || exit $?
+              done | tee "$report"
               cargo build --locked --no-default-features -p aether --example owned_windows_sidebar_capture || {
                 echo 'Aether sidebar WGC BLOCKED: locked capture worker build failed'
                 exit 1
               }
               probe="$evidence/aether-sidebar-own-window.ps1"
               cat > "$probe" <<'POWERSHELL'
+          param([Parameter(Mandatory)][ValidateSet('left', 'right', IgnoreCase = $false)][string]$Side)
           $ErrorActionPreference = 'Stop'
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows') {
               throw 'Aether sidebar WGC BLOCKED: hosted Windows CI only'
@@ -269,7 +274,10 @@ jobs:
               throw 'Invalid Windows WGC CI provenance'
           }
           $pending = Join-Path $env:RUNNER_TEMP aether-sidebar-wgc.pending.png
-          $output = Join-Path $env:RUNNER_TEMP aether-owned-sidebar-windows
+          $leftOutput = Join-Path $env:RUNNER_TEMP aether-owned-sidebar-windows
+          $output = if ($Side -ceq 'left') { $leftOutput } else { Join-Path $leftOutput right }
+          $flag = "--${Side}-sidebar-preview"
+          $pngName = "${Side}-sidebar-start.png"
           if ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $output)) {
               throw 'Windows WGC output paths must be new'
           }
@@ -277,7 +285,7 @@ jobs:
           Remove-Item Env:AETHER_VIEWPORT,Env:AETHER_TOOLBAR_DENSITY -ErrorAction SilentlyContinue
           $own = [IntPtr]::Zero
           $worker = $null
-          $child = Start-Process -FilePath $app -ArgumentList '--left-sidebar-preview' -PassThru
+          $child = Start-Process -FilePath $app -ArgumentList $flag -PassThru
           try {
               try {
                   $null = $child.Handle
@@ -303,7 +311,8 @@ jobs:
                   Write-Output 'Aether: Windows stock CLI mapped an owned HWND'
                   if (!(Test-OwnedSidebar $child $own)) { throw 'Aether sidebar WGC BLOCKED: pre-capture owner changed' }
                   $params = @("$targetId", $hwnd, "$($extent.width)", "$($extent.height)", "$($extent.dpi)")
-                  $worker = Start-Process -FilePath $capture -ArgumentList $params -NoNewWindow -PassThru
+                  $worker = Start-Process -FilePath $capture -ArgumentList $params -NoNewWindow -PassThru `
+                      -Environment @{ AETHER_STOCK_SIDEBAR_CAPTURE_SIDE = $Side }
                   $null = $worker.Handle
                   $deadline.Restart()
                   while (!$worker.WaitForExit(100)) {
@@ -345,11 +354,11 @@ jobs:
                       pr_head_sha=$prHead; checkout_sha=$checkout; run_id=$env:GITHUB_RUN_ID
                       run_attempt=$env:GITHUB_RUN_ATTEMPT; job=$env:GITHUB_JOB; host='x86_64-pc-windows-msvc'
                       capture='Windows.Graphics.Capture CreateForWindow, hardware D3D11 only'
-                      command='aether --left-sidebar-preview'; theme='light'
+                      command="aether $flag"; sidebar_side=$Side; theme='light'
                       owned_pid=$targetId; owned_hwnd_hex=$hwnd; width=$w; height=$h; dpi=$extent.dpi
                       validation='full DWM extent, selected row, centered Start card'
                       binaries_sha256=$files
-                      images=@{'left-sidebar-start.png'=(Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash}
+                      images=@{$pngName=(Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash}
                   }
               } finally {
                   try {
@@ -375,19 +384,22 @@ jobs:
               }
               New-Item -ItemType Directory -Path $output | Out-Null
               $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output evidence.json) -Encoding utf8NoBOM
-              Move-Item -LiteralPath $pending -Destination (Join-Path $output left-sidebar-start.png)
-              Write-Output "Aether: captured the full owned stock sidebar and Start window (Windows WGC $($w)x$h)"
+              Move-Item -LiteralPath $pending -Destination (Join-Path $output $pngName)
+              Write-Output "Aether: captured the full owned stock $Side sidebar and Start window (Windows WGC $($w)x$h)"
           } finally {
               if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
           }
           POWERSHELL
-              pwsh -NoLogo -NoProfile -NonInteractive -File "$(cygpath -aw "$probe")"
+              for side in left right; do
+                pwsh -NoLogo -NoProfile -NonInteractive -File "$(cygpath -aw "$probe")" -Side "$side"
+              done
               ;;
             *) echo 'Stock sidebar smoke requires a supported native runner'; exit 1 ;;
           esac
-          expected='Aether: stock sidebar click, Tab+Enter, retained tab and narrow viewport passed'
-          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
-      - name: Upload the owned Windows sidebar capture
+          expected='sidebar click, Tab+Enter, retained tab and narrow viewport passed'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "Aether: stock $expected")" -eq 1
+          test "$(tr -d '\r' < "$report" | grep -Fxc "Aether: stock right $expected")" -eq 1
+      - name: Upload the owned Windows sidebar captures
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -395,6 +407,8 @@ jobs:
           path: |
             ${{ runner.temp }}/aether-owned-sidebar-windows/left-sidebar-start.png
             ${{ runner.temp }}/aether-owned-sidebar-windows/evidence.json
+            ${{ runner.temp }}/aether-owned-sidebar-windows/right/right-sidebar-start.png
+            ${{ runner.temp }}/aether-owned-sidebar-windows/right/evidence.json
           retention-days: 7
           if-no-files-found: error
       - name: Capture staged Servo frames and verify embedded resources
@@ -549,4 +563,350 @@ jobs:
           }
 
           split_test --no-default-features
-          split_test --features split-v2
+          evidence="$RUNNER_TEMP"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            evidence=$(cygpath -u "$evidence")
+            py=python
+          fi
+          split_test --features split-v2 --message-format=json-render-diagnostics \
+            | tee "$evidence/aether-ae02-host.jsonl" \
+            | "$py" -X utf8 -u -c '
+          import json, sys
+          cargo = True
+          for line in sys.stdin:
+              if cargo and line.startswith("{"):
+                  item = json.loads(line)
+                  cargo = item.get("reason") != "build-finished"
+                  if item.get("reason") == "compiler-message":
+                      sys.stdout.write(item["message"].get("rendered") or "")
+              else:
+                  sys.stdout.write(line)
+          '
+      - name: Verify the native GPUI window with two opt-in AE02 surfaces
+        timeout-minutes: 7
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP"
+          py=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            evidence=$(cygpath -u "$evidence")
+            py=python
+          else
+            # The stock history step already installed the own-window tools.
+            command -v xdotool
+            command -v import
+            command -v xvfb-run
+          fi
+          show_cargo_diagnostics() {
+            "$py" -X utf8 -u -c '
+          import json, sys
+          for line in sys.stdin:
+              if line.startswith("{"):
+                  item = json.loads(line)
+                  if item.get("reason") == "compiler-message":
+                      sys.stdout.write(item["message"].get("rendered") or "")
+              else:
+                  sys.stdout.write(line)
+          '
+          }
+          cargo build --locked -p aether --features native-ui --example ae02_split_gpui_smoke \
+            --message-format=json-render-diagnostics \
+            | tee "$evidence/aether-ae02-desktop.jsonl" | show_cargo_diagnostics
+          (
+            cd apps/engine-host
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+                build --locked --features split-v2 --example ae02_visual_fixture \
+                --message-format=json-render-diagnostics
+            else
+              cargo build --locked --features split-v2 --example ae02_visual_fixture \
+                --message-format=json-render-diagnostics
+            fi
+          ) | tee "$evidence/aether-ae02-fixture.jsonl" | show_cargo_diagnostics
+          "$py" -X utf8 -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+
+          root = Path.cwd().resolve()
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+          windows = os.environ["RUNNER_OS"] == "Windows"
+
+          def records(filename):
+              data = []
+              with (temp / filename).open(encoding="utf-8") as lines:
+                  for line in lines:
+                      if line.startswith("{"):
+                          record = json.loads(line)
+                          if record.get("reason") == "build-finished":
+                              if record.get("success") is not True:
+                                  raise SystemExit("The recorded AE02 Cargo invocation failed")
+                              return data
+                          data.append(record)
+              raise SystemExit("Missing successful AE02 Cargo build-finished record")
+
+          def product(data, name, kind, feature, manifest):
+              candidate = [
+                  r for r in data if r.get("reason") == "compiler-artifact"
+                  and r["target"]["name"] == name and r["target"]["kind"] == [kind]
+                  and r["profile"]["test"] is False and feature in r["features"]
+              ]
+              if len(candidate) != 1 or not candidate[0].get("executable"):
+                  raise SystemExit(f"Expected exactly one Cargo product executable for {name}")
+              record = candidate[0]
+              if Path(record["manifest_path"]).resolve(strict=True) != (root / manifest):
+                  raise SystemExit(f"Unexpected manifest for {name}")
+              exe = Path(record["executable"]).resolve(strict=True)
+              target = root / ("apps/engine-host/target" if manifest == "apps/engine-host/Cargo.toml" else "target")
+              if not exe.is_relative_to(target) or not exe.is_file() or exe.stat().st_size == 0:
+                  raise SystemExit(f"Unexpected Cargo output for {name}")
+              return exe
+
+          def digest(path):
+              checksum = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      checksum.update(block)
+              return checksum.hexdigest()
+
+          host_data = records("aether-ae02-host.jsonl")
+          fixture_data = records("aether-ae02-fixture.jsonl")
+          if any(r.get("reason") == "compiler-artifact" and r["target"]["name"] == "aether-engine-host"
+                 and r["target"]["kind"] == ["bin"] for r in fixture_data):
+              raise SystemExit("The fixture Cargo invocation must not replace the exact stock host")
+          host = product(host_data, "aether-engine-host", "bin", "split-v2", "apps/engine-host/Cargo.toml")
+          fixture = product(fixture_data, "ae02_visual_fixture", "example", "split-v2",
+                            "apps/engine-host/Cargo.toml")
+          smoke = product(records("aether-ae02-desktop.jsonl"), "ae02_split_gpui_smoke",
+                          "example", "native-ui", "apps/desktop/Cargo.toml")
+          suffix = ".exe" if windows else ""
+          expected = (
+              root / f"target/debug/examples/ae02_split_gpui_smoke{suffix}",
+              root / f"apps/engine-host/target/debug/aether-engine-host{suffix}",
+              root / f"apps/engine-host/target/debug/examples/ae02_visual_fixture{suffix}",
+          )
+          if (smoke, host, fixture) != expected:
+              raise SystemExit("Unexpected paths for the exact split Cargo products")
+          checkout = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
+          pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
+          print(f"Aether AE02 pr_head_sha={pr_head} checkout_sha={checkout}")
+          print(f"Aether AE02 stock_host_sha256={digest(host)} visual_fixture_sha256={digest(fixture)} "
+                f"example_sha256={digest(smoke)}")
+
+          def stage_windows(host, stage, host_data):
+              out = [Path(r["out_dir"]).resolve(strict=True) for r in host_data
+                     if r.get("reason") == "build-script-executed" and r["package_id"] ==
+                     "registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1"]
+              build = root / "apps/engine-host/target/debug/build"
+              if len(out) != 1 or not out[0].is_dir() or not out[0].is_relative_to(build):
+                  raise SystemExit("Expected the matching Cargo mozangle 0.7.1 output")
+              pair = [(out[0] / name).resolve(strict=True) for name in ("libEGL.dll", "libGLESv2.dll")]
+              if any(dll.parent != out[0] or not dll.is_file() or dll.stat().st_size == 0 for dll in pair):
+                  raise SystemExit("Both matching ANGLE DLLs are required")
+              for source in [host, *pair]:
+                  destination = stage / source.name
+                  expected = digest(source)
+                  shutil.copyfile(source, destination)
+                  if digest(destination) != expected:
+                      raise SystemExit("The staged opt-in bundle differs from its Cargo product")
+                  print(f"Aether AE02 staged {source.name} sha256={expected}")
+              return stage / host.name
+
+          from importlib.util import module_from_spec, spec_from_file_location
+          import sys
+
+          helper_path = root / "scripts/dev/owned-x11-smoke.py"
+          helper_spec = spec_from_file_location("aether_owned_window", helper_path)
+          helper = module_from_spec(helper_spec)
+          helper_spec.loader.exec_module(helper)
+
+          output = temp / "aether-owned-ae02-split"
+          if output.exists() or output.is_symlink():
+              raise SystemExit("The split proof output must be new")
+          if not windows:
+              env = dict(os.environ, AETHER_AE02_EXAMPLE_SHA256=digest(smoke),
+                         AETHER_AE02_HOST_SHA256=digest(fixture), AETHER_AE02_STOCK_HOST_SHA256=digest(host))
+              command = [sys.executable, "-X", "utf8", "-u", str(helper_path), "--split-preview-fixture"]
+              result = subprocess.run(command, env=env, timeout=142, text=True, encoding="utf-8",
+                                      errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              print(result.stdout, end="")
+              lines = result.stdout.splitlines()
+              if (result.returncode or lines.count("Aether: stock AE02 host GPUI check passed (no capture)") != 1
+                      or lines.count("Aether AE02 GPUI check passed") != 1):
+                  raise SystemExit("The stock AE02 GPUI or owned fixture Linux PNG check did not pass")
+          else:
+              # Preserve the real stock AE02 GUI/lifecycle check separately from the capture.
+              with tempfile.TemporaryDirectory(prefix="aether-ae02-stock-", dir=temp) as stock_stage:
+                  stock = stage_windows(host, Path(stock_stage), host_data)
+                  stock_env = dict(os.environ)
+                  stock_env.pop("AETHER_AE02_CAPTURE_DIR", None)
+                  stock_result = subprocess.run(
+                      [str(smoke), "--check", str(stock)], env=stock_env, timeout=60, text=True,
+                      encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  )
+                  if not 0 < len(stock_result.stdout) <= 131072:
+                      raise SystemExit("Unexpected stock AE02 smoke log size")
+                  stock_lines = stock_result.stdout.splitlines()
+                  for line in stock_lines:
+                      print(f"AE02 stock: {line}")
+                  if stock_result.returncode or stock_lines.count("Aether AE02 GPUI check passed") != 1:
+                      raise SystemExit("The exact stock AE02 Windows GPUI and Stop/EOF check did not pass")
+                  print("Aether: stock AE02 host GPUI check passed (no capture)")
+
+              # Reuse the exact WGC example built by the earlier stock sidebar step.
+              capturer = root / "target/debug/examples/owned_windows_sidebar_capture.exe"
+              if capturer.resolve(strict=True) != capturer or not capturer.is_file() or capturer.stat().st_size == 0:
+                  raise SystemExit("Missing the checked Windows own-window WGC binary")
+              launcher = r"""
+          $ErrorActionPreference = 'Stop'
+          function Start-Ae02Process([string]$binary, [string[]]$arguments) {
+              $start = [Diagnostics.ProcessStartInfo]::new()
+              $start.FileName = $binary
+              $start.UseShellExecute = $false
+              $start.RedirectStandardOutput = $true
+              $start.RedirectStandardError = $true
+              $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+              $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+              foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+              return [Diagnostics.Process]::Start($start)
+          }
+          function Read-Ae02Log([Diagnostics.Process]$process) {
+              return @{ Out=$process.StandardOutput.ReadToEndAsync(); Err=$process.StandardError.ReadToEndAsync() }
+          }
+          function Write-Ae02Log($log) {
+              if (!$log.Out.Wait(2000) -or !$log.Err.Wait(2000)) { throw 'Owned AE02 log did not drain' }
+              if ($log.Out.Result.Length -gt 131072 -or $log.Err.Result.Length -gt 131072) {
+                  throw 'Owned AE02 log exceeded its expected bound'
+              }
+              [Console]::Write($log.Out.Result)
+              [Console]::Error.Write($log.Err.Result)
+          }
+          $directory = $env:AETHER_AE02_CAPTURE_DIR
+          $receipt = Join-Path $directory split.receipt
+          $png = Join-Path $directory ae02-final-split.png
+          $hwnd = [IntPtr]::Zero
+          $capture = $null
+          $captureLog = $null
+          $demoLog = $null
+          $demo = Start-Ae02Process $env:AETHER_AE02_EXAMPLE @('--check', $env:AETHER_AE02_HOST)
+          try {
+              $demoLog = Read-Ae02Log $demo
+              try {
+                  $null = $demo.Handle
+                  $deadline = [Diagnostics.Stopwatch]::StartNew()
+                  while (!(Test-Path -LiteralPath $receipt)) {
+                      if ($demo.WaitForExit(80)) { throw 'Owned AE02 demo exited before its final receipt' }
+                      if ($deadline.Elapsed.TotalSeconds -ge 49) { throw 'Owned AE02 final layout receipt deadline' }
+                  }
+                  $demo.Refresh()
+                  $hwnd = $demo.MainWindowHandle
+                  if ($demo.HasExited -or $hwnd -eq [IntPtr]::Zero) {
+                      throw 'No mapped owned HWND for the checked AE02 demo'
+                  }
+                  $handle = $hwnd.ToInt64().ToString('x')
+                  $targetId = $demo.Id
+                  $capture = Start-Ae02Process $env:AETHER_AE02_WGC @('--split-preview', "$targetId", $handle)
+                  $captureLog = Read-Ae02Log $capture
+                  $null = $capture.Handle
+                  $deadline.Restart()
+                  while (!$capture.WaitForExit(100)) {
+                      if ($demo.HasExited -or $deadline.Elapsed.TotalSeconds -ge 14) {
+                          throw 'Owned AE02 WGC window exited or readback deadline; see worker phase'
+                      }
+                  }
+                  if ($capture.ExitCode -ne 0) { throw "Owned AE02 WGC BLOCKED: worker exit=$($capture.ExitCode)" }
+                  $demo.Refresh()
+                  if ($demo.HasExited -or $demo.MainWindowHandle -ne $hwnd) {
+                      throw 'Owned AE02 HWND changed after WGC readback'
+                  }
+                  $file = Get-Item -LiteralPath $png
+                  if ($file.Length -lt 45 -or $file.Length -gt 8388608 -or
+                      ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                      throw 'Invalid bounded owned AE02 WGC PNG'
+                  }
+                  $bytes = [IO.File]::ReadAllBytes($png)
+                  if ([Convert]::ToHexString($bytes, 0, 16) -cne '89504E470D0A1A0A0000000D49484452' -or
+                      [Convert]::ToHexString($bytes, $bytes.Length - 12, 12) -cne '0000000049454E44AE426082') {
+                      throw 'Incomplete owned AE02 WGC PNG'
+                  }
+                  [IO.File]::WriteAllText((Join-Path $directory split.owner), "$targetId $handle" + [char]10,
+                                          [Text.Encoding]::ASCII)
+                  $pending = Join-Path $directory split.ack.pending
+                  [IO.File]::WriteAllText($pending, ('captured' + [char]10), [Text.Encoding]::ASCII)
+                  Move-Item -LiteralPath $pending -Destination (Join-Path $directory split.ack)
+                  if (!$demo.WaitForExit(12000) -or $demo.ExitCode -ne 0) {
+                      throw 'Owned AE02 demo did not complete its proved Stop/EOF after capture'
+                  }
+              } finally {
+                  if ($null -ne $capture) {
+                      if (!$capture.HasExited) { $capture.Kill(); $null = $capture.WaitForExit(5000) }
+                      try {
+                          if (!$capture.HasExited) { throw 'Owned AE02 WGC worker did not exit' }
+                          if ($null -ne $captureLog) { Write-Ae02Log $captureLog }
+                      } finally { $capture.Dispose() }
+                  }
+              }
+          } finally {
+              if (!$demo.HasExited) {
+                  $demo.Refresh()
+                  if ($hwnd -ne [IntPtr]::Zero -and $demo.MainWindowHandle -eq $hwnd -and $demo.CloseMainWindow()) {
+                      $null = $demo.WaitForExit(3000)
+                  }
+                  if (!$demo.HasExited) { $demo.Kill(); $null = $demo.WaitForExit(5000) }
+                  if (!$demo.HasExited) { throw 'Owned AE02 demo did not exit' }
+              }
+              try {
+                  if ($null -ne $demoLog) { Write-Ae02Log $demoLog }
+              } finally { $demo.Dispose() }
+          }
+          """
+              with tempfile.TemporaryDirectory(prefix="aether-ae02-", dir=temp) as stage:
+                  stage = Path(stage)
+                  visual = stage_windows(fixture, stage, fixture_data)
+                  script = stage / "own-split-window.ps1"
+                  script.write_text(launcher, encoding="utf-8")
+                  env = dict(os.environ, AETHER_AE02_CAPTURE_DIR=str(stage), AETHER_AE02_EXAMPLE=str(smoke),
+                             AETHER_AE02_HOST=str(visual), AETHER_AE02_WGC=str(capturer))
+                  result = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                          env=env, timeout=82, text=True, encoding="utf-8", errors="replace",
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                  print(result.stdout, end="")
+                  if result.returncode or result.stdout.splitlines().count("Aether AE02 GPUI check passed") != 1:
+                      raise SystemExit("The native-window AE02 GPUI-dispatch and owned Windows PNG check did not pass")
+                  import re
+                  owner = (stage / "split.owner").read_bytes()
+                  pair = re.fullmatch(rb"([1-9][0-9]{0,9}) ([a-f0-9]{1,16})\n", owner)
+                  if pair is None:
+                      raise SystemExit("Missing owned AE02 Windows PID/HWND association")
+                  pid, hwnd = int(pair[1]), pair[2].decode("ascii")
+                  receipt = helper.split_receipt(stage / "split.receipt", pid)
+                  png = stage / "ae02-final-split.png"
+                  hashes = dict(example_sha256=digest(smoke), host_sha256=digest(visual),
+                                stock_host_sha256=digest(host), visual_fixture_sha256=digest(visual),
+                                wgc_sha256=digest(capturer),
+                                libegl_sha256=digest(stage / "libEGL.dll"),
+                                libglesv2_sha256=digest(stage / "libGLESv2.dll"))
+                  helper.publish_split(png, output, pr_head, checkout, receipt, hashes,
+                                       "Windows.Graphics.Capture CreateForWindow, hardware D3D11 only",
+                                       dict(owned_pid=pid, owned_hwnd_hex=hwnd), "x86_64-pc-windows-msvc",
+                                       helper.png_extent(png))
+                  print("Aether: captured the full owned AE02 final split window (Windows WGC)")
+          PY
+      - name: Upload the owned AE02 final split capture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-ae02-split-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-ae02-split/ae02-final-split.png
+            ${{ runner.temp }}/aether-owned-ae02-split/evidence.json
+          retention-days: 7
+          if-no-files-found: error
