@@ -467,8 +467,9 @@ jobs:
             export XDG_SESSION_TYPE=x11
             export DBUS_SESSION_BUS_ADDRESS="unix:path=$scratch/no-session"
             export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$scratch/no-system"
-            command=(timeout --kill-after=3s 45s xvfb-run -a -f "$scratch/authority"
-                     -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke" --edit-address)
+            linux_toolbar=(timeout --kill-after=3s 45s xvfb-run -a -f "$scratch/authority"
+                           -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke")
+            command=("${linux_toolbar[@]}" --edit-address)
           else
             exit 1
           fi
@@ -477,19 +478,28 @@ jobs:
           done
           echo "Aether address clipboard pr_head_sha=${AETHER_PR_HEAD_SHA:-not-a-pr} checkout_sha=$(git rev-parse --verify HEAD)"
           sha256sum "${products[@]}" | tee "$scratch/products.sha256"
-          "$python_exec" -X utf8 - "${command[@]}" <<'PY'
+          run_native_toolbar() {
+            "$python_exec" -X utf8 - "$@" <<'PY'
           import subprocess
           import sys
 
-          result = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE,
+          label, marker, *command = sys.argv[1:]
+          result = subprocess.run(command, stdout=subprocess.PIPE,
                                   text=True, encoding="utf-8", timeout=50)
           print(result.stdout, end="")
           if result.returncode:
               raise SystemExit(result.returncode)
-          marker = "Aether: isolated address clipboard, focus and explicit Enter passed"
           if result.stdout.splitlines().count(marker) != 1:
-              raise SystemExit("Missing or repeated address clipboard success marker")
+              raise SystemExit(f"Missing or repeated {label} success marker")
           PY
+          }
+          run_native_toolbar 'address clipboard' \
+            'Aether: isolated address clipboard, focus and explicit Enter passed' "${command[@]}"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            run_native_toolbar 'Linux Servo restart' \
+              'Aether: retired page, restart reached by Tab, local start re-opened with a new binding' \
+              "${linux_toolbar[@]}" --restart-after-disconnect --hidden
+          fi
           sha256sum --check "$scratch/products.sha256"
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
