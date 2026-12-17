@@ -123,6 +123,7 @@ dependencies = [
  "image",
  "render-bridge",
  "url",
+ "windows-capture",
 ]
 
 [[package]]

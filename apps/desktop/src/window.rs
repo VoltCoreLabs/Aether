@@ -12,6 +12,7 @@ mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
+use aether::sidebar::{self, TabRowStyle};
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
@@ -87,6 +88,7 @@ struct StartPage {
     title_changed: bool,
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
+    left_sidebar_preview: bool,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -358,7 +360,7 @@ impl Render for StartPage {
         let toolbar = self.toolbar_density.metrics();
         let content = self.content_surface();
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
-        div()
+        let chrome = div()
             .id("browser")
             .relative()
             .capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
@@ -521,8 +523,9 @@ impl Render for StartPage {
                             .child(self.status.clone()),
                     )
                 },
-            )
-            .when(content == ContentSurface::Unavailable, |root| {
+            );
+        let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
             })
             .when_some(
@@ -654,11 +657,32 @@ impl Render for StartPage {
                     )
                 },
             )
-            .when(self.command_palette.is_open(), |root| {
-                root.child(command_palette::CommandPalette::overlay(
-                    self, colors, toolbar, window, cx,
-                ))
-            })
+        };
+        let chrome = if let Some(width) = self.left_sidebar_width(window) {
+            let web_column = div()
+                .id("preview-web-column")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0();
+            chrome.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.left_sidebar(width, colors, cx))
+                    .child(render_page(web_column, cx)),
+            )
+        } else {
+            render_page(chrome, cx)
+        };
+        chrome.when(self.command_palette.is_open(), |root| {
+            root.child(command_palette::CommandPalette::overlay(
+                self, colors, toolbar, window, cx,
+            ))
+        })
     }
 }
 
@@ -669,7 +693,9 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
-pub fn run(tab: TabId, engine_host: EngineLaunch) {
+pub fn run(tab: TabId, engine_host: EngineLaunch, left_sidebar_preview: bool) {
+    // Regular bundled/self-built AE01 only, not an override or a demo fixture.
+    let left_sidebar_preview = left_sidebar_preview && engine_host.report_history;
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);
@@ -693,7 +719,11 @@ pub fn run(tab: TabId, engine_host: EngineLaunch) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
+            cx.new(|cx| {
+                let mut page = StartPage::new(tab, engine_host, window, cx);
+                page.left_sidebar_preview = left_sidebar_preview;
+                page
+            })
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -707,6 +737,87 @@ pub fn run(tab: TabId, engine_host: EngineLaunch) {
 }
 
 impl StartPage {
+    fn left_sidebar_width(&self, window: &Window) -> Option<u16> {
+        if !self.left_sidebar_preview {
+            return None;
+        }
+        let viewport = self
+            .viewport
+            .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
+        sidebar::left_preview_width(f32::from(window.viewport_size().width), viewport.inset)
+    }
+
+    fn left_sidebar(
+        &self,
+        width: u16,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
+        let interactive =
+            self.content_surface() == ContentSurface::Live && !self.command_palette.is_open();
+        sidebar::column(width, colors)
+            .id("left-sidebar-preview")
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Вкладки"),
+            )
+            .child(
+                div()
+                    .id("stock-tabs-preview")
+                    .role(gpui::Role::TabList)
+                    .aria_orientation(gpui::Orientation::Vertical)
+                    .aria_label("Вертикальные вкладки")
+                    .flex()
+                    .flex_col()
+                    .when_some(active, |panel, tab| {
+                        panel.child(
+                            sidebar::tab_row(
+                                "stock-preview-tab",
+                                sidebar::confirmed_tab_title(&self.page_title).into(),
+                                TabRowStyle {
+                                    selected: true,
+                                    interactive,
+                                    show_title: true,
+                                    height: sidebar::STANDARD_ROW_HEIGHT,
+                                    icon: None,
+                                },
+                                colors,
+                            )
+                            .when(interactive, |row| {
+                                // GPUI routes Enter and Space on a focused
+                                // clickable row through this same listener.
+                                row.focusable().tab_stop(true).on_click(cx.listener(
+                                    move |page, _, window, cx| {
+                                        if page.left_sidebar_width(window).is_some()
+                                            && sidebar::single_preview_tab(
+                                                &page.browser,
+                                                page.window_id,
+                                                page.tab,
+                                            ) == Some(tab)
+                                            && !page.command_palette.is_open()
+                                            && page.content_surface() == ContentSurface::Live
+                                        {
+                                            window.focus(&page.focus, cx);
+                                        }
+                                    },
+                                ))
+                            }),
+                        )
+                    })
+                    .when(active.is_none(), |panel| {
+                        panel.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(colors.secondary))
+                                .child("Нет открытых вкладок"),
+                        )
+                    }),
+            )
+    }
+
     fn address_value(&self) -> &str {
         self.address_input.value(&self.address)
     }
@@ -1150,6 +1261,7 @@ impl StartPage {
             toolbar_density: density::ToolbarDensity::from_preference(
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
+            left_sidebar_preview: false,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
