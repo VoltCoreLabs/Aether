@@ -12,6 +12,7 @@ mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
+use aether::sidebar::{self, PreviewSide, TabRowStyle};
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
@@ -23,7 +24,7 @@ use viewport::Viewport;
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
     Packet,
-    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM},
+    control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, PAGE_SCROLL_KEYS_EVENT},
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -82,11 +83,13 @@ struct StartPage {
     address: String,
     address_input: Editor,
     history: HistoryAvailability,
+    page_scroll_route: Option<StreamRoute>,
     local_origin: Option<url::Url>,
     page_title: String,
     title_changed: bool,
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
+    sidebar_preview: Option<PreviewSide>,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -127,6 +130,22 @@ fn web_edit_key(key: &gpui::Keystroke, visible: bool, focused: bool) -> Option<C
         "left" => Some(Control::ArrowLeft),
         "right" => Some(Control::ArrowRight),
         "delete" => Some(Control::Delete),
+        _ => None,
+    }
+}
+
+fn web_scroll_key(
+    key: &gpui::Keystroke,
+    visible: bool,
+    focused: bool,
+    confirmed: bool,
+) -> Option<Control> {
+    if !visible || !focused || !confirmed || key.modifiers != gpui::Modifiers::default() {
+        return None;
+    }
+    match key.key.as_str() {
+        "pageup" => Some(Control::PageUp),
+        "pagedown" => Some(Control::PageDown),
         _ => None,
     }
 }
@@ -353,7 +372,7 @@ impl Render for StartPage {
         let toolbar = self.toolbar_density.metrics();
         let content = self.content_surface();
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
-        div()
+        let chrome = div()
             .id("browser")
             .relative()
             .capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
@@ -516,8 +535,9 @@ impl Render for StartPage {
                             .child(self.status.clone()),
                     )
                 },
-            )
-            .when(content == ContentSurface::Unavailable, |root| {
+            );
+        let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
             })
             .when_some(
@@ -605,6 +625,21 @@ impl Render for StartPage {
                                             cx.stop_propagation();
                                         }
                                     }
+                                    "pageup" | "pagedown" => {
+                                        let confirmed =
+                                            this.page_scroll_route.is_some_and(|route| {
+                                                route.current(&this.registry, this.tab)
+                                            });
+                                        if let Some(command) = web_scroll_key(
+                                            k,
+                                            this.content_surface() == ContentSurface::Live,
+                                            this.focus.is_focused(window),
+                                            confirmed,
+                                        ) {
+                                            this.send(command);
+                                            cx.stop_propagation();
+                                        }
+                                    }
                                     "space" => this.send(Control::Text(' ')),
                                     _ => {
                                         if let Some(chars) = &k.key_char {
@@ -649,11 +684,30 @@ impl Render for StartPage {
                     )
                 },
             )
-            .when(self.command_palette.is_open(), |root| {
-                root.child(command_palette::CommandPalette::overlay(
-                    self, colors, toolbar, window, cx,
-                ))
+        };
+        let chrome = if let Some((side, width)) = self.sidebar_layout(window) {
+            let web_column = div()
+                .id("preview-web-column")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0();
+            let panel = self.sidebar_panel(side, width, colors, cx);
+            let page = render_page(web_column, cx);
+            let row = div().flex().flex_1().min_h_0().w_full();
+            chrome.child(match side {
+                PreviewSide::Left => row.child(panel).child(page),
+                PreviewSide::Right => row.child(page).child(panel),
             })
+        } else {
+            render_page(chrome, cx)
+        };
+        chrome.when(self.command_palette.is_open(), |root| {
+            root.child(command_palette::CommandPalette::overlay(
+                self, colors, toolbar, window, cx,
+            ))
+        })
     }
 }
 
@@ -664,7 +718,9 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
-pub fn run(tab: TabId, engine_host: EngineLaunch) {
+pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<PreviewSide>) {
+    // Regular bundled/self-built AE01 only, not an override or a demo fixture.
+    let sidebar_preview = sidebar_preview.filter(|_| engine_host.report_history);
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);
@@ -688,7 +744,11 @@ pub fn run(tab: TabId, engine_host: EngineLaunch) {
         };
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
-            cx.new(|cx| StartPage::new(tab, engine_host, window, cx))
+            cx.new(|cx| {
+                let mut page = StartPage::new(tab, engine_host, window, cx);
+                page.sidebar_preview = sidebar_preview;
+                page
+            })
         });
         cx.spawn(async move |cx| match open.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
@@ -702,6 +762,91 @@ pub fn run(tab: TabId, engine_host: EngineLaunch) {
 }
 
 impl StartPage {
+    fn sidebar_layout(&self, window: &Window) -> Option<(PreviewSide, u16)> {
+        let side = self.sidebar_preview?;
+        let viewport = self
+            .viewport
+            .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
+        let width =
+            sidebar::preview_width(f32::from(window.viewport_size().width), viewport.inset)?;
+        Some((side, width))
+    }
+
+    fn sidebar_panel(
+        &self,
+        side: PreviewSide,
+        width: u16,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
+        let interactive =
+            self.content_surface() == ContentSurface::Live && !self.command_palette.is_open();
+        sidebar::column(width, colors)
+            .id(match side {
+                PreviewSide::Left => "left-sidebar-preview",
+                PreviewSide::Right => "right-sidebar-preview",
+            })
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Вкладки"),
+            )
+            .child(
+                div()
+                    .id("stock-tabs-preview")
+                    .role(gpui::Role::TabList)
+                    .aria_orientation(gpui::Orientation::Vertical)
+                    .aria_label("Вертикальные вкладки")
+                    .flex()
+                    .flex_col()
+                    .when_some(active, |panel, tab| {
+                        panel.child(
+                            sidebar::tab_row(
+                                "stock-preview-tab",
+                                sidebar::confirmed_tab_title(&self.page_title).into(),
+                                TabRowStyle {
+                                    selected: true,
+                                    interactive,
+                                    show_title: true,
+                                    height: sidebar::STANDARD_ROW_HEIGHT,
+                                    icon: None,
+                                },
+                                colors,
+                            )
+                            .when(interactive, |row| {
+                                // GPUI routes Enter and Space on a focused
+                                // clickable row through this same listener.
+                                row.focusable().tab_stop(true).on_click(cx.listener(
+                                    move |page, _, window, cx| {
+                                        if page.sidebar_layout(window).is_some()
+                                            && sidebar::single_preview_tab(
+                                                &page.browser,
+                                                page.window_id,
+                                                page.tab,
+                                            ) == Some(tab)
+                                            && !page.command_palette.is_open()
+                                            && page.content_surface() == ContentSurface::Live
+                                        {
+                                            window.focus(&page.focus, cx);
+                                        }
+                                    },
+                                ))
+                            }),
+                        )
+                    })
+                    .when(active.is_none(), |panel| {
+                        panel.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(colors.secondary))
+                                .child("Нет открытых вкладок"),
+                        )
+                    }),
+            )
+    }
+
     fn address_value(&self) -> &str {
         self.address_input.value(&self.address)
     }
@@ -1134,6 +1279,7 @@ impl StartPage {
             address: String::new(),
             address_input: Editor::default(),
             history: HistoryAvailability::default(),
+            page_scroll_route: None,
             local_origin: None,
             page_title: String::new(),
             title_changed: true,
@@ -1141,6 +1287,7 @@ impl StartPage {
             toolbar_density: density::ToolbarDensity::from_preference(
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
+            sidebar_preview: None,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
@@ -1171,6 +1318,7 @@ impl StartPage {
 
     fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
         self.history = HistoryAvailability::Unknown;
+        self.page_scroll_route = None;
         // The receive task owns the trace; the retired stream cannot keep it alive.
         let trace =
             std::env::var_os("AETHER_FRAME_TRACE").map(|_| Rc::new(frame_trace::Trace::default()));
@@ -1215,6 +1363,10 @@ impl StartPage {
                                 } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
                                     if this.engine_host.report_history {
                                         this.history.report(value);
+                                    }
+                                } else if s == PAGE_SCROLL_KEYS_EVENT {
+                                    if this.engine_host.requests_page_scroll_keys() {
+                                        this.page_scroll_route = Some(route);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {
                                     if let Ok(percent) = value.parse::<u16>()
@@ -1262,6 +1414,7 @@ impl StartPage {
                     }
                     this.input = None;
                     this.history = HistoryAvailability::Unknown;
+                    this.page_scroll_route = None;
                     this.restart_ready = false;
                     this.local_origin = None;
                     this.address.clear();
@@ -1923,6 +2076,45 @@ mod viewport_input_tests {
             let key = gpui::Keystroke::parse(name).unwrap();
             assert_eq!(web_edit_key(&key, true, true), None);
         }
+    }
+
+    #[test]
+    fn page_scroll_keys_require_plain_keys_and_confirmed_live_content_focus() {
+        for (name, command) in [("pageup", Control::PageUp), ("pagedown", Control::PageDown)] {
+            let key = gpui::Keystroke::parse(name).unwrap();
+            assert_eq!(web_scroll_key(&key, true, true, true), Some(command));
+            assert_eq!(web_scroll_key(&key, false, true, true), None);
+            assert_eq!(web_scroll_key(&key, true, false, true), None);
+            assert_eq!(web_scroll_key(&key, true, true, false), None);
+            for modified in [
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    function: true,
+                    ..Default::default()
+                },
+            ] {
+                let mut key = key.clone();
+                key.modifiers = modified;
+                assert_eq!(web_scroll_key(&key, true, true, true), None);
+            }
+        }
+        let ordinary = gpui::Keystroke::parse("down").unwrap();
+        assert_eq!(web_scroll_key(&ordinary, true, true, true), None);
     }
 
     fn viewport() -> Bounds<Pixels> {

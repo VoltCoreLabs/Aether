@@ -45,9 +45,16 @@ required-features = ["native-ui"]
 name = "local_views_gpui_smoke"
 required-features = ["native-ui"]
 
+[[example]]
+name = "ae02_split_gpui_smoke"
+required-features = ["native-ui"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-capture = "=1.5.0"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

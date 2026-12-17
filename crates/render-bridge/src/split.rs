@@ -231,9 +231,18 @@ pub enum Change {
     Resize(Surface, Viewport),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryDirection {
+    Back,
+    Forward,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Change(RequestId, Change),
+    /// Dispatch history for the selected binding. Shares the Change request
+    /// order; Applied is not a completed navigation or a painted frame.
+    History(RequestId, View, HistoryDirection),
     SetFocus(Focus),
     Input(RoutedInput),
     FrameAck(FrameTag),
@@ -399,6 +408,15 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                 }
             }
         }
+        Command::History(request, view, direction) => {
+            push_id(&mut body, request.get());
+            push_view(&mut body, *view);
+            body.push(match direction {
+                HistoryDirection::Back => 0,
+                HistoryDirection::Forward => 1,
+            });
+            b'h'
+        }
         Command::SetFocus(focus) => {
             push_focus(&mut body, *focus);
             b'g'
@@ -442,6 +460,16 @@ pub fn read_command(
                 ),
             };
             Command::Change(request, change)
+        }
+        b'h' => {
+            let request = body.request()?;
+            let view = body.view()?;
+            let direction = match body.take::<1>()?[0] {
+                0 => HistoryDirection::Back,
+                1 => HistoryDirection::Forward,
+                _ => return Err(invalid("invalid AE02 history direction")),
+            };
+            Command::History(request, view, direction)
         }
         b'g' => Command::SetFocus(body.focus()?),
         b'i' => Command::Input(RoutedInput {
