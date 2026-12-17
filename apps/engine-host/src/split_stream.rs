@@ -588,7 +588,7 @@ impl Views {
 
     fn pixels(&mut self, slot: Slot, extent: Extent) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::Single { engine, .. } => Ok(engine.take_frame()),
+            Self::Single { engine, .. } => engine.try_take_frame().map_err(io::Error::other),
             Self::Pair { first, pair } => {
                 let requested = engine_slot(*first, slot);
                 let frame = pair.take_slot_frame(requested).map_err(io::Error::other)?;

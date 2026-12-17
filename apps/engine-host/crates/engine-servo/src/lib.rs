@@ -206,6 +206,19 @@ impl Engine {
         }
     }
 
+    /// Take a visible frame, distinguishing idle readback from a failed pixel read.
+    pub fn try_take_frame(&self) -> Result<Option<Vec<u8>>, &'static str> {
+        let frame = &self.probe.frame;
+        read_ready_frame(self.visible_view(), frame, |view| {
+            Ok(read_view_frame(
+                view,
+                self.context.as_ref(),
+                self.size,
+                frame,
+            ))
+        })
+    }
+
     /// Dimensions of the current document's decoded icon, without copying pixel data.
     pub fn favicon_size(&self) -> Option<(u32, u32)> {
         self.view
@@ -323,11 +336,24 @@ pub fn create() -> Engine {
     }
 }
 
+fn read_ready_frame<V, T>(
+    visible: Option<&V>,
+    frame: &Cell<FrameState>,
+    read: impl FnOnce(&V) -> Result<Option<T>, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    let Some(view) = visible.filter(|_| frame.get() == FrameState::Ready) else {
+        return Ok(None);
+    };
+    read(view)?.map(Some).ok_or("read ready local surface")
+}
+
 fn read_view_frame(
     view: &WebView,
     context: &dyn RenderingContext,
     size: (u32, u32),
+    frame: &Cell<FrameState>,
 ) -> Option<Vec<u8>> {
+    frame.set(FrameState::Consumed);
     view.paint();
     let rect = DeviceIntRect::new(
         DeviceIntPoint::origin(),
@@ -374,13 +400,8 @@ impl BrowserEngine for Engine {
         self.probe.title.borrow().clone()
     }
     fn take_frame(&self) -> Option<Vec<u8>> {
-        // Preserve the single pending frame flag until the view is shown.
-        let view = self.visible_view()?;
-        if self.probe.frame.get() != FrameState::Ready {
-            return None;
-        }
-        self.probe.frame.set(FrameState::Consumed);
-        read_view_frame(view, self.context.as_ref(), self.size)
+        // Preserve the existing infallible BrowserEngine/AE01 contract.
+        self.try_take_frame().ok().flatten()
     }
 
     fn go_back(&self) {
@@ -442,6 +463,57 @@ impl BrowserEngine for Engine {
 mod tests {
     use super::*;
     use servo::EventLoopWaker;
+    #[test]
+    fn hidden_or_unready_frame_does_not_read() {
+        let view = ();
+        let frame = Cell::new(FrameState::Ready);
+        assert_eq!(
+            read_ready_frame(None::<&()>, &frame, |_| -> Result<Option<()>, _> {
+                panic!("must not read a hidden frame")
+            }),
+            Ok(None)
+        );
+        assert!(frame.get() == FrameState::Ready);
+        for state in [FrameState::AwaitingFirst, FrameState::Consumed] {
+            frame.set(state);
+            assert_eq!(
+                read_ready_frame(Some(&view), &frame, |_| -> Result<Option<()>, _> {
+                    panic!("must not read an unready frame")
+                }),
+                Ok(None)
+            );
+            assert!(frame.get() == state);
+        }
+    }
+
+    #[test]
+    fn ready_frame_returns_pixels_or_explicit_readback_error() {
+        let frame = Cell::new(FrameState::Ready);
+        let pixels = [1, 2, 3, 255];
+        assert_eq!(
+            read_ready_frame(Some(&pixels), &frame, |rgba| {
+                frame.set(FrameState::Consumed);
+                Ok(Some(*rgba))
+            }),
+            Ok(Some(pixels))
+        );
+        assert_eq!(
+            read_ready_frame(Some(&pixels), &frame, |_| -> Result<Option<()>, _> {
+                panic!("must not read the same notification twice")
+            }),
+            Ok(None)
+        );
+        frame.set(FrameState::Ready);
+        assert_eq!(
+            read_ready_frame(Some(&pixels), &frame, |_| {
+                frame.set(FrameState::Consumed);
+                Ok(None::<[u8; 4]>)
+            }),
+            Err("read ready local surface")
+        );
+        assert!(frame.get() == FrameState::Consumed);
+    }
+
     #[test]
     fn wake_bursts_coalesce_and_closed_receiver_is_safe() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
