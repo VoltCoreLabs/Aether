@@ -1,13 +1,13 @@
 use browser_domain::{
     BrowserCommand::{
-        CreateFolder, CreatePrivateProfile, CreateProfile, CreateWorkspace, OpenTab, OpenWindow,
-        ReorderFolder, SetFolderCollapsed,
+        CreateFolder, CreatePrivateProfile, CreateProfile, CreateWorkspace, MoveWorkspace, OpenTab,
+        OpenWindow, RemoveEmptyFolder, ReorderFolder, SetFolderCollapsed,
     },
     BrowserError::{DuplicateFolderId, PrivateProfile},
     BrowserState, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
     profile_catalog::{ProfileBindings, ProfileCatalog},
     profile_storage_id::ProfileStorageId,
-    session::RestoreLayoutError,
+    session::{BoundLayoutError, RestoreLayoutError},
 };
 
 fn profile(n: u64) -> ProfileId {
@@ -254,4 +254,104 @@ fn folder_metadata_does_not_open_a_private_capture_or_restore_path() {
         Err(RestoreLayoutError::Domain(PrivateProfile))
     );
     assert_eq!(private, before);
+}
+
+#[test]
+fn restoring_a_pre_deletion_bound_snapshot_rejects_the_retired_leaf_atomically() {
+    let owner = profile(1);
+    let private_owner = profile(2);
+    let leaf = folder(61);
+    let mut live = init(1, false);
+    for command in [
+        CreatePrivateProfile {
+            id: private_owner,
+            name: "Private".into(),
+        },
+        CreateWorkspace {
+            id: space(20),
+            profile_id: private_owner,
+            name: "Private space".into(),
+        },
+    ] {
+        live.dispatch(command).unwrap();
+    }
+    add(&mut live, 2, 20, 20, None, "Private neighbor");
+    let bindings = binding(&live, 1);
+    let mut control = live.clone();
+
+    add(&mut live, 1, 6, 61, None, "The only saved leaf");
+    let mut capture = live.clone();
+    // The capture clone preserves the live profile opening. The window and
+    // workspace reorder exist only in this clone, so the target can stage both.
+    let tab = TabId::new(51).unwrap();
+    for command in [
+        MoveWorkspace {
+            profile_id: owner,
+            workspace_id: space(6),
+            before: Some(space(5)),
+        },
+        OpenWindow {
+            id: window(),
+            profile_id: owner,
+            workspace_id: space(6),
+        },
+        OpenTab {
+            id: tab,
+            window_id: window(),
+        },
+    ] {
+        capture.dispatch(command).unwrap();
+    }
+    let saved = capture
+        .capture_bound_profile_layout(&bindings, owner)
+        .unwrap();
+
+    // The same snapshot and binding can restore into the same opening when
+    // it has never used this FolderId; the unrelated private tree stays outside.
+    control
+        .restore_bound_profile_layout(&bindings, owner, &saved)
+        .unwrap();
+    assert_eq!(control.window(window()).unwrap().active_tab(), Some(tab));
+    assert_eq!(
+        control.profile(owner).unwrap().workspace_ids(),
+        [6, 5, 8].map(space)
+    );
+    assert_eq!(control.folder_children(space(6), None), &[leaf]);
+    assert_eq!(control.folder_children(space(20), None), &[folder(20)]);
+
+    live.dispatch(RemoveEmptyFolder {
+        id: leaf,
+        profile_id: owner,
+        workspace_id: space(6),
+    })
+    .unwrap();
+    assert!(live.folder_children(space(6), None).is_empty());
+    assert!(live.window(window()).is_none());
+    let before = live.clone();
+    assert_eq!(
+        live.restore_bound_profile_layout(&bindings, owner, &saved),
+        Err(BoundLayoutError::Restore(RestoreLayoutError::Domain(
+            DuplicateFolderId
+        )))
+    );
+    assert_eq!(live, before);
+    assert_eq!(
+        live.profile(owner).unwrap().workspace_ids(),
+        [5, 6, 8].map(space)
+    );
+    assert_eq!(live.profile_layout(private_owner), Err(PrivateProfile));
+    assert_eq!(live.folder_children(space(20), None), &[folder(20)]);
+    assert_eq!(
+        live.dispatch(CreateFolder {
+            id: leaf,
+            profile_id: owner,
+            workspace_id: space(6),
+            parent: None,
+            name: "Cannot reuse".into(),
+        }),
+        Err(DuplicateFolderId)
+    );
+    assert_eq!(live, before);
+    add(&mut live, 1, 6, 62, None, "Fresh leaf");
+    assert_eq!(live.folder_children(space(6), None), &[folder(62)]);
 }
