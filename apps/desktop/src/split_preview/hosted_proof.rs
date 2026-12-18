@@ -71,11 +71,22 @@ impl Proof {
         {
             return Err(invalid());
         }
+        let began = Instant::now();
+        mark_phase(&dir, "phase-pair")?;
         Ok(Some(Self {
             dir,
-            began: Instant::now(),
+            began,
             stage: Stage::Pair,
         }))
+    }
+
+    fn stop_requested(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(self.dir.join("stop.request")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(entry) if entry.is_dir() && !entry.file_type().is_symlink() => Ok(true),
+            Ok(_) => Err(io::Error::other("invalid stock AE02 stop request")),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn schedule(self, page: WeakEntity<Preview>, window: &Window) {
@@ -88,13 +99,19 @@ impl Proof {
         };
         let page = preview.read(cx);
         let stop = page.stop.clone();
-        let next = if self.began.elapsed() >= LIMIT || stop.life.failed.get() {
-            Err(io::Error::other(
-                "owned stock AE02 proof deadline or stream failure",
-            ))
-        } else {
-            self.next(page, window)
-        };
+        let next = self.stop_requested().and_then(|requested| {
+            if requested {
+                Err(io::Error::other(
+                    "owned stock AE02 observer requested close",
+                ))
+            } else if self.began.elapsed() >= LIMIT || stop.life.failed.get() {
+                Err(io::Error::other(
+                    "owned stock AE02 proof deadline or stream failure",
+                ))
+            } else {
+                self.next(page, window)
+            }
+        });
         match next {
             Ok(Some(Action::FocusA)) => {
                 preview.update(cx, |page, cx| {
@@ -175,6 +192,7 @@ impl Proof {
                     && bitmap(page, 1).is_some_and(|pixel| proof_frame::expected_page(pixel, false))
                     && let Some(b) = b_image_hash(page)
                 {
+                    mark_phase(&self.dir, "phase-focus")?;
                     self.stage = Stage::Focus(b);
                     return Ok(Some(Action::FocusA));
                 }
@@ -197,6 +215,7 @@ impl Proof {
                             .tag
                             .sequence
                             .get();
+                        mark_phase(&self.dir, "phase-scrolled")?;
                         self.stage = Stage::Scrolled(b_before, sequence);
                         return Ok(Some(Action::ScrollA(rect.center())));
                     }
@@ -320,6 +339,14 @@ impl Proof {
         }
         read_ack(&self.dir.join(format!("{}.ack", receipt.phase.name())))
     }
+}
+
+fn mark_phase(dir: &Path, name: &'static str) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))?;
+    Ok(())
 }
 
 fn same_geometry(before: Receipt, after: Receipt) -> bool {

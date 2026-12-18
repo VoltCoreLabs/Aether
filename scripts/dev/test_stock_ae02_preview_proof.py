@@ -1,6 +1,15 @@
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from stock_ae02_preview_proof import PHASES, Receipt, parse_wheel_receipt, x11_b_crop
+from stock_ae02_preview_proof import (
+    PHASES, Receipt, close_owned_after_failure, failure_cleanup_reaped, parse_wheel_receipt,
+    readiness_phase, scratch_directory, x11_b_crop,
+)
 
 
 def receipt(phase, a_sequence=4, pid=42):
@@ -56,6 +65,60 @@ class StockPreviewProofTest(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 parse_wheel_receipt(bad, 42, before)
+
+    def test_readiness_reports_only_existing_allowlisted_phases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proof = Path(directory)
+            (proof / "phase-other").touch()
+            self.assertEqual(readiness_phase(proof), "not-observed")
+            for phase in ("pair", "focus", "scrolled"):
+                (proof / ("phase-" + phase)).touch()
+                self.assertEqual(readiness_phase(proof), phase)
+
+    def test_failure_requests_graceful_close_then_falls_back_only_on_timeout(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as directory:
+                proof = Path(directory)
+                child = Mock()
+                child.poll.return_value = None
+
+                def wait(timeout):
+                    self.assertTrue((proof / "stop.request").is_dir())
+                    if timeout == 5 and should_fall_back:
+                        raise subprocess.TimeoutExpired("own child", timeout)
+
+                should_fall_back = timeout
+                child.wait.side_effect = wait
+                close_owned_after_failure(child, proof)
+                expected = [5, 3] if timeout else [5]
+                self.assertEqual([c.kwargs["timeout"] for c in child.wait.call_args_list], expected)
+                self.assertEqual(child.kill.call_count, int(timeout))
+
+    def test_failure_reap_requires_the_exact_owned_cleanup_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "owned.log"
+            marker = b"Aether stock AE02 failure cleanup Reaped pid=42 session=7\n"
+            self.assertFalse(failure_cleanup_reaped(report, 42))
+            for contents in (b"Aether stock AE02 Reaped pid=42 session=7\n", marker * 2,
+                             marker.replace(b"pid=42", b"pid=41")):
+                report.write_bytes(contents)
+                self.assertFalse(failure_cleanup_reaped(report, 42))
+            report.write_bytes(b"some proof warning\n" + marker)
+            self.assertTrue(failure_cleanup_reaped(report, 42))
+
+    def test_scratch_cleanup_cannot_replace_first_failure(self):
+        initial = RuntimeError("stock before readiness")
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Mock(name="owned scratch", **{"cleanup.side_effect": PermissionError(13, "cleanup")})
+            scratch.name = directory
+            with patch("stock_ae02_preview_proof.tempfile.TemporaryDirectory", return_value=scratch):
+                log = io.StringIO()
+                with redirect_stderr(log), self.assertRaises(RuntimeError) as caught:
+                    with scratch_directory(Path(directory)):
+                        raise initial
+                self.assertIs(caught.exception, initial)
+                self.assertIn("secondary cleanup: observer=proof-scratch", log.getvalue())
+                self.assertNotIn(directory, log.getvalue())
 
     def test_sample_actual_a_state_and_keep_b_crop_raw(self):
         width, height = 960, 640

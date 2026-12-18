@@ -84,6 +84,14 @@ impl Owner {
             .map_err(|_| io::Error::other("AE02 preview worker stopped unexpectedly"))?
             .into_result()?;
         if self.stop.life.failed.get() {
+            #[cfg(debug_assertions)]
+            if let Some(session) = self.proof_session {
+                println!(
+                    "Aether stock AE02 failure cleanup Reaped pid={} session={}",
+                    std::process::id(),
+                    session.get()
+                );
+            }
             return Err(io::Error::other("the local AE02 preview failed"));
         }
         #[cfg(debug_assertions)]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import importlib.util
 import json
@@ -22,6 +23,7 @@ ACK = b"captured\n"
 U64_MAX = (1 << 64) - 1
 WHEEL_RECEIPT_LIMIT = 128
 MANIFEST_LIMIT = 4096
+READINESS_PHASES = ("pair", "focus", "scrolled")
 
 
 def existing_helpers():
@@ -160,6 +162,66 @@ def publish_ack(directory, phase):
     pending.replace(target)
 
 
+def readiness_phase(proof):
+    for phase in reversed(READINESS_PHASES):
+        marker = proof / ("phase-" + phase)
+        try:
+            if not marker.is_symlink() and marker.is_file():
+                return phase
+        except OSError:
+            continue
+    return "not-observed"
+
+
+def report_failure(label, step, error, proof=None):
+    phase = "not-observed" if proof is None else readiness_phase(proof)
+    code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    print(f"Aether stock AE02 {label}: observer={step} readiness={phase} "
+          f"error={type(error).__name__} os_code={code}", file=sys.stderr, flush=True)
+
+
+def close_owned_after_failure(child, proof):
+    if child.poll() is not None:
+        return
+    try:
+        # Private directory supplied only to this desktop; its GPUI proof closes its own window.
+        (proof / "stop.request").mkdir(mode=0o700)
+    except OSError as error:
+        report_failure("secondary cleanup", "stop-request", error, proof)
+    try:
+        child.wait(timeout=5)
+    except sp.TimeoutExpired:
+        # Use the existing 5+3 second failure-cleanup budget and only this Popen owner.
+        child.kill()
+        child.wait(timeout=3)
+
+
+def failure_cleanup_reaped(report, pid):
+    prefix = f"Aether stock AE02 failure cleanup Reaped pid={pid} session=".encode("ascii")
+    pattern = re.escape(prefix) + rb"([1-9][0-9]{0,19})"
+    try:
+        lines = bounded_file(report, 131072).splitlines()
+    except (OSError, RuntimeError):
+        return False
+    sessions = [int(m[1]) for line in lines if (m := re.fullmatch(pattern, line))]
+    return len(sessions) == 1 and sessions[0] <= U64_MAX
+
+
+@contextmanager
+def scratch_directory(runner):
+    scratch = tempfile.TemporaryDirectory(prefix="aether-stock-ae02-proof-", dir=runner)
+    try:
+        yield Path(scratch.name).resolve()
+    except BaseException:
+        try:
+            scratch.cleanup()
+        except OSError as error:
+            report_failure("secondary cleanup", "proof-scratch", error)
+        raise
+    else:
+        scratch.cleanup()
+
+
 def observe(helper, work, app, host, wgc, output, provenance):
     windows = wgc is not None
     proof = work / "proof"
@@ -173,9 +235,14 @@ def observe(helper, work, app, host, wgc, output, provenance):
     crops, captures = [], []
     first, wheel = None, None
     with report.open("xb") as log:
-        child = sp.Popen([str(app), "--local-split-preview", str(host)], env=env,
-                         stdout=log, stderr=sp.STDOUT)
+        try:
+            child = sp.Popen([str(app), "--local-split-preview", str(host)], env=env,
+                             stdout=log, stderr=sp.STDOUT)
+        except OSError as error:
+            report_failure("first failure", "launch", error, proof)
+            raise
         deadline = time.monotonic() + 75
+        step = "own-window"
 
         def budget(cap=3):
             remaining = deadline - time.monotonic()
@@ -196,6 +263,7 @@ def observe(helper, work, app, host, wgc, output, provenance):
                 if focused != window.encode("ascii") or own_window() != window:
                     raise RuntimeError("could not focus the exact own stock XID")
             for phase in PHASES:
+                step = phase + "-ready"
                 receipt = helper.wait_owned(
                     child, lambda: receipt_when_ready(proof, phase, child.pid), phase, deadline,
                     "stock AE02",
@@ -210,6 +278,7 @@ def observe(helper, work, app, host, wgc, output, provenance):
                     )
                 if child.poll() is not None or own_window() != window:
                     raise RuntimeError("stock AE02 window ownership changed before capture")
+                step = phase + "-capture"
                 png = proof / (phase + ".png")
                 if windows:
                     sp.run([str(wgc), "--stock-local-split", str(child.pid), window, phase], env=env,
@@ -237,11 +306,26 @@ def observe(helper, work, app, host, wgc, output, provenance):
                                      a_sequence=receipt.sequence[0], b_sequence=receipt.sequence[1]))
                 if len(crops) == 2 and crops[0] != crops[1]:
                     raise RuntimeError("A /about changed the observed B WebContent crop")
+                step = phase + "-ack"
                 publish_ack(proof, phase)
+            step = "owned-exit"
             if child.wait(timeout=budget(12)):
                 raise RuntimeError("owned stock AE02 process did not exit successfully")
-        finally:
-            helper.stop_owned(child)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            report_failure("first failure", step, error, proof)
+            try:
+                log.close()
+            except OSError as cleanup:
+                report_failure("secondary cleanup", "parent-log-close", cleanup, proof)
+            try:
+                close_owned_after_failure(child, proof)
+            except (OSError, sp.SubprocessError) as cleanup:
+                report_failure("secondary cleanup", "owned-exit", cleanup, proof)
+            else:
+                confirmed = failure_cleanup_reaped(report, child.pid)
+                print(f"Aether stock AE02 failure cleanup: reap={'verified' if confirmed else 'unverified'}",
+                      file=sys.stderr, flush=True)
+            raise
     if first is None or wheel is None:
         raise RuntimeError("missing owned stock AE02 before or conditional wheel evidence")
     marker = f"Aether stock AE02 Reaped pid={child.pid} session={first.session}".encode()
@@ -316,8 +400,7 @@ def main(argv=None):
         helper.private_display(inside)
         observe(helper, inside, product, host, None, output, provenance)
         return
-    with tempfile.TemporaryDirectory(prefix="aether-stock-ae02-proof-", dir=runner) as path:
-        directory = Path(path).resolve()
+    with scratch_directory(runner) as directory:
         if windows:
             observe(helper, directory, product, host, args.wgc, output, provenance)
             return
