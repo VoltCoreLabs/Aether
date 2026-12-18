@@ -6,13 +6,10 @@ fn forced_reduced_motion(platform: bool, value: Option<&str>) -> bool {
     platform || value == Some("1")
 }
 
+#[cfg(not(target_os = "windows"))]
 pub(super) fn initialize(cx: &mut App) {
     let explicit = std::env::var("AETHER_REDUCE_MOTION").ok();
     let forced = forced_reduced_motion(cx.reduce_motion(), explicit.as_deref());
-    #[cfg(target_os = "windows")]
-    winrt::initialize(cx, forced);
-
-    #[cfg(not(target_os = "windows"))]
     cx.set_reduce_motion(forced);
 
     // Keep an explicit preference, and do not wait for D-Bus to open a window.
@@ -20,6 +17,28 @@ pub(super) fn initialize(cx: &mut App) {
     if !forced {
         cx.spawn(watch_portal).detach();
     }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub(crate) enum Lifecycle {
+    Registered,
+    Quitting,
+    Revoked,
+    NotObserved,
+    Failed,
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn initialize(cx: &mut App) {
+    initialize_observing(cx, |_| {});
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn initialize_observing(cx: &mut App, observe: impl Fn(Lifecycle) + Clone + 'static) {
+    let explicit = std::env::var("AETHER_REDUCE_MOTION").ok();
+    let forced = forced_reduced_motion(cx.reduce_motion(), explicit.as_deref());
+    winrt::initialize(cx, forced, observe);
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -171,7 +190,10 @@ mod changes {
 
 #[cfg(target_os = "windows")]
 mod winrt {
-    use super::changes::{self, Source, Watch};
+    use super::{
+        Lifecycle,
+        changes::{self, Source, Watch},
+    };
     use gpui::{App, Global};
     use std::{future, rc::Rc};
     use windows::{
@@ -179,12 +201,15 @@ mod winrt {
         UI::ViewManagement::{UISettings, UISettingsAnimationsEnabledChangedEventArgs},
     };
 
-    struct Animations(UISettings);
+    struct Animations<Observe> {
+        settings: UISettings,
+        observe: Observe,
+    }
 
-    impl Source for Animations {
+    impl<Observe: Fn(Lifecycle)> Source for Animations<Observe> {
         type Token = i64;
         fn animations_enabled(&self) -> Option<bool> {
-            self.0.AnimationsEnabled().ok()
+            self.settings.AnimationsEnabled().ok()
         }
         fn subscribe(&self, wake: async_channel::Sender<()>) -> Option<i64> {
             let events =
@@ -194,32 +219,64 @@ mod winrt {
                         Ok(())
                     },
                 );
-            self.0.AnimationsEnabledChanged(&events).ok()
+            match self.settings.AnimationsEnabledChanged(&events) {
+                Ok(token) => {
+                    (self.observe)(Lifecycle::Registered);
+                    Some(token)
+                }
+                Err(error) => {
+                    // Windows before IUISettings6 returns E_NOINTERFACE.
+                    // Do not turn other registration failures into proof.
+                    const NO_INTERFACE: windows::core::HRESULT =
+                        windows::core::HRESULT(0x8000_4002_u32 as i32);
+                    (self.observe)(if error.code() == NO_INTERFACE {
+                        Lifecycle::NotObserved
+                    } else {
+                        Lifecycle::Failed
+                    });
+                    None
+                }
+            }
         }
         fn revoke(&self, token: i64) -> bool {
-            self.0.RemoveAnimationsEnabledChanged(token).is_ok()
+            let released = self.settings.RemoveAnimationsEnabledChanged(token).is_ok();
+            (self.observe)(if released {
+                Lifecycle::Revoked
+            } else {
+                Lifecycle::Failed
+            });
+            released
         }
     }
 
     struct Initialized;
     impl Global for Initialized {}
 
-    pub(super) fn initialize(cx: &mut App, forced: bool) {
+    pub(super) fn initialize(
+        cx: &mut App,
+        forced: bool,
+        observe: impl Fn(Lifecycle) + Clone + 'static,
+    ) {
         if cx.has_global::<Initialized>() {
             return;
         }
         cx.set_global(Initialized);
         if forced {
             cx.set_reduce_motion(true);
+            observe(Lifecycle::NotObserved);
             return;
         }
 
         let Ok(settings) = UISettings::new() else {
+            observe(Lifecycle::NotObserved);
             return;
         };
         // Subscribe before sampling so a racing change is not lost. Even
         // without IUISettings6, the older startup getter is still useful.
-        let (watch, pending) = Watch::subscribe(Animations(settings));
+        let (watch, pending) = Watch::subscribe(Animations {
+            settings,
+            observe: observe.clone(),
+        });
         if let Some(reduced) = watch.reduced_motion() {
             cx.set_reduce_motion(reduced);
         }
@@ -231,6 +288,7 @@ mod winrt {
         let watch = Rc::downgrade(&subscribed);
         let mut owner = Some(subscribed);
         cx.on_app_quit(move |_| {
+            observe(Lifecycle::Quitting);
             drop(owner.take());
             future::ready(())
         })
@@ -256,7 +314,10 @@ mod winrt {
             eprintln!("WinRT motion event not observed");
             return;
         };
-        let source = Animations(settings);
+        let source = Animations {
+            settings,
+            observe: |_| {},
+        };
         let (sender, _receiver) = async_channel::bounded(1);
         let Some(token) = source.subscribe(sender) else {
             eprintln!("WinRT motion event not observed");
