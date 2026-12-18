@@ -640,6 +640,7 @@ mod split {
     }
 
     mod one_pane;
+    mod resize_shutdown;
 
     #[test]
     fn incomplete_hello_is_rejected_without_a_reply() {
