@@ -940,7 +940,10 @@ mod toolbar_evidence {
         Palette(PaletteReceipt),
         Appearance(AppearanceReceipt),
         SidebarWidth(SidebarWidthReceipt),
-        StockSplit(super::stock_split_evidence::Receipt),
+        StockSplit(
+            super::stock_split_evidence::Receipt,
+            super::stock_split_evidence::CaptureGeometry,
+        ),
     }
 
     #[cfg(windows)]
@@ -951,7 +954,7 @@ mod toolbar_evidence {
                 Self::Palette(_) => "palette history",
                 Self::Appearance(_) => "Appearance focus",
                 Self::SidebarWidth(_) => "stock sidebar width",
-                Self::StockSplit(_) => "stock local split",
+                Self::StockSplit(..) => "stock local split",
             }
         }
 
@@ -961,7 +964,9 @@ mod toolbar_evidence {
                 Self::Palette(receipt) => receipt.supports_frame(width, height),
                 Self::Appearance(receipt) => receipt.supports_frame(width, height),
                 Self::SidebarWidth(receipt) => receipt.supports_frame(width, height),
-                Self::StockSplit(receipt) => receipt.supports_frame(width, height),
+                Self::StockSplit(receipt, geometry) => {
+                    receipt.supports_frame(width, height, geometry)
+                }
             }
         }
 
@@ -976,7 +981,9 @@ mod toolbar_evidence {
                 Self::Palette(receipt) => receipt.check(width, height, bgra),
                 Self::Appearance(receipt) => receipt.check(width, height, bgra),
                 Self::SidebarWidth(receipt) => receipt.check(width, height, bgra),
-                Self::StockSplit(receipt) => receipt.b_crop(width, height, bgra).map(|_| ()),
+                Self::StockSplit(receipt, geometry) => {
+                    receipt.b_crop(width, height, bgra, geometry).map(|_| ())
+                }
             }
         }
     }
@@ -1163,6 +1170,7 @@ mod wgc {
     use super::{
         evidence::{self, Extent},
         split_evidence::Receipt,
+        stock_split_evidence::CaptureGeometry,
         toolbar_evidence::{
             AppearanceReceipt, ChromeReceipt, PaletteReceipt, SidebarWidthReceipt, ToolbarReceipt,
         },
@@ -1321,8 +1329,8 @@ mod wgc {
                 .open(&self.target.output)
                 .and_then(|mut file| file.write_all(&png))
                 .map_err(|_| "write-private-png-failed")?;
-            if let Some(ChromeReceipt::StockSplit(receipt)) = self.target.toolbar {
-                let crop = receipt.b_crop(width, height, bgra)?;
+            if let Some(ChromeReceipt::StockSplit(receipt, geometry)) = self.target.toolbar {
+                let crop = receipt.b_crop(width, height, bgra, geometry)?;
                 // Only the owning runner compares these bounded bytes; never
                 // upload them as a separate artifact or read a desktop region.
                 OpenOptions::new()
@@ -1355,7 +1363,7 @@ mod wgc {
         Palette,
         Appearance,
         SidebarWidth,
-        StockSplit,
+        StockSplit(CaptureGeometry),
     }
 
     pub(super) fn run() -> Result<(), String> {
@@ -1378,15 +1386,25 @@ mod wgc {
                 (pid, hwnd, Some(extent), None)
             }
             [mode, pid, hwnd] if mode == "--split-preview" => (pid, hwnd, None, None),
-            [mode, pid, hwnd, phase]
+            [mode, pid, hwnd, phase, width, height, client_x, client_y]
                 if mode == "--stock-local-split"
                     && matches!(phase.as_str(), "stock-before" | "stock-after") =>
             {
+                let geometry = CaptureGeometry {
+                    extent: [
+                        width.parse().map_err(|_| "invalid-stock-dwm-width")?,
+                        height.parse().map_err(|_| "invalid-stock-dwm-height")?,
+                    ],
+                    client_origin: [
+                        client_x.parse().map_err(|_| "invalid-stock-client-x")?,
+                        client_y.parse().map_err(|_| "invalid-stock-client-y")?,
+                    ],
+                };
                 (
                     pid,
                     hwnd,
                     None,
-                    Some((ChromeMode::StockSplit, phase.as_str())),
+                    Some((ChromeMode::StockSplit(geometry), phase.as_str())),
                 )
             }
             [mode, pid, hwnd, phase]
@@ -1450,7 +1468,7 @@ mod wgc {
                 ChromeMode::Toolbar => "AETHER_STARTUP_CAPTURE_DIR",
                 ChromeMode::Appearance => "AETHER_APPEARANCE_CAPTURE_DIR",
                 ChromeMode::SidebarWidth => "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
-                ChromeMode::StockSplit => "AETHER_STOCK_AE02_PROOF_DIR",
+                ChromeMode::StockSplit(_) => "AETHER_STOCK_AE02_PROOF_DIR",
             };
             let dir = PathBuf::from(env::var_os(variable).ok_or("missing-chrome-evidence-dir")?)
                 .canonicalize()
@@ -1481,9 +1499,11 @@ mod wgc {
                 ChromeMode::SidebarWidth => {
                     SidebarWidthReceipt::parse(&text, pid, phase).map(ChromeReceipt::SidebarWidth)
                 }
-                ChromeMode::StockSplit => {
+                ChromeMode::StockSplit(geometry) => {
+                    let [w, h] = geometry.extent;
                     super::stock_split_evidence::Receipt::parse(&text, pid, phase)
-                        .map(ChromeReceipt::StockSplit)
+                        .filter(|receipt| receipt.supports_frame(w, h, geometry))
+                        .map(|receipt| ChromeReceipt::StockSplit(receipt, geometry))
                 }
             };
             (

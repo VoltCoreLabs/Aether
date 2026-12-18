@@ -145,6 +145,72 @@ def x11_b_crop(width, height, rgb, receipt, phase):
     )
 
 
+def wgc_client_placement(frame, client, origin, dpi, viewport):
+    # All rectangles are physical pixels; (right, bottom) is exclusive.
+    left, top, right, bottom = frame
+    width, height = right - left, bottom - top
+    w, h = viewport
+    dx, dy = origin[0] - left, origin[1] - top
+    if (dpi != 96 or client != (0, 0, w, h)
+            or not (w <= width <= w + 16 and h <= height <= h + 64)
+            or not (0 <= dx <= width - w and 0 <= dy <= height - h)):
+        raise RuntimeError("invalid owned stock WGC client placement")
+    return frame, (width, height, dx, dy)
+
+
+def windows_stock_placement(child, window, viewport):
+    # Called only by the hosted stock Windows profile, for its fixed live HWND.
+    import ctypes as c
+    from ctypes import wintypes as t
+
+    if child.poll() is not None or not re.fullmatch(r"[1-9a-f][0-9a-f]{0,15}", window):
+        raise RuntimeError("invalid owned stock WGC window for placement")
+    hwnd = t.HWND(int(window, 16))
+    user = c.WinDLL("user32", use_last_error=True)
+    dwm = c.WinDLL("dwmapi", use_last_error=True)
+
+    def bind(dll, name, result, *args):
+        function = getattr(dll, name)
+        function.restype, function.argtypes = result, args
+        return function
+
+    process_id = bind(user, "GetWindowThreadProcessId", t.DWORD, t.HWND, c.POINTER(t.DWORD))
+    visible = bind(user, "IsWindowVisible", t.BOOL, t.HWND)
+    iconic = bind(user, "IsIconic", t.BOOL, t.HWND)
+    dpi = bind(user, "GetDpiForWindow", t.UINT, t.HWND)
+    dpi_context = bind(user, "SetThreadDpiAwarenessContext", t.HANDLE, t.HANDLE)
+    client_rect = bind(user, "GetClientRect", t.BOOL, t.HWND, c.POINTER(t.RECT))
+    to_screen = bind(user, "ClientToScreen", t.BOOL, t.HWND, c.POINTER(t.POINT))
+    visible_rect = bind(dwm, "DwmGetWindowAttribute", c.c_long, t.HWND, t.DWORD, c.c_void_p, t.DWORD)
+
+    def owns():
+        pid = t.DWORD()
+        return (child.poll() is None and process_id(hwnd, c.byref(pid)) != 0
+                and pid.value == child.pid and visible(hwnd) and not iconic(hwnd))
+
+    # PER_MONITOR_AWARE_V2 is thread-local: do not read virtualized coordinates
+    # or change the runner's display settings.
+    previous = dpi_context(t.HANDLE(-4))
+    if not previous:
+        raise RuntimeError("cannot read physical owned stock WGC geometry")
+    try:
+        if not owns():
+            raise RuntimeError("owned stock WGC window changed before placement")
+        client, frame, origin = t.RECT(), t.RECT(), t.POINT()
+        scale = dpi(hwnd)
+        # 9 = DWMWA_EXTENDED_FRAME_BOUNDS, excluding invisible resize borders.
+        if (not client_rect(hwnd, c.byref(client)) or not to_screen(hwnd, c.byref(origin))
+                or visible_rect(hwnd, 9, c.byref(frame), c.sizeof(frame)) != 0):
+            raise RuntimeError("cannot read owned stock WGC client/frame bounds")
+        if not owns() or dpi(hwnd) != scale:
+            raise RuntimeError("owned stock WGC window changed during placement")
+        return wgc_client_placement((frame.left, frame.top, frame.right, frame.bottom),
+                                    (client.left, client.top, client.right, client.bottom),
+                                    (origin.x, origin.y), scale, viewport)
+    finally:
+        dpi_context(previous)
+
+
 def receipt_when_ready(directory, phase, pid):
     path = directory / (phase + ".ready")
     if not path.exists() and not path.is_symlink():
@@ -272,6 +338,7 @@ def observe(helper, work, app, host, wgc, output, provenance):
     report = work / "stock.log"
     crops, captures = [], []
     first, wheel = None, None
+    locked_placement = None
     with report.open("xb") as log:
         try:
             child = sp.Popen([str(app), "--local-split-preview", str(host)], env=env,
@@ -319,8 +386,16 @@ def observe(helper, work, app, host, wgc, output, provenance):
                 step = phase + "-capture"
                 png = proof / (phase + ".png")
                 if windows:
-                    sp.run([str(wgc), "--stock-local-split", str(child.pid), window, phase], env=env,
-                           timeout=budget(11), check=True)
+                    placement = windows_stock_placement(child, window, receipt.viewport)
+                    if locked_placement is None:
+                        locked_placement = placement
+                    if placement != locked_placement:
+                        raise RuntimeError("owned stock WGC placement changed between captures")
+                    dimensions = [str(value) for value in placement[1]]
+                    sp.run([str(wgc), "--stock-local-split", str(child.pid), window, phase, *dimensions],
+                           env=env, timeout=budget(11), check=True)
+                    if windows_stock_placement(child, window, receipt.viewport) != placement:
+                        raise RuntimeError("owned stock WGC placement changed during capture")
                     raw_crop = bounded_file(png.with_suffix(".bgra"), (W - 16) * (H - 16) * 4)
                     if len(raw_crop) != (W - 16) * (H - 16) * 4:
                         raise RuntimeError("incomplete verified WGC B crop")

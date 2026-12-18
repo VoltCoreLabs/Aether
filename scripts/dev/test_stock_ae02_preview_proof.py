@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import stock_ae02_preview_proof as stock_proof
 from stock_ae02_preview_proof import (
     PHASES, Receipt, close_owned_after_failure, failure_cleanup_reaped, parse_wheel_receipt,
-    readiness_phase, scratch_directory, x11_b_crop,
+    readiness_phase, scratch_directory, wgc_client_placement, x11_b_crop,
 )
 
 
@@ -156,6 +156,31 @@ class StockPreviewProofTest(unittest.TestCase):
                 self.assertIs(caught.exception, initial)
                 self.assertIn("secondary cleanup: observer=proof-scratch", log.getvalue())
                 self.assertNotIn(directory, log.getvalue())
+
+    def test_stock_wgc_uses_physical_origin_and_rejects_bad_geometry(self):
+        frame = (-920, 100, 48, 764)
+        client = (0, 0, 960, 640)
+        origin = (-916, 112)
+        viewport = (960, 640)
+        self.assertEqual(wgc_client_placement(frame, client, origin, 96, viewport),
+                         (frame, (968, 664, 4, 12)))
+
+        for bad in (
+            (frame, client, origin, 120, viewport),
+            (frame, client, origin, 96, (959, 640)),
+            (frame, client, (-921, 112), 96, viewport),
+            (frame, client, (-911, 112), 96, viewport),
+            (frame, client, (-916, 125), 96, viewport),
+            ((-920, 100, 80, 764), client, origin, 96, viewport),
+            ((-920, 100, 48, 739), client, origin, 96, viewport),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                wgc_client_placement(*bad)
+
+        # A move alone changes the captured geometry pin, even though its
+        # crop offset and extent would still be arithmetically possible.
+        shifted = wgc_client_placement((-910, 100, 58, 764), client, (-906, 112), 96, viewport)
+        self.assertNotEqual(shifted, wgc_client_placement(frame, client, origin, 96, viewport))
 
     def test_sample_actual_a_state_and_keep_b_crop_raw(self):
         width, height = 960, 640

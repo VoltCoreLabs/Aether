@@ -27,6 +27,15 @@ pub(super) struct Receipt {
     pub(super) phase: Phase,
 }
 
+/// Physical translation of the exact 1x client inside the owned WGC frame.
+#[cfg(any(windows, test))]
+#[allow(dead_code, reason = "Used by the separate WGC capture example")]
+#[derive(Clone, Copy)]
+pub(super) struct CaptureGeometry {
+    pub(super) extent: [u32; 2],
+    pub(super) client_origin: [usize; 2],
+}
+
 impl Receipt {
     pub(super) fn valid_geometry(&self) -> bool {
         let [width, height] = self.viewport;
@@ -117,12 +126,16 @@ impl Receipt {
 
     #[cfg(any(windows, test))]
     #[allow(dead_code, reason = "Used by the separate WGC capture example")]
-    pub(super) fn supports_frame(self, width: u32, height: u32) -> bool {
+    pub(super) fn supports_frame(self, width: u32, height: u32, geometry: CaptureGeometry) -> bool {
         let [w, h] = self.viewport;
-        (w..=w + 16).contains(&(width as usize)) && (h..=h + 64).contains(&(height as usize))
+        geometry.extent == [width, height]
+            && (w..=w + 16).contains(&(width as usize))
+            && (h..=h + 64).contains(&(height as usize))
+            && geometry.client_origin[0] <= width as usize - w
+            && geometry.client_origin[1] <= height as usize - h
     }
 
-    /// Locate the existing GPUI client area within the owned DWM frame.
+    /// Check the exact GPUI client placement; never select it from page pixels.
     #[cfg(any(windows, test))]
     #[allow(dead_code, reason = "Used by the separate WGC capture example")]
     pub(super) fn b_crop(
@@ -130,8 +143,10 @@ impl Receipt {
         width: u32,
         height: u32,
         bgra: &[u8],
+        geometry: CaptureGeometry,
     ) -> Result<Vec<u8>, &'static str> {
-        if !self.supports_frame(width, height) || bgra.len() != width as usize * height as usize * 4
+        if !self.supports_frame(width, height, geometry)
+            || bgra.len() != width as usize * height as usize * 4
         {
             return Err("stock-split-frame-extent");
         }
@@ -142,19 +157,15 @@ impl Receipt {
         };
         let [w, h] = self.viewport;
         let [(ax, ay), (bx, by)] = self.origins;
-        // The initial B viewport is the anchor for both phases. A changes,
-        // but it cannot move the selected crop origin around within B.
-        let locate = |dx: usize, dy: usize| {
-            [6, w - 7].into_iter().all(|x| {
-                [6, h - 7]
-                    .into_iter()
-                    .all(|y| near(pixel(dx + x, dy + y), self.chrome))
-            }) && expected_page(|x, y| pixel(dx + bx + x, dy + by + y), false)
-        };
-        let (dx, dy) = (0..=height as usize - h)
-            .flat_map(|dy| (0..=width as usize - w).map(move |dx| (dx, dy)))
-            .find(|&(dx, dy)| locate(dx, dy))
-            .ok_or("stock-split-chrome-or-B-start-landmark")?;
+        let [dx, dy] = geometry.client_origin;
+        let chrome = [6, w - 7].into_iter().all(|x| {
+            [6, h - 7]
+                .into_iter()
+                .all(|y| near(pixel(dx + x, dy + y), self.chrome))
+        });
+        if !chrome || !expected_page(|x, y| pixel(dx + bx + x, dy + by + y), false) {
+            return Err("stock-split-chrome-or-B-start-landmark");
+        }
         let a = |x, y| pixel(dx + ax + x, dy + ay + y);
         let matches_a = match self.phase {
             Phase::Before => link(a).is_some(),
@@ -253,12 +264,16 @@ mod tests {
             phase: Phase::After,
             ..before
         };
+        let geometry = CaptureGeometry {
+            extent: [960, 640],
+            client_origin: [0, 0],
+        };
         let mut pixels = [247, 243, 243, 255].repeat(960 * 640);
         let paint = |buffer: &mut [u8], x, y, bytes: [u8; 4]| {
             let i = 4 * (y * 960 + x);
             buffer[i..i + 4].copy_from_slice(&bytes);
         };
-        assert!(before.b_crop(960, 640, &pixels).is_err());
+        assert!(before.b_crop(960, 640, &pixels, geometry).is_err());
         for (ox, oy) in before.origins {
             for i in 0..200 {
                 paint(&mut pixels, ox + 36 + i, oy + 28, [255; 4]);
@@ -270,13 +285,83 @@ mod tests {
         for i in 0..40 {
             paint(&mut pixels, 60 + i, 220, [176, 74, 105, 255]);
         }
-        let crop = before.b_crop(960, 640, &pixels).unwrap();
-        assert!(after.b_crop(960, 640, &pixels).is_err());
+        let crop = before.b_crop(960, 640, &pixels, geometry).unwrap();
+        assert!(after.b_crop(960, 640, &pixels, geometry).is_err());
         for i in 0..24 {
             paint(&mut pixels, 56 + i, 128, [250, 225, 232, 255]);
         }
-        assert_eq!(after.b_crop(960, 640, &pixels).unwrap(), crop);
+        assert_eq!(after.b_crop(960, 640, &pixels, geometry).unwrap(), crop);
         paint(&mut pixels, 460, 180, [220, 220, 220, 255]);
-        assert_ne!(after.b_crop(960, 640, &pixels).unwrap(), crop);
+        assert_ne!(after.b_crop(960, 640, &pixels, geometry).unwrap(), crop);
+    }
+
+    #[test]
+    fn exact_origin_handles_ambiguous_chrome_and_b_without_searching_for_a() {
+        let before = Receipt::parse(
+            "stock-ae02-v1 42 7 stock-before 960 640 20 100 1 360 100 2 f3f3f7\n",
+            42,
+            "stock-before",
+        )
+        .unwrap();
+        let after = Receipt {
+            phase: Phase::After,
+            ..before
+        };
+        let [w, h] = [968, 664];
+        let exact = CaptureGeometry {
+            extent: [w, h],
+            client_origin: [4, 12],
+        };
+        let guess = CaptureGeometry {
+            client_origin: [0, 0],
+            ..exact
+        };
+        let mut pixels = [247, 243, 243, 255].repeat((w * h) as usize);
+        let paint = |buffer: &mut [u8], x, y, bytes: [u8; 4]| {
+            let at = (y * w as usize + x) * 4;
+            buffer[at..at + 4].copy_from_slice(&bytes);
+        };
+        for x in 420..640 {
+            for y in 150..220 {
+                paint(&mut pixels, x, y, [255; 4]);
+            }
+        }
+        for x in 426..444 {
+            paint(&mut pixels, x, 165, [44, 36, 37, 255]);
+        }
+        for x in 70..115 {
+            paint(&mut pixels, x, 230, [176, 74, 105, 255]);
+        }
+        let b = before.b_crop(w, h, &pixels, exact).unwrap();
+        // Both the earlier wrong origin and the true one passed Before.
+        assert!(before.b_crop(w, h, &pixels, guess).is_ok());
+        for x in 64..88 {
+            paint(&mut pixels, x, 191, [250, 225, 232, 255]);
+        }
+        assert_eq!(
+            after.b_crop(w, h, &pixels, guess).unwrap_err(),
+            "stock-split-A-did-not-match-its-local-page"
+        );
+        assert_eq!(after.b_crop(w, h, &pixels, exact).unwrap(), b);
+        assert!(after.b_crop(w + 1, h, &pixels, exact).is_err());
+        assert!(!after.supports_frame(
+            w,
+            h,
+            CaptureGeometry {
+                client_origin: [9, 12],
+                ..exact
+            }
+        ));
+
+        // A plausible About badge only at the wrong offset cannot rescue A.
+        for x in 64..88 {
+            paint(&mut pixels, x, 191, [247, 243, 243, 255]);
+            paint(&mut pixels, x, 128, [250, 225, 232, 255]);
+        }
+        assert!(after.b_crop(w, h, &pixels, guess).is_ok());
+        assert_eq!(
+            after.b_crop(w, h, &pixels, exact).unwrap_err(),
+            "stock-split-A-did-not-match-its-local-page"
+        );
     }
 }
