@@ -1152,3 +1152,4 @@ pub mod registry;
 pub mod session;
 pub mod split;
 pub mod tab_cycle;
+pub mod tab_selection;
