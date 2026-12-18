@@ -19,6 +19,15 @@ const OPTIONS: [(&str, &str, ToolbarDensity); 3] = [
     ("appearance-airy", "Свободная", ToolbarDensity::Airy),
 ];
 
+fn requests_outside_dismissal(
+    expanded: bool,
+    palette_open: bool,
+    appearance_focused: bool,
+    plain_escape: bool,
+) -> bool {
+    expanded && !palette_open && !appearance_focused && plain_escape
+}
+
 pub(super) struct ToolbarAppearance {
     pub(super) expanded: bool,
     pub(super) trigger: FocusHandle,
@@ -164,6 +173,35 @@ impl ToolbarAppearance {
             .child(div().flex().flex_wrap().gap(px(4.)).children(options))
     }
 
+    pub(super) fn dismiss_outside_key(
+        page: &mut StartPage,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<StartPage>,
+    ) {
+        let appearance = &page.appearance;
+        let own_focus = appearance.trigger.is_focused(window)
+            || appearance
+                .options
+                .iter()
+                .any(|focus| focus.is_focused(window));
+        let plain_escape = event.keystroke.key == "escape"
+            && event.keystroke.modifiers == gpui::Modifiers::default()
+            && !event.is_held
+            && !event.prefer_character_input;
+        if requests_outside_dismissal(
+            appearance.expanded,
+            page.command_palette.is_open(),
+            own_focus,
+            plain_escape,
+        ) {
+            // Nonmodal: dismiss without taking focus or consuming the focused
+            // control's Escape (for example, canceling an address draft).
+            page.appearance.expanded = false;
+            cx.notify();
+        }
+    }
+
     fn on_escape(
         page: &mut StartPage,
         event: &KeyDownEvent,
@@ -183,6 +221,20 @@ impl ToolbarAppearance {
         page.appearance.expanded = false;
         window.focus(&page.appearance.trigger, cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod dismissal_tests {
+    use super::requests_outside_dismissal;
+
+    #[test]
+    fn only_plain_outside_escape_can_dismiss_an_open_nonmodal_appearance_panel() {
+        assert!(requests_outside_dismissal(true, false, false, true));
+        assert!(!requests_outside_dismissal(false, false, false, true));
+        assert!(!requests_outside_dismissal(true, true, false, true));
+        assert!(!requests_outside_dismissal(true, false, true, true));
+        assert!(!requests_outside_dismissal(true, false, false, false));
     }
 }
 

@@ -758,6 +758,11 @@ impl Render for StartPage {
                         root.cursor(gpui::CursorStyle::ResizeColumn)
                     })
             })
+            .when(self.appearance.expanded, |root| {
+                root.capture_key_down(
+                    cx.listener(appearance::ToolbarAppearance::dismiss_outside_key),
+                )
+            })
             .when(self.command_palette.is_open(), |root| {
                 root.child(command_palette::CommandPalette::overlay(
                     self, colors, toolbar, window, cx,
