@@ -837,12 +837,114 @@ mod toolbar_evidence {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) struct SidebarWidthReceipt {
+        view: [usize; 2],
+        x: usize,
+        radius: usize,
+        accent: u32,
+    }
+
+    impl SidebarWidthReceipt {
+        pub(super) fn parse(text: &str, pid: u32, phase: &str) -> Option<Self> {
+            let fields: Vec<_> = text.strip_suffix('\n')?.split(' ').collect();
+            let [
+                "sidebar-width-v1",
+                owner,
+                stage,
+                w,
+                h,
+                "264",
+                x,
+                radius,
+                accent,
+            ] = fields.as_slice()
+            else {
+                return None;
+            };
+            let (w, h, x, radius): (usize, usize, usize, usize) = (
+                w.parse().ok()?,
+                h.parse().ok()?,
+                x.parse().ok()?,
+                radius.parse().ok()?,
+            );
+            if owner.parse::<u32>().ok()? != pid
+                || *stage != phase
+                || !(320..=1250).contains(&w)
+                || !(240..=750).contains(&h)
+                || !(4..=7).contains(&radius)
+                || x <= radius
+                || x.checked_add(radius)? >= w
+                || !match phase {
+                    "left-resized" => x < w / 2,
+                    "right-resized" => x > w / 2,
+                    _ => false,
+                }
+                || accent.len() != 6
+                || !accent
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+            Some(Self {
+                view: [w, h],
+                x,
+                radius,
+                accent: u32::from_str_radix(accent, 16).ok()?,
+            })
+        }
+
+        pub(super) fn supports_frame(self, width: u32, height: u32) -> bool {
+            let [w, h] = self.view;
+            (w..=(w + 24).min(1280)).contains(&(width as usize))
+                && (h..=(h + 56).min(800)).contains(&(height as usize))
+        }
+
+        pub(super) fn check(
+            self,
+            width: u32,
+            height: u32,
+            bgra: &[u8],
+        ) -> Result<(), &'static str> {
+            if !self.supports_frame(width, height)
+                || bgra.len() != width as usize * height as usize * 4
+            {
+                return Err("unexpected-owned-sidebar-width-extent");
+            }
+            let width = width as usize;
+            let middle = self.view[1] / 2;
+            // Locate two vertical strokes inside the measured grip band. The
+            // small native frame inset may move the full client, never crop it.
+            let vertical = |x: usize| {
+                (middle - 10..=middle + 10).all(|y| {
+                    let offset = (width * y + x) * 4;
+                    let pixel = &bgra[offset..offset + 4];
+                    pixel[3] >= 240
+                        && [0, 8, 16].into_iter().zip(pixel).all(|(shift, value)| {
+                            value.abs_diff((self.accent >> shift) as u8) <= 12
+                        })
+                })
+            };
+            for left in 0..=width - self.view[0] {
+                let band = self.x + left - self.radius..=self.x + left + self.radius;
+                if let Some(first) = band.clone().find(|x| vertical(*x))
+                    && band.rev().any(|x| x >= first + 3 && vertical(x))
+                {
+                    return Ok(());
+                }
+            }
+            Err("focused-resized-sidebar-grip-not-in-owned-frame")
+        }
+    }
+
     #[cfg(windows)]
     #[derive(Clone, Copy)]
     pub(super) enum ChromeReceipt {
         Toolbar(ToolbarReceipt),
         Palette(PaletteReceipt),
         Appearance(AppearanceReceipt),
+        SidebarWidth(SidebarWidthReceipt),
     }
 
     #[cfg(windows)]
@@ -852,6 +954,7 @@ mod toolbar_evidence {
                 Self::Toolbar(_) => "startup toolbar",
                 Self::Palette(_) => "palette history",
                 Self::Appearance(_) => "Appearance focus",
+                Self::SidebarWidth(_) => "stock sidebar width",
             }
         }
 
@@ -860,6 +963,7 @@ mod toolbar_evidence {
                 Self::Toolbar(receipt) => receipt.supports_frame(width, height),
                 Self::Palette(receipt) => receipt.supports_frame(width, height),
                 Self::Appearance(receipt) => receipt.supports_frame(width, height),
+                Self::SidebarWidth(receipt) => receipt.supports_frame(width, height),
             }
         }
 
@@ -873,6 +977,7 @@ mod toolbar_evidence {
                 Self::Toolbar(receipt) => receipt.check(width, height, bgra),
                 Self::Palette(receipt) => receipt.check(width, height, bgra),
                 Self::Appearance(receipt) => receipt.check(width, height, bgra),
+                Self::SidebarWidth(receipt) => receipt.check(width, height, bgra),
             }
         }
     }
@@ -880,6 +985,43 @@ mod toolbar_evidence {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sidebar_width_requires_the_owned_side_and_the_resized_grip() {
+            let record = "sidebar-width-v1 17 left-resized 960 640 264 260 5 694ab0\n";
+            let receipt = SidebarWidthReceipt::parse(record, 17, "left-resized").unwrap();
+            assert!(SidebarWidthReceipt::parse(record, 18, "left-resized").is_none());
+            assert!(SidebarWidthReceipt::parse(record, 17, "right-resized").is_none());
+            assert!(
+                SidebarWidthReceipt::parse(&record.replace("264", "256"), 17, "left-resized")
+                    .is_none()
+            );
+            let (w, h) = (962, 672);
+            let frame = |columns: [usize; 2]| {
+                let mut pixels = [247, 243, 243, 255].repeat(w * h);
+                for x in columns {
+                    for y in 310..=330 {
+                        let at = (y * w + x) * 4;
+                        pixels[at..at + 4].copy_from_slice(&[176, 74, 105, 255]);
+                    }
+                }
+                pixels
+            };
+            assert!(
+                receipt
+                    .check(w as u32, h as u32, &frame([249, 254]))
+                    .is_err()
+            );
+            assert!(
+                receipt
+                    .check(w as u32, h as u32, &frame([258, 258]))
+                    .is_err()
+            );
+            assert_eq!(
+                receipt.check(w as u32, h as u32, &frame([258, 264])),
+                Ok(())
+            );
+        }
 
         #[test]
         fn appearance_requires_the_current_phase_owner_and_two_accent_strokes() {
@@ -1003,7 +1145,9 @@ mod wgc {
     use super::{
         evidence::{self, Extent},
         split_evidence::Receipt,
-        toolbar_evidence::{AppearanceReceipt, ChromeReceipt, PaletteReceipt, ToolbarReceipt},
+        toolbar_evidence::{
+            AppearanceReceipt, ChromeReceipt, PaletteReceipt, SidebarWidthReceipt, ToolbarReceipt,
+        },
     };
     use std::{
         env,
@@ -1181,6 +1325,7 @@ mod wgc {
         Toolbar,
         Palette,
         Appearance,
+        SidebarWidth,
     }
 
     pub(super) fn run() -> Result<(), String> {
@@ -1225,6 +1370,17 @@ mod wgc {
                     Some((ChromeMode::Appearance, phase.as_str())),
                 )
             }
+            [mode, pid, hwnd, phase]
+                if mode == "--sidebar-width"
+                    && matches!(phase.as_str(), "left-resized" | "right-resized") =>
+            {
+                (
+                    pid,
+                    hwnd,
+                    None,
+                    Some((ChromeMode::SidebarWidth, phase.as_str())),
+                )
+            }
             _ => {
                 return Err("expected an explicit owned capture profile and exact PID/HWND".into());
             }
@@ -1249,6 +1405,7 @@ mod wgc {
                 ChromeMode::Palette => "AETHER_PALETTE_CAPTURE_DIR",
                 ChromeMode::Toolbar => "AETHER_STARTUP_CAPTURE_DIR",
                 ChromeMode::Appearance => "AETHER_APPEARANCE_CAPTURE_DIR",
+                ChromeMode::SidebarWidth => "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
             };
             let dir = PathBuf::from(env::var_os(variable).ok_or("missing-chrome-evidence-dir")?)
                 .canonicalize()
@@ -1275,6 +1432,9 @@ mod wgc {
                 }
                 ChromeMode::Appearance => {
                     AppearanceReceipt::parse(&text, pid, phase).map(ChromeReceipt::Appearance)
+                }
+                ChromeMode::SidebarWidth => {
+                    SidebarWidthReceipt::parse(&text, pid, phase).map(ChromeReceipt::SidebarWidth)
                 }
             };
             (

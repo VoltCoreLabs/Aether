@@ -5,6 +5,7 @@ pub const DEFAULT_WIDTH: u16 = 256;
 pub const MIN_WIDTH: u16 = 180;
 pub const MAX_WIDTH: u16 = 420;
 pub const MIN_PAGE_WIDTH: u16 = 320;
+pub const WIDTH_STEP: u16 = 8;
 pub const STANDARD_ROW_HEIGHT: u16 = 38;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,14 +54,75 @@ pub fn single_preview_tab(
         .then_some(tab_id)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResizeArrow {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SidebarWidthLayout {
+    pub current: u16,
+    pub maximum: u16,
+}
+
+/// Expanded width for one window. A temporary layout limit is not a preference.
+#[derive(Clone, Copy)]
+pub struct SidebarWidth(u16);
+
+impl Default for SidebarWidth {
+    fn default() -> Self {
+        Self(DEFAULT_WIDTH)
+    }
+}
+
+impl SidebarWidth {
+    pub fn layout(self, window_width: f32, page_inset: f32) -> Option<SidebarWidthLayout> {
+        if !window_width.is_finite() || !page_inset.is_finite() || page_inset < 0. {
+            return None;
+        }
+        let available = (window_width - f32::from(MIN_PAGE_WIDTH) - 2. * page_inset).floor() as u16;
+        let maximum = available.min(MAX_WIDTH);
+        (maximum >= MIN_WIDTH).then_some(SidebarWidthLayout {
+            current: self.0.min(maximum),
+            maximum,
+        })
+    }
+
+    /// `None` means there is no grip. At a boundary the key can still be
+    /// consumed without overwriting a width saved for a wider window.
+    pub fn step(
+        &mut self,
+        side: PreviewSide,
+        arrow: ResizeArrow,
+        width: f32,
+        inset: f32,
+    ) -> Option<bool> {
+        let SidebarWidthLayout { current, maximum } = self.layout(width, inset)?;
+        let grows = matches!(
+            (side, arrow),
+            (PreviewSide::Left, ResizeArrow::Right) | (PreviewSide::Right, ResizeArrow::Left)
+        );
+        let next = if grows {
+            current + WIDTH_STEP
+        } else {
+            current - WIDTH_STEP
+        }
+        .clamp(MIN_WIDTH, maximum);
+        if next == current {
+            return Some(false);
+        }
+        self.0 = next;
+        Some(true)
+    }
+}
+
 /// Below the existing expanded minimum, leave the whole width to the page
 /// instead of overlaying it or opening a new compact mode.
 pub fn preview_width(window_width: f32, page_inset: f32) -> Option<u16> {
-    if !window_width.is_finite() || !page_inset.is_finite() || page_inset < 0. {
-        return None;
-    }
-    let available = (window_width - f32::from(MIN_PAGE_WIDTH) - 2. * page_inset).floor() as u16;
-    (available >= MIN_WIDTH).then_some(available.min(DEFAULT_WIDTH))
+    SidebarWidth::default()
+        .layout(window_width, page_inset)
+        .map(|layout| layout.current)
 }
 
 /// Titles come from the owned host's title event, never from an address draft.
@@ -291,6 +353,58 @@ mod tests {
         assert_eq!(preview_width(516., 16.), None);
         assert_eq!(preview_width(532., 16.), Some(180));
         assert_eq!(preview_width(f32::NAN, 8.), None);
+    }
+
+    #[test]
+    fn keyboard_width_moves_the_inner_edge_on_both_sides() {
+        use ResizeArrow::{Left as ArrowLeft, Right as ArrowRight};
+
+        for (side, grow, shrink) in [
+            (PreviewSide::Left, ArrowRight, ArrowLeft),
+            (PreviewSide::Right, ArrowLeft, ArrowRight),
+        ] {
+            let mut width = SidebarWidth::default();
+            let shown = |width: SidebarWidth| width.layout(960., 8.).unwrap().current;
+            assert_eq!(shown(width), 256);
+            assert_eq!(width.step(side, grow, 960., 8.), Some(true));
+            assert_eq!(shown(width), 264);
+            assert_eq!(width.step(side, shrink, 960., 8.), Some(true));
+            assert_eq!(shown(width), 256);
+            for _ in 0..40 {
+                width.step(side, grow, 960., 8.);
+            }
+            assert_eq!(shown(width), 420);
+            assert_eq!(width.step(side, grow, 960., 8.), Some(false));
+            for _ in 0..40 {
+                width.step(side, shrink, 960., 8.);
+            }
+            assert_eq!(shown(width), 180);
+            assert_eq!(width.step(side, shrink, 960., 8.), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_temporarily_narrow_window_does_not_erase_the_requested_width() {
+        use ResizeArrow::{Left, Right};
+
+        let mut width = SidebarWidth::default();
+        for _ in 0..20 {
+            width.step(PreviewSide::Left, Right, 960., 8.);
+        }
+        assert_eq!(width.layout(960., 8.).unwrap().current, 416);
+        let narrow = width.layout(540., 8.).unwrap();
+        assert_eq!((narrow.current, narrow.maximum), (204, 204));
+        assert_eq!(540 - 16 - narrow.current, MIN_PAGE_WIDTH);
+        assert_eq!(width.step(PreviewSide::Left, Right, 540., 8.), Some(false));
+        for (viewport, inset) in [(515.75, 8.), (532., 17.), (f32::NAN, 8.), (560., -1.)] {
+            assert_eq!(width.layout(viewport, inset), None);
+            assert_eq!(width.step(PreviewSide::Left, Left, viewport, inset), None);
+        }
+        assert_eq!(width.layout(960., 8.).unwrap().current, 416);
+        // An explicit key in the narrow, still visible pane starts from its
+        // current width, not the stored width of the old wider window.
+        assert_eq!(width.step(PreviewSide::Left, Left, 540., 8.), Some(true));
+        assert_eq!(width.layout(960., 8.).unwrap().current, 196);
     }
 
     #[test]
