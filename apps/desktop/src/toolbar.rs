@@ -1,6 +1,9 @@
 //! Navigation controls for the native GPUI window.
 
-use super::{Binding, HistoryAvailability, StartPage, density::ToolbarMetrics};
+use super::{
+    Binding, HistoryAvailability, StartPage, StreamRoute, density::ToolbarMetrics,
+    retained_tab::RestoreOffer,
+};
 use aether::theme::Palette;
 use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
@@ -13,6 +16,11 @@ mod navigation;
 
 pub(super) use navigation::Action;
 use navigation::NavigationState;
+
+pub(super) struct RestoreContext {
+    pub(super) occurrence: RestoreOffer,
+    pub(super) route: StreamRoute,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ShortcutContext {
@@ -146,7 +154,23 @@ impl Action {
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        if let Some(hint) = self.disabled_hint(context) {
+        self.button_with_restore(context, metrics, colors, None, cx)
+    }
+
+    pub(super) fn button_with_restore(
+        self,
+        context: ShortcutContext,
+        metrics: ToolbarMetrics,
+        colors: Palette,
+        restore: Option<RestoreContext>,
+        cx: &mut Context<StartPage>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let missing_restore = matches!(self, Self::Restore) && restore.is_none();
+        if let Some(hint) = if missing_restore {
+            Some("Восстановление недоступно: нет связи с сохранённой вкладкой")
+        } else {
+            self.disabled_hint(context)
+        } {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
@@ -216,6 +240,15 @@ impl Action {
                         }
                     }
                     Self::Restore => {
+                        if !restore.as_ref().is_some_and(|offer| {
+                            offer.occurrence.permits(
+                                page.restore_offer.as_ref(),
+                                page.can_offer_restore() && !page.command_palette.is_open(),
+                                offer.route.current(&page.registry, page.tab),
+                            )
+                        }) {
+                            return;
+                        }
                         page.restore_tab(cx);
                         if !page.closed && page.frame.is_some() {
                             window.focus(&page.focus, cx);

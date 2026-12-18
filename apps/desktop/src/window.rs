@@ -515,14 +515,17 @@ impl Render for StartPage {
                             cx,
                         ))
                     })
-                    .child(
-                        if self.closed {
-                            Action::Restore
-                        } else {
-                            Action::Close
-                        }
-                        .button(shortcuts, toolbar, colors, cx),
-                    )
+                    .child(if self.closed {
+                        Action::Restore.button_with_restore(
+                            shortcuts,
+                            toolbar,
+                            colors,
+                            self.restore_button_context(),
+                            cx,
+                        )
+                    } else {
+                        Action::Close.button(shortcuts, toolbar, colors, cx)
+                    })
                     .child(self.appearance.button(toolbar, colors, cx))
                     .child(self.command_palette.button(colors, toolbar, cx)),
             )
@@ -549,9 +552,6 @@ impl Render for StartPage {
         let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
             root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
-            })
-            .when(content == ContentSurface::Closed, |root| {
-                root.child(self.closed_tab_action(colors, cx))
             })
             .when_some(
                 (content == ContentSurface::Live)
@@ -1234,67 +1234,17 @@ impl StartPage {
         )
     }
 
-    fn closed_tab_action(
-        &self,
-        colors: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let action = self
-            .restore_offer
-            .clone()
-            .zip(self.registry.for_tab(self.tab))
-            .filter(|_| self.can_offer_restore());
-        let unavailable = action.is_none();
-        let epoch = self.registry.engine_epoch();
-        div()
-            .id("closed-tab-action")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16.))
-            .when_some(action, |panel, (offer, binding)| {
-                let route = StreamRoute { binding, epoch };
-                panel.child(
-                    div()
-                        .id("restore-closed-tab")
-                        .role(gpui::Role::Button)
-                        .aria_label("Восстановить вкладку")
-                        .focusable()
-                        .tab_stop(true)
-                        .cursor_pointer()
-                        .rounded(px(12.))
-                        .border_2()
-                        .border_color(gpui::transparent_black())
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(rgb(colors.active))
-                        .hover(|style| style.bg(rgb(colors.hover)))
-                        .focus_visible(|style| style.border_color(rgb(colors.accent)))
-                        .on_click(cx.listener(move |page, _, window, cx| {
-                            if !offer.matches(page.restore_offer.as_ref())
-                                || !route.current(&page.registry, page.tab)
-                                || !page.can_offer_restore()
-                                || page.command_palette.is_open()
-                            {
-                                return;
-                            }
-                            page.restore_tab(cx);
-                            if !page.closed {
-                                window.focus(&page.address_focus, cx);
-                            }
-                        }))
-                        .child("Восстановить вкладку"),
-                )
-            })
-            .when(unavailable, |panel| {
-                panel.child(
-                    div()
-                        .text_color(rgb(colors.secondary))
-                        .child("Восстановление недоступно: нет связи с сохранённой вкладкой."),
-                )
-            })
+    fn restore_button_context(&self) -> Option<toolbar::RestoreContext> {
+        if !self.can_offer_restore() {
+            return None;
+        }
+        Some(toolbar::RestoreContext {
+            occurrence: self.restore_offer.clone()?,
+            route: StreamRoute {
+                binding: self.registry.for_tab(self.tab)?,
+                epoch: self.registry.engine_epoch(),
+            },
+        })
     }
 
     fn content_surface(&self) -> ContentSurface {

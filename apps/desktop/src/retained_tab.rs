@@ -8,8 +8,13 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 pub(super) struct RestoreOffer(Rc<()>);
 
 impl RestoreOffer {
-    pub(super) fn matches(&self, current: Option<&Self>) -> bool {
-        current.is_some_and(|other| Rc::ptr_eq(&self.0, &other.0))
+    pub(super) fn permits(
+        &self,
+        current: Option<&Self>,
+        eligible: bool,
+        exact_route: bool,
+    ) -> bool {
+        eligible && exact_route && current.is_some_and(|other| Rc::ptr_eq(&self.0, &other.0))
     }
 }
 
@@ -151,9 +156,13 @@ mod tests {
     fn a_rendered_restore_offer_never_matches_the_next_close() {
         let first = RestoreOffer::default();
         let rendered = first.clone();
-        assert!(rendered.matches(Some(&first)));
-        assert!(!rendered.matches(None));
-        assert!(!rendered.matches(Some(&RestoreOffer::default())));
+        assert!(rendered.permits(Some(&first), true, true));
+        assert!(!rendered.permits(Some(&first), false, true));
+        assert!(!rendered.permits(Some(&first), true, false));
+        assert!(!rendered.permits(None, true, true));
+        let same_tab_closed_again = RestoreOffer::default();
+        assert!(!rendered.permits(Some(&same_tab_closed_again), true, true));
+        assert!(same_tab_closed_again.permits(Some(&same_tab_closed_again), true, true));
     }
 
     #[test]
