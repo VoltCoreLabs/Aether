@@ -300,14 +300,7 @@ impl BrowserState {
             return Ok(());
         }
 
-        // Walk upward before mutating, without recursion even for deep trees.
-        let mut cursor = parent;
-        while let Some(ancestor) = cursor {
-            if ancestor == id {
-                return Err(BrowserError::FolderCycle);
-            }
-            cursor = self.folder_in(ancestor, workspace_id)?.parent;
-        }
+        self.check_folder_move_target(id, workspace_id, parent)?;
         let folder = self
             .folders
             .get_mut(&id)
@@ -330,6 +323,74 @@ impl BrowserState {
             .or_default()
             .push(id);
         folder.parent = parent;
+        Ok(())
+    }
+
+    pub(super) fn move_folder_before(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let previous = self.folder_in(id, workspace_id)?.parent;
+        if id == before || previous != expected_parent || previous == parent {
+            return Err(BrowserError::FolderParentMismatch);
+        }
+        if self.folder_in(before, workspace_id)?.parent != parent {
+            return Err(BrowserError::FolderParentMismatch);
+        }
+        self.check_folder_move_target(id, workspace_id, parent)?;
+
+        // The verified parents differ, so these two sibling lists are disjoint.
+        let source_key = (workspace_id, previous);
+        let target_key = (workspace_id, parent);
+        let [Some(source), Some(target)] = self
+            .folder_order
+            .get_disjoint_mut([&source_key, &target_key])
+        else {
+            return Err(BrowserError::FolderNotFound);
+        };
+        let from = source
+            .iter()
+            .position(|&item| item == id)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let to = target
+            .iter()
+            .position(|&item| item == before)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(BrowserError::FolderNotFound)?;
+
+        // No fallible checks remain. Descendants and tab placements keep their IDs.
+        source.remove(from);
+        target.insert(to, id);
+        folder.parent = parent;
+        if source.is_empty() {
+            self.folder_order.remove(&source_key);
+        }
+        Ok(())
+    }
+
+    fn check_folder_move_target(
+        &self,
+        id: FolderId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        // Walk upward before mutating, without recursion even for deep trees.
+        let mut cursor = parent;
+        while let Some(ancestor) = cursor {
+            if ancestor == id {
+                return Err(BrowserError::FolderCycle);
+            }
+            cursor = self.folder_in(ancestor, workspace_id)?.parent;
+        }
         Ok(())
     }
 

@@ -317,6 +317,17 @@ pub enum BrowserCommand {
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
     },
+    /// Reparent a subtree within its workspace, immediately before a live sibling
+    /// of the new parent. The source must still have the captured parent.
+    /// For append or a move within the same parent, use the existing commands.
+    MoveFolderBefore {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
+    },
     /// Order a subtree before a sibling, or last if `before` is None.
     /// The current parent must still match, even for an append.
     ReorderFolder {
@@ -450,6 +461,14 @@ pub enum BrowserEvent {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
+    },
+    FolderMovedBefore {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
     },
     FolderReordered {
         id: FolderId,
@@ -787,6 +806,21 @@ impl BrowserState {
                 workspace_id,
                 parent,
             },
+            BrowserCommand::MoveFolderBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            } => BrowserEvent::FolderMovedBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            },
             BrowserCommand::ReorderFolder {
                 id,
                 profile_id,
@@ -1059,6 +1093,21 @@ impl BrowserState {
                 workspace_id,
                 parent,
             } => self.move_folder(id, profile_id, workspace_id, parent)?,
+            BrowserEvent::FolderMovedBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            } => self.move_folder_before(
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            )?,
             BrowserEvent::FolderReordered {
                 id,
                 profile_id,
