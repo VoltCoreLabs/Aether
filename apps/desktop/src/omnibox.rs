@@ -79,6 +79,13 @@ pub struct Editor {
     caret: Caret,
 }
 
+fn is_single_line_input(text: &str) -> bool {
+    !text.is_empty()
+        && !text
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}'))
+}
+
 impl Editor {
     pub fn value<'a>(&'a self, confirmed: &'a str) -> &'a str {
         self.draft.as_deref().unwrap_or(confirmed)
@@ -105,7 +112,7 @@ impl Editor {
     }
 
     pub fn insert(&mut self, confirmed: &str, text: &str) {
-        if !text.is_empty() && !text.chars().any(char::is_control) {
+        if is_single_line_input(text) {
             self.replace(confirmed, self.selection(confirmed), text);
         }
     }
@@ -119,12 +126,7 @@ impl Editor {
     pub fn paste_text(&mut self, confirmed: &str, text: &str) -> bool {
         let selection = self.selection(confirmed);
         let kept = self.value(confirmed).len() - selection.len();
-        if text.is_empty()
-            || text.len() > MAX_PASTED_DRAFT_BYTES.saturating_sub(kept)
-            || text
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        if text.len() > MAX_PASTED_DRAFT_BYTES.saturating_sub(kept) || !is_single_line_input(text) {
             return false;
         }
         self.replace(confirmed, selection, text);
@@ -513,6 +515,48 @@ mod tests {
         assert_eq!(editor.selection(text), 0..0);
         editor.cancel();
         assert_eq!(editor.value(text), text);
+    }
+
+    fn assert_rejected_unicode_separator_preserves_draft(rejected: &str) {
+        let confirmed = "original-address";
+        let draft = "а👩‍💻z";
+        let caret = draft.len() - 1;
+        for select_all in [false, true] {
+            let mut editor = Editor::default();
+            editor.select_all();
+            editor.insert(confirmed, draft);
+            editor.edit(confirmed, EditKey::Left);
+            if select_all {
+                editor.select_all();
+            }
+            let selection = if select_all {
+                0..draft.len()
+            } else {
+                caret..caret
+            };
+            assert_eq!(editor.selection(confirmed), selection);
+
+            editor.insert(confirmed, rejected);
+            assert_eq!(
+                editor.value(confirmed),
+                draft,
+                "rejected insert changed the draft"
+            );
+            assert_eq!(editor.selection(confirmed), selection);
+            assert!(!editor.paste_text(confirmed, rejected));
+            assert_eq!(editor.value(confirmed), draft);
+            assert_eq!(editor.selection(confirmed), selection);
+        }
+    }
+
+    #[test]
+    fn unicode_separator_line_does_not_replace_draft_or_selection() {
+        assert_rejected_unicode_separator_preserves_draft("first\u{2028}second");
+    }
+
+    #[test]
+    fn unicode_separator_paragraph_does_not_replace_draft_or_selection() {
+        assert_rejected_unicode_separator_preserves_draft("first\u{2029}second");
     }
 
     #[test]
