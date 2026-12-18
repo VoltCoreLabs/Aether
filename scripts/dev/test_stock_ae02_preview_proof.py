@@ -1,6 +1,6 @@
 import unittest
 
-from stock_ae02_preview_proof import PHASES, Receipt, x11_b_crop
+from stock_ae02_preview_proof import PHASES, Receipt, parse_wheel_receipt, x11_b_crop
 
 
 def receipt(phase, a_sequence=4, pid=42):
@@ -33,6 +33,29 @@ class StockPreviewProofTest(unittest.TestCase):
         self.assertTrue(Receipt.parse(new_frame, 42, PHASES[1]).follows(before))
         self.assertFalse(Receipt.parse(new_frame.replace(b" 7 ", b" 8 "), 42, PHASES[1]).follows(before))
         self.assertFalse(Receipt.parse(new_frame.replace(b"360 100", b"365 100"), 42, PHASES[1]).follows(before))
+
+    def test_wheel_receipt_distinguishes_skipped_from_owned_fresh_a_frame(self):
+        before = Receipt.parse(receipt(PHASES[0]), 42, PHASES[0])
+        prefix = b"stock-ae02-wheel-v1 42 7 "
+        self.assertEqual(parse_wheel_receipt(prefix + b"not_needed\n", 42, before),
+                         {"status": "not_needed"})
+        self.assertEqual(parse_wheel_receipt(prefix + b"sent_and_observed 3 4\n", 42, before), {
+            "status": "sent_and_observed",
+            "a_sequence_before_wheel": 3,
+            "a_sequence_observed": 4,
+            "b_installed_image_hash_unchanged": True,
+        })
+        for bad in (
+            b"stock-ae02-wheel-v1 41 7 sent_and_observed 3 4\n",
+            b"stock-ae02-wheel-v1 42 8 sent_and_observed 3 4\n",
+            prefix + b"sent_and_observed 4 4\n",
+            prefix + b"sent_and_observed 3 5\n",
+            prefix + b"sent_and_observed 0 4\n",
+            prefix + b"not_needed 3 4\n",
+            prefix + b"sent\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                parse_wheel_receipt(bad, 42, before)
 
     def test_sample_actual_a_state_and_keep_b_crop_raw(self):
         width, height = 960, 640

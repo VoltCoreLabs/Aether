@@ -47,6 +47,8 @@ struct Lifetime {
     failed: Cell<bool>,
     #[cfg(debug_assertions)]
     proof_complete: Cell<bool>,
+    #[cfg(debug_assertions)]
+    proof_wheel_queued: Cell<Option<bool>>,
 }
 
 #[derive(Clone)]
@@ -529,6 +531,13 @@ impl Preview {
             && let Some(input) = self.pointer(slot, event.position, b'W', dy, window)
         {
             let result = self.stop.client.send(Command::Input(input));
+            #[cfg(debug_assertions)]
+            if slot == Slot::A
+                && self.stop.life.proof_wheel_queued.get() == Some(false)
+                && result.is_ok()
+            {
+                self.stop.life.proof_wheel_queued.set(Some(true));
+            }
             self.handle(result, cx);
         }
     }
