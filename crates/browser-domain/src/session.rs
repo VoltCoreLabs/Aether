@@ -10,6 +10,9 @@ use super::{
 use std::{collections::HashSet, sync::Arc};
 
 mod bound;
+mod folder_layout;
+
+use folder_layout::WorkspaceFolders;
 
 pub use bound::{BoundLayoutError, BoundProfileLayout};
 
@@ -52,7 +55,7 @@ impl LazyBindingTarget {
     }
 }
 
-/// An owned snapshot of one profile's open windows.
+/// An owned snapshot of one profile's open windows and workspace folder trees.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileLayout {
     profile_id: ProfileId,
@@ -61,6 +64,7 @@ pub struct ProfileLayout {
     // Only the full snapshot owns this metadata. WindowLayout remains a
     // windows-only input and cannot supply a pair from a different profile.
     splits: std::collections::BTreeMap<WindowId, Split>,
+    folders: WorkspaceFolders,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -83,6 +87,7 @@ pub enum RestoreLayoutError {
     ProfileHasWindows(ProfileId),
     ProfileMismatch,
     WorkspaceSetMismatch(ProfileId),
+    FolderLayoutConflict(WorkspaceId),
     InvalidActiveTab(WindowId),
     InvalidTabRecency(WindowId),
     TooManyClosedTabs(WindowId),
@@ -126,7 +131,7 @@ impl BrowserState {
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
     /// Recently closed IDs stay closed. No engine views are created.
-    /// Existing workspace order is unchanged and no pane pairs are inferred.
+    /// Existing folders and workspace order are unchanged; no pane pairs are inferred.
     /// For a full [`ProfileLayout`]
     /// use [`Self::restore_profile_snapshot`] instead.
     pub fn restore_profile_layout(
@@ -137,9 +142,12 @@ impl BrowserState {
         self.restore_layout(profile_id, windows, None)
     }
 
-    /// Atomically restore windows and workspace display order for the selected
-    /// regular profile. It must have no windows and exactly the same registered
-    /// workspace IDs. This never creates, removes or renames a workspace.
+    /// Atomically restore windows, workspace display order and captured folder
+    /// trees for the selected regular profile. It must have no windows and exactly
+    /// the same registered workspace IDs. Workspaces are never created, removed
+    /// or renamed. A captured tree is restored into an empty workspace or kept
+    /// unchanged if identical; a different existing tree is rejected. Workspaces
+    /// without captured folders are left alone.
     /// Configured splits (including hidden pairs) are restored with their tabs
     /// without changing activation history or loading another view.
     pub fn restore_profile_snapshot(
@@ -168,7 +176,8 @@ impl BrowserState {
         let reorder = snapshot
             .map(ProfileLayout::workspace_ids)
             .filter(|ids| *ids != profile.workspace_ids());
-        if windows.is_empty() && reorder.is_none() {
+        let has_folders = snapshot.is_some_and(|layout| !layout.folders.is_empty());
+        if windows.is_empty() && reorder.is_none() && !has_folders {
             return Ok(());
         }
         if let Some(ids) = reorder {
@@ -228,6 +237,9 @@ impl BrowserState {
                 .mru
                 .extend(window.tab_recency.iter().rev().copied());
         }
+        if let Some(snapshot) = snapshot {
+            snapshot.folders.restore_into(&mut next, profile_id)?;
+        }
         *self = next;
         Ok(())
     }
@@ -258,6 +270,7 @@ impl BrowserState {
             profile_id,
             splits,
             workspace_ids: profile.workspace_ids().to_vec(),
+            folders: WorkspaceFolders::capture(self, profile.workspace_ids())?,
             windows,
         })
     }
