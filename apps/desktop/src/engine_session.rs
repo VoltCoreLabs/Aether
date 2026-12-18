@@ -6,9 +6,11 @@ use render_bridge::{
 };
 use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::{thread, time::Duration};
+
+const READER_COMPLETION_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct EngineLaunch {
@@ -40,6 +42,14 @@ pub(super) enum StopReceipt {
     NotReaped,
 }
 
+/// Independent of the child receipt and of the packet channel's EOF.
+pub(super) enum ReaderCompletion {
+    /// The reader exited and released stdout and its packet sender.
+    Stopped,
+    /// No reader exit was confirmed within the independent cleanup bound.
+    Unconfirmed,
+}
+
 pub(super) struct EngineSession {
     pub(super) commands: SyncSender<Control>,
     pub(super) packets: async_channel::Receiver<Packet>,
@@ -48,13 +58,19 @@ pub(super) struct EngineSession {
 
 impl EngineSession {
     pub(super) fn spawn(engine_host: impl Into<EngineLaunch>) -> Self {
+        Self::spawn_with_reader_completion(engine_host, None)
+    }
+
+    pub(super) fn spawn_with_reader_completion(
+        engine_host: impl Into<EngineLaunch>,
+        reader_receipt: Option<async_channel::Sender<ReaderCompletion>>,
+    ) -> Self {
         let engine_host = engine_host.into();
         let (packet_tx, packets) = async_channel::bounded(2);
         let (commands, command_rx) = mpsc::sync_channel(128);
         let (stop_tx, stopped) = async_channel::bounded(1);
         thread::spawn(move || {
-            let receipt = run_owned_host(engine_host, packet_tx, command_rx);
-            let _ = stop_tx.try_send(receipt);
+            run_owned_host(engine_host, packet_tx, command_rx, stop_tx, reader_receipt)
         });
         Self {
             commands,
@@ -80,16 +96,20 @@ fn run_owned_host(
     engine_host: EngineLaunch,
     packets: async_channel::Sender<Packet>,
     commands: Receiver<Control>,
-) -> StopReceipt {
+    stopped: async_channel::Sender<StopReceipt>,
+    reader_receipt: Option<async_channel::Sender<ReaderCompletion>>,
+) {
     let Ok(mut child) = host_command(&engine_host)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
     else {
-        return StopReceipt::NeverStarted;
+        let _ = stopped.try_send(StopReceipt::NeverStarted);
+        return;
     };
     let mut reader = BufReader::new(child.stdout.take().expect("piped engine stdout"));
-    thread::spawn(move || {
+    let (reader_completed, completed) = mpsc::sync_channel(1);
+    let reader_thread = thread::spawn(move || {
         if render_bridge::handshake(&mut reader).is_ok() {
             while let Ok(packet) = render_bridge::read_packet(&mut reader) {
                 if packets.send_blocking(packet).is_err() {
@@ -97,6 +117,9 @@ fn run_owned_host(
                 }
             }
         }
+        drop(reader);
+        drop(packets);
+        let _ = reader_completed.try_send(());
     });
 
     let mut stdin = child.stdin.take().expect("piped engine stdin");
@@ -107,6 +130,24 @@ fn run_owned_host(
         }
     }
     drop(stdin);
+    // Reaped continues to describe the original child, not the stdout reader.
+    let _ = stopped.try_send(reap_child(child));
+    drop(stopped);
+
+    // Only join after the actual reader has released its pipes. A temporarily
+    // slow packet consumer must not block cleanup or lose queued final packets.
+    let reader_stopped =
+        completed.recv_timeout(READER_COMPLETION_BUDGET).is_ok() && reader_thread.join().is_ok();
+    if let Some(receipt) = reader_receipt {
+        let _ = receipt.try_send(if reader_stopped {
+            ReaderCompletion::Stopped
+        } else {
+            ReaderCompletion::Unconfirmed
+        });
+    }
+}
+
+fn reap_child(mut child: Child) -> StopReceipt {
     for _ in 0..50 {
         if let Ok(Some(_)) = child.try_wait() {
             return StopReceipt::Reaped;
