@@ -9,7 +9,15 @@ mod retained_tab;
 mod window;
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--engine-smoke") {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let local_split = match local_split_path(&args) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    if args.first().is_some_and(|arg| arg == "--engine-smoke") {
         if let Err(error) = engine_smoke() {
             eprintln!("{error}");
             std::process::exit(1);
@@ -19,7 +27,14 @@ fn main() {
     let tab = TabId::new(1).expect("initial tab ID must be nonzero");
     #[cfg(feature = "native-ui")]
     {
-        let preview = match aether::sidebar::PreviewSide::from_args(std::env::args_os().skip(1)) {
+        if let Some(host) = local_split {
+            if let Err(error) = window::run_local_split(tab, &host) {
+                eprintln!("Не удалось запустить локальное разделение Servo: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        let preview = match aether::sidebar::PreviewSide::from_args(args) {
             Ok(preview) => preview,
             Err(_) => {
                 eprintln!("Выберите либо --left-sidebar-preview, либо --right-sidebar-preview.");
@@ -35,11 +50,32 @@ fn main() {
         }
     }
     #[cfg(not(feature = "native-ui"))]
-    println!(
-        "Aether {} | domain smoke: TabId({})",
-        env!("CARGO_PKG_VERSION"),
-        tab.get()
-    );
+    {
+        if local_split.is_some() {
+            eprintln!("Локальное разделение требует сборку с native-ui.");
+            std::process::exit(1);
+        }
+        println!(
+            "Aether {} | domain smoke: TabId({})",
+            env!("CARGO_PKG_VERSION"),
+            tab.get()
+        );
+    }
+}
+
+fn local_split_path(
+    args: &[std::ffi::OsString],
+) -> Result<Option<std::path::PathBuf>, &'static str> {
+    const FLAG: &str = "--local-split-preview";
+    if !args.iter().any(|arg| arg == FLAG) {
+        return Ok(None);
+    }
+    match args {
+        [flag, host] if flag == FLAG && !host.is_empty() && host != FLAG => {
+            Ok(Some(std::path::PathBuf::from(host)))
+        }
+        _ => Err("Используйте --local-split-preview <локальный host со split-v2>."),
+    }
 }
 
 #[cfg(feature = "native-ui")]
@@ -180,6 +216,28 @@ fn engine_smoke() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn local_split_requires_an_explicit_standalone_host_option() {
+        let parse = |args: &[&str]| {
+            local_split_path(
+                &args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&["--left-sidebar-preview"]), Ok(None));
+        assert_eq!(
+            parse(&["--local-split-preview", "owned host"]),
+            Ok(Some(std::path::PathBuf::from("owned host")))
+        );
+        assert!(parse(&["--local-split-preview"]).is_err());
+        assert!(parse(&["--local-split-preview", ""]).is_err());
+        assert!(parse(&["--local-split-preview", "--local-split-preview"]).is_err());
+        assert!(parse(&["--left-sidebar-preview", "--local-split-preview", "host"]).is_err());
+    }
 
     #[test]
     fn windows_developer_build_invokes_the_staging_script_with_the_same_profile() {
