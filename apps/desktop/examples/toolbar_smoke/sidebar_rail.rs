@@ -5,7 +5,7 @@ use super::{
 };
 use gpui::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
-fn press(window: &mut Window, cx: &mut App, key: &str, held: bool) -> bool {
+fn press(window: &mut Window, cx: &mut App, key: &'static str, held: bool) -> bool {
     window
         .dispatch_event(
             PlatformInput::KeyDown(KeyDownEvent {
@@ -18,7 +18,7 @@ fn press(window: &mut Window, cx: &mut App, key: &str, held: bool) -> bool {
         .default_prevented
 }
 
-fn release(window: &mut Window, cx: &mut App, key: &str) -> bool {
+fn release(window: &mut Window, cx: &mut App, key: &'static str) -> bool {
     window
         .dispatch_event(
             PlatformInput::KeyUp(KeyUpEvent {
