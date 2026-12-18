@@ -221,6 +221,77 @@ fn builtin_navigation_has_only_a_closed_page_discriminant_and_exact_view() {
 }
 
 #[test]
+fn query_history_uses_the_exact_surface_and_a_typed_report_not_text() {
+    use split::HistoryAvailability::{Known, Unknown};
+
+    let session = id(7);
+    let request = RequestId::new(33).unwrap();
+    let target = surface(view(Slot::B, 9), 3);
+    let command = message(session, Command::QueryHistory(request, target));
+    let mut wire = Vec::new();
+    split::write_command(&mut wire, &command).unwrap();
+    assert_eq!(&wire[..5], b"q\x19\0\0\0");
+    assert_eq!(
+        split::read_command(&mut wire.as_slice(), session).unwrap(),
+        Some(command)
+    );
+    assert!(split::read_command(&mut wire.as_slice(), id(8)).is_err());
+
+    for state in [
+        Unknown,
+        Known {
+            back: false,
+            forward: false,
+        },
+        Known {
+            back: true,
+            forward: false,
+        },
+        Known {
+            back: false,
+            forward: true,
+        },
+        Known {
+            back: true,
+            forward: true,
+        },
+    ] {
+        let page = PageEvent::history(request, target, state);
+        assert!(page.text().is_empty());
+        assert!(PageEvent::new(page.view, page.field, "do not overload text".into()).is_err());
+        let report = message(session, Event::Page(page));
+        let mut wire = Vec::new();
+        split::write_event(&mut wire, &report).unwrap();
+        assert_eq!(&wire[..5], b"E\x1b\0\0\0");
+        assert_eq!(wire[22], 5);
+        assert!(
+            matches!(split::read_host_packet(&mut wire.as_slice(), &mut credits(session, 4)),
+            Ok(Some(HostPacket::Event(message))) if message == report)
+        );
+        assert!(split::read_host_packet(&mut wire.as_slice(), &mut credits(id(8), 4)).is_err());
+        let mut excess = wire.clone();
+        excess[1] += 1;
+        excess.push(0);
+        assert!(split::read_host_packet(&mut excess.as_slice(), &mut credits(session, 4)).is_err());
+        *wire.last_mut().unwrap() = 5;
+        assert!(split::read_host_packet(&mut wire.as_slice(), &mut credits(session, 4)).is_err());
+    }
+
+    let title = PageEvent::new(target.view, PageField::Title, "ok".into()).unwrap();
+    let mut relabelled = title.clone();
+    relabelled.field = PageEvent::history(request, target, Unknown).field;
+    assert!(
+        split::write_event(&mut Vec::new(), &message(session, Event::Page(relabelled)),).is_err()
+    );
+    let mut former = Vec::new();
+    split::write_event(&mut former, &message(session, Event::Page(title))).unwrap();
+    assert_eq!(
+        former,
+        b"E\x0c\0\0\0\x07\0\0\0\0\0\0\0\x02\x09\0\0\0\0\0\0\0\x01ok"
+    );
+}
+
+#[test]
 fn host_events_and_packed_rgba_share_the_opt_in_stream() {
     let sid = id(7);
     let extent = Extent::new(2, 1).unwrap();

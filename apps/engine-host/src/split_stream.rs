@@ -1019,7 +1019,8 @@ impl Host {
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
         if let Command::Change(request, _)
         | Command::History(request, ..)
-        | Command::Navigate(request, ..) = &packet.body
+        | Command::Navigate(request, ..)
+        | Command::QueryHistory(request, _) = &packet.body
         {
             if self.request.is_some_and(|previous| previous >= *request) {
                 return output.event(msg(self.session, Event::Rejected(*request)));
@@ -1060,6 +1061,26 @@ impl Host {
                     Event::Applied(request)
                 } else {
                     Event::Rejected(request)
+                }
+            }
+            Command::QueryHistory(request, target) => {
+                let slot = target.view.slot;
+                if self.resize.is_some()
+                    || self.views().selected() != Some(slot)
+                    || self
+                        .visible_binding(slot)
+                        .is_none_or(|binding| binding.surface != target)
+                {
+                    Event::Rejected(request)
+                } else {
+                    let availability = self.views().engine().history_availability().map_or(
+                        split::HistoryAvailability::Unknown,
+                        |history| split::HistoryAvailability::Known {
+                            back: history.back,
+                            forward: history.forward,
+                        },
+                    );
+                    Event::Page(PageEvent::history(request, target, availability))
                 }
             }
             Command::SetFocus(focus) => {
