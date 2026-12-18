@@ -49,6 +49,7 @@ pub struct Profile {
     // State clones retain the opening of profiles already present.
     opening: std::sync::Arc<()>,
     workspace_ids: Vec<WorkspaceId>,
+    essentials: Vec<essentials::Essential>,
     name: String,
 }
 
@@ -356,6 +357,15 @@ pub enum BrowserEvent {
         id: ProfileId,
         name: String,
     },
+    EssentialAdded {
+        profile_id: ProfileId,
+        id: essentials::EssentialId,
+        page: essentials::BuiltinPage,
+    },
+    EssentialRemoved {
+        profile_id: ProfileId,
+        id: essentials::EssentialId,
+    },
     EmptyWorkspaceRemoved {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
@@ -477,6 +487,13 @@ pub enum BrowserEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrowserError {
     DuplicateProfileId,
+    /// The token does not refer to this runtime's live profile opening.
+    StaleEssentialAccess,
+    EssentialAlreadyPresent,
+    EssentialNotFound,
+    /// A replayed pin does not have the next unused ID.
+    UnexpectedEssentialId,
+    EssentialIdExhausted,
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
@@ -507,6 +524,7 @@ pub enum BrowserError {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
+    highest_essential_id: Option<essentials::EssentialId>,
     folders: HashMap<FolderId, folders::Folder>,
     // Keep only IDs so replay or an old snapshot cannot target a replacement folder.
     retired_folders: HashSet<FolderId>,
@@ -613,6 +631,7 @@ impl BrowserState {
                 opening: std::sync::Arc::new(()),
                 name,
                 workspace_ids: Vec::new(),
+                essentials: Vec::new(),
             },
         );
         Ok(())
@@ -828,6 +847,14 @@ impl BrowserState {
             }
             BrowserEvent::PrivateProfileCreated { id, name } => {
                 self.create_profile(id, name, ProfileMode::Private)?
+            }
+            BrowserEvent::EssentialAdded {
+                profile_id,
+                id,
+                page,
+            } => self.apply_essential_added(profile_id, id, page)?,
+            BrowserEvent::EssentialRemoved { profile_id, id } => {
+                self.apply_essential_removed(profile_id, id)?;
             }
             BrowserEvent::EmptyWorkspaceRemoved {
                 profile_id,
@@ -1216,6 +1243,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod bookmark_folders;
+pub mod essentials;
 pub mod folders;
 pub mod history;
 pub mod presentation;
