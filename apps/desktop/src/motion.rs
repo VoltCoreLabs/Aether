@@ -2,44 +2,268 @@
 
 use gpui::App;
 
-fn forced_reduced_motion(
-    platform: bool,
-    value: Option<&str>,
-    system_animations_enabled: impl FnOnce() -> Option<bool>,
-) -> bool {
-    // Neither an absent OS preference nor the environment can re-enable
-    // animations against an existing Reduced Motion decision.
-    platform || value == Some("1") || system_animations_enabled() == Some(false)
-}
-
-#[cfg(target_os = "windows")]
-fn system_animations_enabled() -> Option<bool> {
-    use windows::UI::ViewManagement::UISettings;
-
-    // This is a read-only startup sample, not a change subscription.
-    UISettings::new()
-        .and_then(|settings| settings.AnimationsEnabled())
-        .ok()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn system_animations_enabled() -> Option<bool> {
-    // Linux still follows the XDG Settings Portal asynchronously.
-    None
+fn forced_reduced_motion(platform: bool, value: Option<&str>) -> bool {
+    platform || value == Some("1")
 }
 
 pub(super) fn initialize(cx: &mut App) {
-    let forced = forced_reduced_motion(
-        cx.reduce_motion(),
-        std::env::var("AETHER_REDUCE_MOTION").ok().as_deref(),
-        system_animations_enabled,
-    );
+    let explicit = std::env::var("AETHER_REDUCE_MOTION").ok();
+    let forced = forced_reduced_motion(cx.reduce_motion(), explicit.as_deref());
+    #[cfg(target_os = "windows")]
+    winrt::initialize(cx, forced);
+
+    #[cfg(not(target_os = "windows"))]
     cx.set_reduce_motion(forced);
 
     // Keep an explicit preference, and do not wait for D-Bus to open a window.
     #[cfg(target_os = "linux")]
     if !forced {
         cx.spawn(watch_portal).detach();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+mod changes {
+    use async_channel::{Receiver, Sender};
+
+    pub(super) trait Source {
+        type Token;
+        fn animations_enabled(&self) -> Option<bool>;
+        fn subscribe(&self, wake: Sender<()>) -> Option<Self::Token>;
+        fn revoke(&self, token: Self::Token) -> bool;
+    }
+
+    pub(super) struct Watch<S: Source> {
+        source: S,
+        wake: Sender<()>,
+        token: Option<S::Token>,
+    }
+
+    pub(super) fn notify(wake: &Sender<()>) {
+        // Full means the GUI already has a reason to re-read the latest value;
+        // closed means the app is done. Never block a WinRT callback.
+        let _ = wake.try_send(());
+    }
+
+    impl<S: Source> Watch<S> {
+        pub(super) fn subscribe(source: S) -> (Self, Receiver<()>) {
+            let (wake, pending) = async_channel::bounded(1);
+            let token = source.subscribe(wake.clone());
+            (
+                Self {
+                    source,
+                    wake,
+                    token,
+                },
+                pending,
+            )
+        }
+
+        pub(super) fn is_live(&self) -> bool {
+            self.token.is_some()
+        }
+
+        pub(super) fn reduced_motion(&self) -> Option<bool> {
+            self.source.animations_enabled().map(|enabled| !enabled)
+        }
+    }
+
+    impl<S: Source> Drop for Watch<S> {
+        fn drop(&mut self) {
+            // Close the mailbox before revoking, even if revocation fails or
+            // there is a callback already on another thread.
+            self.wake.close();
+            if let Some(token) = self.token.take() {
+                self.source.revoke(token);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        #[derive(Default)]
+        struct Fixture {
+            setting: Cell<Option<bool>>,
+            handler: RefCell<Option<Sender<()>>>,
+            supported: bool,
+            subscriptions: Cell<u8>,
+            revocations: Cell<u8>,
+        }
+
+        impl Source for Rc<Fixture> {
+            type Token = ();
+            fn animations_enabled(&self) -> Option<bool> {
+                self.setting.get()
+            }
+            fn subscribe(&self, wake: Sender<()>) -> Option<Self::Token> {
+                assert!(self.subscriptions.replace(1) == 0);
+                self.supported.then(|| {
+                    assert!(self.handler.replace(Some(wake)).is_none());
+                })
+            }
+            fn revoke(&self, (): Self::Token) -> bool {
+                assert!(self.revocations.replace(1) == 0);
+                assert!(
+                    self.handler
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(Sender::is_closed)
+                );
+                self.handler.take().is_some()
+            }
+        }
+
+        #[test]
+        fn signals_coalesce_and_re_read_only_the_latest_supported_setting() {
+            let source = Rc::new(Fixture {
+                supported: true,
+                ..Fixture::default()
+            });
+            source.setting.set(Some(true));
+            let (watch, events) = Watch::subscribe(source.clone());
+            assert!(watch.is_live());
+            assert_eq!(watch.reduced_motion(), Some(false));
+            let callback = source.handler.borrow().as_ref().unwrap().clone();
+            // The first callback does not capture a stale value. One pending
+            // signal covers all three changes and the next read observes OFF.
+            for setting in [None, Some(true), Some(false)] {
+                source.setting.set(setting);
+                notify(&callback);
+            }
+            assert_eq!(events.len(), 1);
+            assert_eq!(events.try_recv(), Ok(()));
+            assert_eq!(watch.reduced_motion(), Some(true));
+
+            source.setting.set(None);
+            notify(&callback);
+            assert_eq!(events.try_recv(), Ok(()));
+            assert_eq!(watch.reduced_motion(), None);
+            source.setting.set(Some(true));
+            notify(&callback);
+            assert_eq!(events.try_recv(), Ok(()));
+            assert_eq!(watch.reduced_motion(), Some(false));
+
+            drop(watch);
+            assert_eq!(source.revocations.get(), 1);
+            notify(&callback);
+            assert_eq!(events.try_recv(), Err(async_channel::TryRecvError::Closed));
+        }
+
+        #[test]
+        fn unavailable_events_still_allow_a_startup_sample_without_a_token() {
+            let source = Rc::new(Fixture::default());
+            source.setting.set(Some(false));
+            let (watch, events) = Watch::subscribe(source.clone());
+            assert!(!watch.is_live());
+            assert_eq!(watch.reduced_motion(), Some(true));
+            drop(watch);
+            assert_eq!(source.revocations.get(), 0);
+            assert!(events.is_closed());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod winrt {
+    use super::changes::{self, Source, Watch};
+    use gpui::{App, Global};
+    use std::{future, rc::Rc};
+    use windows::{
+        Foundation::TypedEventHandler,
+        UI::ViewManagement::{UISettings, UISettingsAnimationsEnabledChangedEventArgs},
+    };
+
+    struct Animations(UISettings);
+
+    impl Source for Animations {
+        type Token = i64;
+        fn animations_enabled(&self) -> Option<bool> {
+            self.0.AnimationsEnabled().ok()
+        }
+        fn subscribe(&self, wake: async_channel::Sender<()>) -> Option<i64> {
+            let events =
+                TypedEventHandler::<UISettings, UISettingsAnimationsEnabledChangedEventArgs>::new(
+                    move |_, _| {
+                        changes::notify(&wake);
+                        Ok(())
+                    },
+                );
+            self.0.AnimationsEnabledChanged(&events).ok()
+        }
+        fn revoke(&self, token: i64) -> bool {
+            self.0.RemoveAnimationsEnabledChanged(token).is_ok()
+        }
+    }
+
+    struct Initialized;
+    impl Global for Initialized {}
+
+    pub(super) fn initialize(cx: &mut App, forced: bool) {
+        if cx.has_global::<Initialized>() {
+            return;
+        }
+        cx.set_global(Initialized);
+        if forced {
+            cx.set_reduce_motion(true);
+            return;
+        }
+
+        let Ok(settings) = UISettings::new() else {
+            return;
+        };
+        // Subscribe before sampling so a racing change is not lost. Even
+        // without IUISettings6, the older startup getter is still useful.
+        let (watch, pending) = Watch::subscribe(Animations(settings));
+        if let Some(reduced) = watch.reduced_motion() {
+            cx.set_reduce_motion(reduced);
+        }
+        if !watch.is_live() {
+            return;
+        }
+
+        let subscribed = Rc::new(watch);
+        let watch = Rc::downgrade(&subscribed);
+        let mut owner = Some(subscribed);
+        cx.on_app_quit(move |_| {
+            drop(owner.take());
+            future::ready(())
+        })
+        .detach();
+
+        // The App owns the observer/token. The task never keeps the observer
+        // alive, and only the GUI executor applies model changes.
+        cx.spawn(async move |cx| {
+            while let Ok(()) = pending.recv().await {
+                let Some(owner) = watch.upgrade() else { break };
+                if let Some(reduced) = owner.reduced_motion() {
+                    cx.update(|app| app.set_reduce_motion(reduced));
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn can_register_and_revoke_the_read_only_event_on_supported_windows() {
+        let Ok(settings) = UISettings::new() else {
+            eprintln!("WinRT motion event not observed");
+            return;
+        };
+        let source = Animations(settings);
+        let (sender, _receiver) = async_channel::bounded(1);
+        let Some(token) = source.subscribe(sender) else {
+            eprintln!("WinRT motion event not observed");
+            return;
+        };
+        assert!(source.revoke(token));
+        eprintln!("WinRT motion event registered and revoked");
     }
 }
 
@@ -91,20 +315,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_or_platform_reduced_motion_stays_forced() {
-        let unexpected_read = || panic!("existing Reduced Motion must skip the OS read");
-        assert!(forced_reduced_motion(true, None, unexpected_read));
-        assert!(forced_reduced_motion(true, Some("0"), unexpected_read));
-        assert!(forced_reduced_motion(false, Some("1"), unexpected_read));
-    }
-
-    #[test]
-    fn only_disabled_system_animations_add_reduce_motion_at_startup() {
-        assert!(forced_reduced_motion(false, None, || Some(false)));
-        assert!(forced_reduced_motion(false, Some("0"), || Some(false)));
-        assert!(!forced_reduced_motion(false, None, || Some(true)));
-        assert!(!forced_reduced_motion(false, None, || None));
-        assert!(!forced_reduced_motion(false, Some("0"), || None));
+    fn only_platform_or_explicit_enablement_forces_reduced_motion() {
+        assert!(forced_reduced_motion(true, None));
+        assert!(forced_reduced_motion(true, Some("0")));
+        assert!(forced_reduced_motion(false, Some("1")));
+        assert!(!forced_reduced_motion(false, None));
+        assert!(!forced_reduced_motion(false, Some("0")));
     }
 
     #[cfg(target_os = "linux")]
