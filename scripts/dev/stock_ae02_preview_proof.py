@@ -20,6 +20,8 @@ W, H = 320, 180
 PHASES = ("stock-before", "stock-after")
 ACK = b"captured\n"
 U64_MAX = (1 << 64) - 1
+WHEEL_RECEIPT_LIMIT = 128
+MANIFEST_LIMIT = 4096
 
 
 def existing_helpers():
@@ -67,6 +69,21 @@ class Receipt:
                 and self.panes == preceding.panes and self.chrome == preceding.chrome
                 and self.sequence[0] > preceding.sequence[0]
                 and self.sequence[1] >= preceding.sequence[1])
+
+
+def parse_wheel_receipt(raw, pid, before):
+    prefix = f"stock-ae02-wheel-v1 {pid} {before.session} ".encode("ascii")
+    if raw == prefix + b"not_needed\n":
+        return {"status": "not_needed"}
+    numbers = rb"([1-9][0-9]{0,19}) ([1-9][0-9]{0,19})"
+    observed = re.fullmatch(re.escape(prefix) + rb"sent_and_observed " + numbers + rb"\n", raw)
+    if observed is None:
+        raise RuntimeError("invalid owned stock AE02 wheel receipt")
+    prior, current = map(int, observed.groups())
+    if not 0 < prior < current == before.sequence[0] <= U64_MAX:
+        raise RuntimeError("stock AE02 wheel receipt did not prove a fresh A frame")
+    return {"status": "sent_and_observed", "a_sequence_before_wheel": prior,
+            "a_sequence_observed": current, "b_installed_image_hash_unchanged": True}
 
 
 def bounded_file(path, maximum):
@@ -154,7 +171,7 @@ def observe(helper, work, app, host, wgc, output, provenance):
         env.pop(key, None)
     report = work / "stock.log"
     crops, captures = [], []
-    first = None
+    first, wheel = None, None
     with report.open("xb") as log:
         child = sp.Popen([str(app), "--local-split-preview", str(host)], env=env,
                          stdout=log, stderr=sp.STDOUT)
@@ -185,7 +202,12 @@ def observe(helper, work, app, host, wgc, output, provenance):
                 )
                 if first is not None and not receipt.follows(first):
                     raise RuntimeError("stock AE02 after receipt changed session, layout or sequences")
-                first = receipt if first is None else first
+                if first is None:
+                    first = receipt
+                    wheel = parse_wheel_receipt(
+                        bounded_file(proof / "wheel.receipt", WHEEL_RECEIPT_LIMIT),
+                        child.pid, receipt,
+                    )
                 if child.poll() is not None or own_window() != window:
                     raise RuntimeError("stock AE02 window ownership changed before capture")
                 png = proof / (phase + ".png")
@@ -220,6 +242,8 @@ def observe(helper, work, app, host, wgc, output, provenance):
                 raise RuntimeError("owned stock AE02 process did not exit successfully")
         finally:
             helper.stop_owned(child)
+    if first is None or wheel is None:
+        raise RuntimeError("missing owned stock AE02 before or conditional wheel evidence")
     marker = f"Aether stock AE02 Reaped pid={child.pid} session={first.session}".encode()
     if bounded_file(report, 131072).splitlines().count(marker) != 1:
         raise RuntimeError("owned stock AE02 did not prove a successful Reaped result")
@@ -230,8 +254,11 @@ def observe(helper, work, app, host, wgc, output, provenance):
     result = dict(provenance, desktop_pid=child.pid, session=first.session,
                   window_kind="HWND" if windows else "XID", window=window,
                   scale=1, a_routes=["/", "/about"], b_route="/",
-                  b_crop_byte_equal=True, owned_host_reaped=True, captures=captures)
-    (output / "evidence.json").write_text(json.dumps(result, indent=2) + "\n", encoding="ascii")
+                  wheel=wheel, b_crop_byte_equal=True, owned_host_reaped=True, captures=captures)
+    manifest = (json.dumps(result, indent=2) + "\n").encode("ascii")
+    if len(manifest) > MANIFEST_LIMIT:
+        raise RuntimeError("oversized stock AE02 artifact manifest")
+    (output / "evidence.json").write_bytes(manifest)
     print("Aether: stock AE02 owned window pixels and successful Reaped verified", flush=True)
     print("Aether stock AE02 evidence: " + json.dumps(result, separators=(",", ":")), flush=True)
 

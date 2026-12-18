@@ -27,6 +27,11 @@ enum Stage {
     After(Receipt, Instant),
 }
 
+enum Wheel {
+    NotNeeded,
+    SentAndObserved(u64),
+}
+
 #[derive(Clone)]
 pub(super) struct Proof {
     dir: PathBuf,
@@ -98,6 +103,7 @@ impl Proof {
                 });
             }
             Ok(Some(Action::ScrollA(position))) => {
+                stop.life.proof_wheel_queued.set(Some(false));
                 window.dispatch_event(
                     PlatformInput::Scroll(ScrollEvent {
                         position,
@@ -108,6 +114,12 @@ impl Proof {
                     }),
                     cx,
                 );
+                if stop.life.proof_wheel_queued.take() != Some(true) {
+                    eprintln!("Owned stock AE02 capture: GPUI wheel was not queued for A");
+                    stop.fail();
+                    window.remove_window();
+                    return;
+                }
             }
             Ok(Some(Action::ClickA(position))) => {
                 window.dispatch_event(
@@ -176,7 +188,7 @@ impl Proof {
                     .is_some()
                 {
                     if visible_link(page).is_some() {
-                        self.before_click(page, window, b_before)?;
+                        self.before_click(page, window, b_before, Wheel::NotNeeded)?;
                     } else {
                         let sequence = page.panes[0]
                             .as_ref()
@@ -197,7 +209,7 @@ impl Proof {
                     && let Some(link) = visible_link(page)
                     && page.pointer(Slot::A, link, b'M', 0., window).is_some()
                 {
-                    self.before_click(page, window, b_before)?;
+                    self.before_click(page, window, b_before, Wheel::SentAndObserved(sequence))?;
                 }
             }
             Stage::Before(before, started) => {
@@ -234,13 +246,40 @@ impl Proof {
         Ok(None)
     }
 
-    fn before_click(&mut self, page: &Preview, window: &Window, b_before: u64) -> io::Result<()> {
+    fn before_click(
+        &mut self,
+        page: &Preview,
+        window: &Window,
+        b_before: u64,
+        wheel: Wheel,
+    ) -> io::Result<()> {
         if b_image_hash(page) != Some(b_before) {
             return Err(io::Error::other(
                 "stock AE02 wheel in A changed B's installed pixels",
             ));
         }
         if let Some(before) = snapshot(page, window, Phase::Before)? {
+            // Expose the optional wheel evidence before publishing the atomic before receipt.
+            let status = match wheel {
+                Wheel::NotNeeded => "not_needed".to_owned(),
+                Wheel::SentAndObserved(sequence) if before.sequences[0] > sequence => {
+                    format!("sent_and_observed {sequence} {}", before.sequences[0])
+                }
+                Wheel::SentAndObserved(_) => {
+                    return Err(io::Error::other(
+                        "stock AE02 wheel did not advance A's frame",
+                    ));
+                }
+            };
+            writeln!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(self.dir.join("wheel.receipt"))?,
+                "stock-ae02-wheel-v1 {} {} {status}",
+                std::process::id(),
+                before.session
+            )?;
             self.publish(before)?;
             self.stage = Stage::Before(before, Instant::now());
         }
