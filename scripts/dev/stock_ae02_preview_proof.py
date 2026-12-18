@@ -207,6 +207,44 @@ def failure_cleanup_reaped(report, pid):
     return len(sessions) == 1 and sessions[0] <= U64_MAX
 
 
+def report_producer_failure(child, report):
+    # Only read the owned log after the desktop exited, and only expose a closed enum.
+    try:
+        if child.poll() is None:
+            return
+    except OSError:
+        return
+
+    known = {
+        b"GPUI wheel was not queued for A": "wheel-not-queued",
+        b"stock AE02 wheel in A changed B's installed pixels": "peer-pixels-changed",
+        b"stock AE02 content pane is not 320 by 180": "fixed-geometry",
+        b"invalid stock AE02 viewport coordinate": "fixed-geometry",
+        b"invalid stock AE02 fixed client layout": "fixed-geometry",
+        b"repeated stock AE02 readiness receipt": "receipt-already-exists",
+        b"stock AE02 pages or geometry changed during capture": "capture-snapshot-changed",
+        b"stock AE02 capture acknowledgement deadline": "capture-ack-deadline",
+        b"owned stock AE02 proof deadline or stream failure": "proof-or-stream",
+    }
+    prefix = b"Owned stock AE02 capture: "
+    try:
+        lines = bounded_file(report, 131072).split(b"\n")[:-1]
+    except (OSError, RuntimeError):
+        lines = []
+    status = "unknown"
+    for line in lines:
+        if line.startswith(prefix):
+            matched = known.get(line[len(prefix):].removesuffix(b"\r"))
+            if matched is not None:
+                status = matched
+                break
+    try:
+        print(f"Aether stock AE02 producer failure: status={status}", file=sys.stderr, flush=True)
+    except OSError:
+        # Diagnostics must not replace the original proof exception.
+        pass
+
+
 @contextmanager
 def scratch_directory(runner):
     scratch = tempfile.TemporaryDirectory(prefix="aether-stock-ae02-proof-", dir=runner)
@@ -325,6 +363,7 @@ def observe(helper, work, app, host, wgc, output, provenance):
                 confirmed = failure_cleanup_reaped(report, child.pid)
                 print(f"Aether stock AE02 failure cleanup: reap={'verified' if confirmed else 'unverified'}",
                       file=sys.stderr, flush=True)
+                report_producer_failure(child, report)
             raise
     if first is None or wheel is None:
         raise RuntimeError("missing owned stock AE02 before or conditional wheel evidence")

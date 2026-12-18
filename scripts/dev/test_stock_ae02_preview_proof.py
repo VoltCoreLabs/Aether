@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import stock_ae02_preview_proof as stock_proof
 from stock_ae02_preview_proof import (
     PHASES, Receipt, close_owned_after_failure, failure_cleanup_reaped, parse_wheel_receipt,
     readiness_phase, scratch_directory, x11_b_crop,
@@ -105,6 +106,42 @@ class StockPreviewProofTest(unittest.TestCase):
                 self.assertFalse(failure_cleanup_reaped(report, 42))
             report.write_bytes(b"some proof warning\n" + marker)
             self.assertTrue(failure_cleanup_reaped(report, 42))
+
+    def test_producer_failure_reports_first_exact_owned_reason_without_raw_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "owned.log"
+            child = Mock()
+            child.poll.return_value = 1
+            wheel = b"Owned stock AE02 capture: GPUI wheel was not queued for A"
+            peer = b"Owned stock AE02 capture: stock AE02 wheel in A changed B's installed pixels"
+            private = b"private fixture path and URL: C:/example/private http://example.invalid/"
+            report.write_bytes(private + b"\n" + b"prefix " + peer + b"\n" + peer + b" suffix\n"
+                               + wheel + b"\r\n" + peer + b"\n")
+            log = io.StringIO()
+            with redirect_stderr(log):
+                stock_proof.report_producer_failure(child, report)
+            self.assertEqual(log.getvalue(), "Aether stock AE02 producer failure: status=wheel-not-queued\n")
+
+    def test_producer_failure_never_reads_live_or_reports_partial_oversized_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "owned.log"
+            child = Mock()
+            child.poll.return_value = None
+            log = io.StringIO()
+            with patch.object(stock_proof, "bounded_file") as read, redirect_stderr(log):
+                stock_proof.report_producer_failure(child, report)
+            read.assert_not_called()
+            self.assertEqual(log.getvalue(), "")
+
+            child.poll.return_value = 1
+            reason = b"Owned stock AE02 capture: GPUI wheel was not queued for A"
+            for raw in (reason, reason + b"\n" + b"!" * 131072):
+                with self.subTest(length=len(raw)):
+                    report.write_bytes(raw)
+                    log = io.StringIO()
+                    with redirect_stderr(log):
+                        stock_proof.report_producer_failure(child, report)
+                    self.assertEqual(log.getvalue(), "Aether stock AE02 producer failure: status=unknown\n")
 
     def test_scratch_cleanup_cannot_replace_first_failure(self):
         initial = RuntimeError("stock before readiness")
