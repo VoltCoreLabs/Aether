@@ -115,6 +115,20 @@ def read_samples(pid: int):
         return  # Exit or restrictive procfs is normal for an optional counter.
 
 
+def validate_resize_trace(lines: list[str], cycles: int) -> int:
+    """Check the reported geometry sequence from the existing resize example."""
+    # Stdout and stderr share this log; Servo diagnostics are not frame markers.
+    steps = ("320x180 scale=1", "640x360 scale=2", "480x270 scale=1.5")
+    markers = (line for line in lines if line.startswith("cycle=") or line == "shutdown complete")
+    for cycle in range(1, cycles + 1):
+        for step in steps:
+            if next(markers, None) != f"cycle={cycle} {step}":
+                raise ValueError(f"unexpected resize frame in cycle {cycle}")
+    if next(markers, None) != "shutdown complete" or next(markers, None) is not None:
+        raise ValueError("expected one shutdown marker after the last resize frame")
+    return len(steps) * cycles
+
+
 def run(binary: Path, cycles: int, mode: str) -> None:
     env = dict(os.environ, AETHER_GPU="1" if mode == "gpu" else "0")
     usage = EngineUsage()
@@ -146,9 +160,12 @@ def run(binary: Path, cycles: int, mode: str) -> None:
         log.seek(0)
         lines = log.read().splitlines()
 
-    frame_count = sum(line.startswith("cycle=") for line in lines)
-    if proc.returncode != 0 or frame_count != 3 * cycles or "shutdown complete" not in lines:
-        raise RuntimeError(f"{mode}: resize failed (exit {proc.returncode}, frames {frame_count})")
+    if proc.returncode != 0:
+        raise RuntimeError(f"{mode}: resize failed (exit {proc.returncode})")
+    try:
+        frame_count = validate_resize_trace(lines, cycles)
+    except ValueError as error:
+        raise RuntimeError(f"{mode}: {error}") from None
     renderer = next((line for line in lines if line.startswith("Aether GPU renderer: ")), None)
     if mode == "gpu" and not renderer:
         raise RuntimeError("gpu: no hardware renderer was reported; a fallback is not a GPU sample")
