@@ -15,6 +15,8 @@ pub(crate) enum Phase {
     KnownBack,
     KnownForward,
     Unknown,
+    AppearanceOpened,
+    AppearanceRestored,
 }
 
 impl Phase {
@@ -25,6 +27,8 @@ impl Phase {
             Self::KnownBack => "known-back",
             Self::KnownForward => "known-forward",
             Self::Unknown => "unknown",
+            Self::AppearanceOpened => "opened-standard",
+            Self::AppearanceRestored => "escaped-trigger",
         }
     }
 }
@@ -42,6 +46,7 @@ struct Geometry {
 enum CaptureGeometry {
     Toolbar(Geometry),
     Palette([u32; 8]),
+    Appearance([u32; 2]),
 }
 
 pub(crate) struct WindowCapture {
@@ -57,6 +62,10 @@ impl WindowCapture {
 
     pub(crate) fn palette_from_hosted_ci() -> io::Result<Self> {
         Self::from_hosted_directory("AETHER_PALETTE_CAPTURE_DIR")
+    }
+
+    pub(crate) fn appearance_from_hosted_ci() -> io::Result<Self> {
+        Self::from_hosted_directory("AETHER_APPEARANCE_CAPTURE_DIR")
     }
 
     fn from_hosted_directory(variable: &str) -> io::Result<Self> {
@@ -169,6 +178,37 @@ impl WindowCapture {
                 colors.active,
                 colors.surface,
                 colors.text,
+            )
+        })
+    }
+
+    pub(crate) fn appearance_checkpoint(
+        &mut self,
+        phase: Phase,
+        window: &mut Window,
+        toolbar_height: f32,
+        content_top: f32,
+    ) -> io::Result<bool> {
+        let Some((scale, w, h, _)) = viewport(window)? else {
+            return Ok(false);
+        };
+        let px = |value: f32| (value * scale).round() as u32;
+        let (top, bottom) = match phase {
+            Phase::AppearanceOpened => (px(toolbar_height), px(content_top)),
+            Phase::AppearanceRestored => (0, px(toolbar_height)),
+            _ => return Err(io::Error::other("invalid Appearance capture phase")),
+        };
+        if top.checked_add(24).is_none_or(|minimum| minimum > bottom) || bottom > h / 2 {
+            return Err(io::Error::other(
+                "Appearance focus band outside owned chrome",
+            ));
+        }
+        self.receive(phase, window, CaptureGeometry::Appearance([w, h]), || {
+            let accent = Theme::Light.palette(false).accent;
+            format!(
+                "appearance-v1 {} {} {w} {h} {top} {bottom} {accent:06x}\n",
+                std::process::id(),
+                phase.name(),
             )
         })
     }
