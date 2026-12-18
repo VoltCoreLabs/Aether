@@ -919,6 +919,77 @@ def report_windows_unknown_lookup_failure(child, writer, report):
         pass
 
 
+def windows_known_back_log_markers(tail):
+    """Recognize only known-back fixture markers; never report child text."""
+    stage, fatal = "-", "not-observed"
+    for line in tail.split(b"\n")[:-1]:
+        line = line.removesuffix(b"\r")
+        deadline = re.fullmatch(
+            rb"Native palette history probe deadline: "
+            rb"(Startup|AddressFocus|AddressDraft|FirstAbout|"
+            rb"(?:Open|Search|Enter)\(Reported\(Back\)\))",
+            line,
+        )
+        if deadline:
+            stage = deadline[1].decode("ascii")
+        if re.fullmatch(
+            rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at "
+            rb"(?:.{1,384}[/\\])?apps[/\\]desktop[/\\]examples[/\\]"
+            rb"(?:toolbar_smoke[/\\]palette_history\.rs|toolbar_smoke\.rs)"
+            rb":[1-9][0-9]{0,5}:[1-9][0-9]{0,5}:",
+            line,
+        ):
+            fatal = "fixture-panic-marker"
+    return stage, fatal
+
+
+def windows_known_back_log_tail(writer, report):
+    owned = os.fstat(writer.fileno())
+    if not stat.S_ISREG(owned.st_mode) or not owned.st_ino:
+        return None
+
+    def same_direct_path():
+        info = report.lstat()
+        return stat.S_ISREG(info.st_mode) and os.path.samestat(info, owned)
+
+    # Match both the path and the independently opened fd to our actual writer.
+    if not same_direct_path():
+        return None
+    with report.open("rb") as reader:
+        actual = os.fstat(reader.fileno())
+        if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(actual, owned) or not same_direct_path():
+            return None
+        limit = 8192
+        offset = max(0, actual.st_size - limit)
+        reader.seek(offset)
+        tail = reader.read(limit)
+        return tail.partition(b"\n")[2] if offset else tail
+
+
+def report_windows_known_back_ready_failure(child, writer, report):
+    status, stage, fatal, log_state = "-", "-", "not-observed", "unavailable"
+    try:
+        exit_code = child.poll()
+        if type(exit_code) is int:
+            status = str(exit_code)
+    except (OSError, ValueError):
+        pass
+    try:
+        tail = windows_known_back_log_tail(writer, report)
+        if tail is not None:
+            stage, fatal = windows_known_back_log_markers(tail)
+            log_state = "read"
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned Windows palette Known Back ready failure child_exit={status} "
+              f"probe_stage={stage} fatal={fatal} probe_log={log_state}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # The original readiness failure must remain the reported error.
+        pass
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
@@ -949,6 +1020,9 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 except RuntimeError:
                     if linux_palette:
                         report_palette_child_failure(log, profile, phase)
+                    elif (sys.platform == "win32" and wgc is not None
+                          and profile == "palette-known" and phase == "known-back"):
+                        report_windows_known_back_ready_failure(child, log, report)
                     raise
                 receipt = read_receipt(ready, child.pid, phase)
 
