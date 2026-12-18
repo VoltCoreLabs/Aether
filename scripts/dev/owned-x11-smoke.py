@@ -14,6 +14,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import traceback
 
 STAGES = (("start-00", "Aether"), ("about-10", "Aether · О проекте — Aether"))
 MAX_IMAGE = 8 * 1024 * 1024
@@ -720,7 +721,38 @@ def chrome_profile(name):
             palette_receipt, palette_x11_pixels)
 
 
+def report_palette_failure(profile, error):
+    if getattr(error, "_aether_palette_reported", False):
+        return
+    stage = "preflight-or-cleanup"
+    sites = []
+    basename = Path(__file__).name
+    for frame, line in traceback.walk_tb(error.__traceback__):
+        if frame.f_code.co_filename != __file__:
+            continue
+        sites.append(f"{basename}:{line}")
+        if frame.f_code.co_name == "capture_owned_chrome":
+            checkpoint = frame.f_locals.get("stage")
+            if checkpoint in ("prepare", "launch", "known-back", "known-forward", "unknown", "reap", "proof"):
+                stage = checkpoint
+
+    def numeric(key):
+        value = getattr(error, key, None)
+        return str(value) if type(value) is int else "-"
+
+    source = ",".join(sites[-4:]) or "-"
+    try:
+        print(f"Aether: owned palette failure profile={profile} stage={stage} "
+              f"error={type(error).__name__} errno={numeric('errno')} winerror={numeric('winerror')} "
+              f"source={source}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A closed reporting stream cannot replace the original capture fault.
+        return
+    error._aether_palette_reported = True
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
+    stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
     scratch = directory / profile
     scratch.mkdir(mode=0o700)
@@ -735,10 +767,12 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
             raise RuntimeError("owned chrome capture expired within its original deadline")
         return min(maximum, remain)
 
+    stage = "launch"
     with report.open("xb") as log:
         child = sp.Popen([str(smoke), flag], env=env, stdout=log, stderr=sp.STDOUT)
         try:
             for phase, title in stages:
+                stage = phase
                 ready, png, ack = (scratch / (phase + ext) for ext in (".ready", ".png", ".ack"))
                 wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
                            phase, deadline, profile)
@@ -770,10 +804,18 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 with pending.open("xb") as signal:
                     signal.write(b"captured\n")
                 pending.rename(ack)
+            stage = "reap"
             if child.wait(timeout=budget(22)):
                 raise RuntimeError(f"native {profile} input/focus/EOF did not pass after capture")
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            # Record the first fault before the child or temporary-dir cleanup
+            # can replace it with a second exception.
+            if profile in ("palette-known", "palette-unknown"):
+                report_palette_failure(profile, error)
+            raise
         finally:
             stop_owned(child)
+    stage = "proof"
     if report.stat().st_size > 65536:
         raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
@@ -820,7 +862,12 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
         env.pop(name, None)
     evidence, owners, files = {}, {}, []
     for profile in ("palette-known", "palette-unknown") if palette else ("startup",):
-        scratch, phases, owners[profile] = capture_owned_chrome(directory, smoke, wgc, env, profile)
+        try:
+            scratch, phases, owners[profile] = capture_owned_chrome(directory, smoke, wgc, env, profile)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            if palette:
+                report_palette_failure(profile, error)
+            raise
         evidence.update(phases)
         files.extend(scratch / entry["name"] for entry in phases.values())
         if palette:
@@ -945,6 +992,8 @@ if __name__ == "__main__":
                    "startup toolbar" if any(arg.startswith("--startup-toolbar") for arg in sys.argv[1:2]) else
                    "split" if any(arg.startswith("--split-") for arg in sys.argv[1:2]) else
                    "sidebar" if any(arg.startswith("--sidebar-") for arg in sys.argv[1:2]) else "history")
+        if profile == "palette history":
+            report_palette_failure("palette-run", error)
         print(f"Aether: owned {profile} screenshots NOT RUN or not verified ({type(error).__name__})",
               file=sys.stderr)
         if isinstance(error, RuntimeError):
