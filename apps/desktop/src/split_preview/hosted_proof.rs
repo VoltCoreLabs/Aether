@@ -104,6 +104,7 @@ impl Proof {
                         delta: ScrollDelta::Pixels(point(px(0.), px(-420.))),
                         touch_phase: TouchPhase::Moved,
                         modifiers: Modifiers::default(),
+                        source: gpui::ScrollSource::Pointer,
                     }),
                     cx,
                 );

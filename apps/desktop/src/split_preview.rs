@@ -1,7 +1,9 @@
 //! The stock content child for the explicit, fixed 1x local AE02 preview.
 #[cfg(debug_assertions)]
+#[path = "split_preview/hosted_proof.rs"]
 mod hosted_proof;
 #[cfg(debug_assertions)]
+#[path = "split_preview/proof_frame.rs"]
 mod proof_frame;
 #[path = "engine_session/split_launch.rs"]
 mod split_launch;
