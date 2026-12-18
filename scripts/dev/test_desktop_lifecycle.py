@@ -45,17 +45,47 @@ class DesktopLifecycleTest(unittest.TestCase):
                 probe.check_engine_exit(33, 123, timeout=0)
 
     def test_write_once_guards_the_own_process_identity(self):
-        with tempfile.TemporaryDirectory() as directory:
+        pid, ticks = os.getpid(), 781
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(probe, "birth_ticks", return_value=ticks) as birth,
+            patch.object(probe.os, "execv") as execute,
+        ):
             marker = Path(directory) / "engine"
-            with patch.object(probe.os, "execv") as execute:
+
+            def check_record_before_exec(*_):
+                self.assertEqual(probe.read_engine(marker), (pid, ticks))
+
+            execute.side_effect = check_record_before_exec
+            with self.subTest(identity="exact"):
                 self.assertEqual(probe.record_and_exec(marker, "/engine", ["--stream"]), 125)
-                self.assertEqual(probe.read_engine(marker)[0], os.getpid())
+                birth.assert_called_once_with(pid)
                 execute.assert_called_once_with("/engine", ["/engine", "--stream"])
+
+            with self.subTest(identity="already recorded with different ticks"):
+                birth.return_value = ticks + 1
                 with self.assertRaises(FileExistsError):
                     probe.record_and_exec(marker, "/engine", ["--stream"])
-                self.assertEqual(execute.call_count, 1)
-            with self.assertRaises(ValueError):
-                probe.record_and_exec(marker, "/engine", ["--other"])
+                self.assertEqual(probe.read_engine(marker), (pid, ticks))
+                execute.assert_called_once()
+
+            rejected = Path(directory) / "rejected"
+            with self.subTest(identity="missing"):
+                birth.reset_mock()
+                birth.return_value = None
+                with self.assertRaisesRegex(RuntimeError, "Could not record the starting Servo process"):
+                    probe.record_and_exec(rejected, "/engine", ["--stream"])
+                birth.assert_called_once_with(pid)
+                self.assertFalse(rejected.exists())
+                execute.assert_called_once()
+
+            with self.subTest(command="not --stream"):
+                birth.reset_mock()
+                with self.assertRaises(ValueError):
+                    probe.record_and_exec(rejected, "/engine", ["--other"])
+                birth.assert_not_called()
+                self.assertFalse(rejected.exists())
+                execute.assert_called_once()
 
     def test_clean_probe_requires_its_exact_success_marker(self):
         for flag, marker in probe.MODES:
