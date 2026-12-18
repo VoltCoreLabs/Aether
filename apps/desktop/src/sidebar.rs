@@ -19,9 +19,15 @@ pub enum PreviewSide {
 pub struct ConflictingPreviewSides;
 
 impl PreviewSide {
+    /// Plain desktop startup uses the left sidebar. Explicit diagnostic
+    /// arguments keep their old behavior, including side conflicts.
     pub fn from_args(
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     ) -> Result<Option<Self>, ConflictingPreviewSides> {
+        let mut args = args.into_iter().peekable();
+        if args.peek().is_none() {
+            return Ok(Some(Self::Left));
+        }
         let mut preview = None;
         for arg in args {
             let arg = arg.as_ref();
@@ -743,16 +749,25 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_preview_requires_an_unambiguous_opt_in() {
+    fn stock_desktop_without_arguments_selects_the_left_sidebar() {
+        assert_eq!(
+            PreviewSide::from_args(std::iter::empty::<&std::ffi::OsStr>()).unwrap(),
+            Some(PreviewSide::Left)
+        );
+    }
+
+    #[test]
+    fn explicit_sidebar_arguments_keep_their_previous_scope_and_conflict_rules() {
         use PreviewSide::{Left, Right};
         let left = "--left-sidebar-preview";
         let right = "--right-sidebar-preview";
         assert_eq!(PreviewSide::from_args(["--unrelated"]).unwrap(), None);
         assert_eq!(
-            PreviewSide::from_args(std::iter::empty::<&str>()).unwrap(),
+            PreviewSide::from_args(["--history-controls"]).unwrap(),
             None
         );
         assert_eq!(PreviewSide::from_args([left]).unwrap(), Some(Left));
+        assert_eq!(PreviewSide::from_args([right]).unwrap(), Some(Right));
         assert_eq!(PreviewSide::from_args([right, right]).unwrap(), Some(Right));
         for conflicting in [[left, right], [right, left]] {
             assert!(PreviewSide::from_args(conflicting).is_err());

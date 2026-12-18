@@ -1,15 +1,17 @@
+mod ae01_resize;
 mod local_pages;
 mod page_server;
 #[cfg(feature = "split-v2")]
 mod split_stream;
 
+use ae01_resize::{Output, Pixels, ResizePaint};
 use browser_engine::BrowserEngine;
 use engine_servo::Action;
 use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
 use std::{
     io::{self, Write},
     sync::mpsc,
-    time::Duration,
+    time::Instant,
 };
 
 fn main() {
@@ -78,7 +80,7 @@ fn stream() {
         .nth(2)
         .is_some_and(|arg| arg == "--history-availability");
     let mut last_history = None;
-    let mut size = (320, 180);
+    let mut resize = ResizePaint::default();
     'session: loop {
         for _ in 0..64 {
             let control = match poll_control(&control_rx, &mut control_reader) {
@@ -86,6 +88,14 @@ fn stream() {
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'session,
                 Err(mpsc::TryRecvError::Empty) => break,
             };
+            // Coalesce consecutive resize controls, but apply their newest
+            // geometry before any following input/navigation/visibility control.
+            if !matches!(&control, Control::Resize(..))
+                && !resize.configure(|view| engine.resize(view.width, view.height, view.scale()))
+            {
+                eprintln!("AE01 resize: view refused its viewport");
+                break 'session;
+            }
             match control {
                 Control::Pointer(tag, x, y, delta) => {
                     let action = match tag {
@@ -128,17 +138,34 @@ fn stream() {
                         break 'session;
                     }
                 }
-                Control::Hide => engine.hide(),
-                Control::Show => engine.show(),
+                Control::Hide => {
+                    if let Err(error) = resize.set_visible(false, Instant::now()) {
+                        eprintln!("AE01 resize: {error}");
+                        break 'session;
+                    }
+                    engine.hide();
+                }
+                Control::Show => {
+                    if let Err(error) = resize.set_visible(true, Instant::now()) {
+                        eprintln!("AE01 resize: {error}");
+                        break 'session;
+                    }
+                    engine.show();
+                }
                 Control::Resize(width, height, scale) => {
-                    if engine.resize(width, height, scale) {
-                        size = (width, height);
+                    if let Err(error) = resize.request(width, height, scale) {
+                        eprintln!("AE01 resize: {error}");
+                        break 'session;
                     }
                 }
                 Control::Focus(focused) => engine.focus(focused),
             }
         }
 
+        if !resize.configure(|view| engine.resize(view.width, view.height, view.scale())) {
+            eprintln!("AE01 resize: view refused its viewport");
+            break;
+        }
         engine.tick();
         for event in engine.events() {
             if write_event(stream_event_message(&event).as_bytes()).is_err() {
@@ -161,17 +188,52 @@ fn stream() {
                 }
             }
         }
-        if let Some(frame) = engine.take_frame()
-            && write_frame(size.0, size.1, &frame).is_err()
-        {
+        if let Err(error) = stream_frame(&engine, &mut resize) {
+            eprintln!("AE01 frame: {error}");
             break;
         }
-        if !engine.wait(Duration::from_secs(60)) {
-            continue;
-        }
+        engine.wait(resize.wait_for_event(Instant::now()));
     }
+    // Revoke the client callback before tearing down the owned WebView.
+    drop(resize);
     engine.shutdown();
     pages.shutdown().expect("stop local page server");
+}
+
+fn stream_frame(engine: &engine_servo::Engine, resize: &mut ResizePaint) -> io::Result<()> {
+    if let Some(reply) = resize.begin(Instant::now())
+        && !engine.request_ready_screenshot(move |value| {
+            reply.complete(value.map(|image| {
+                let (width, height) = image.dimensions();
+                Pixels {
+                    width,
+                    height,
+                    rgba: image.into_raw(),
+                }
+            }));
+        })
+    {
+        return Err(io::Error::other(
+            "could not request the current resize paint",
+        ));
+    }
+    if resize.can_pump(Instant::now()) {
+        engine.paint_pending_screenshot();
+    }
+    match resize.output(Instant::now()).map_err(io::Error::other)? {
+        Output::Waiting => Ok(()),
+        Output::Painted(Pixels {
+            width,
+            height,
+            rgba,
+        }) => write_frame(width, height, &rgba),
+        Output::Ordinary(view) => {
+            if let Some(frame) = engine.take_frame() {
+                write_frame(view.width, view.height, &frame)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn poll_control(
@@ -286,6 +348,7 @@ mod display_event_tests {
 #[cfg(test)]
 mod control_reader_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn only_a_terminal_control_result_consumes_the_reader() {
