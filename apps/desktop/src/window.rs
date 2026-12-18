@@ -104,6 +104,7 @@ struct StartPage {
     registry: Registry,
     window_id: WindowId,
     closed: bool,
+    restore_offer: Option<retained_tab::RestoreOffer>,
     use_inter: bool,
     theme: Theme,
     engine_host: EngineLaunch,
@@ -548,6 +549,9 @@ impl Render for StartPage {
         let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
             root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
+            })
+            .when(content == ContentSurface::Closed, |root| {
+                root.child(self.closed_tab_action(colors, cx))
             })
             .when_some(
                 (content == ContentSurface::Live)
@@ -1193,6 +1197,7 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = true;
+                self.restore_offer = Some(retained_tab::RestoreOffer::default());
                 self.title_changed = true;
                 self.status = retained_tab::TAB_CLOSED_STATUS.into();
                 self.send(Control::Hide);
@@ -1212,10 +1217,84 @@ impl StartPage {
             retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
         if result.is_ok() {
             self.closed = false;
+            self.restore_offer = None;
             self.title_changed = true;
         }
         retained_tab::restore_status(&mut self.status, result);
         cx.notify();
+    }
+
+    fn can_offer_restore(&self) -> bool {
+        retained_tab::can_offer_restore(
+            &self.browser,
+            self.window_id,
+            self.tab,
+            self.closed,
+            self.input.is_some() && self.registry.for_tab(self.tab).is_some(),
+        )
+    }
+
+    fn closed_tab_action(
+        &self,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let action = self
+            .restore_offer
+            .clone()
+            .zip(self.registry.for_tab(self.tab))
+            .filter(|_| self.can_offer_restore());
+        let unavailable = action.is_none();
+        let epoch = self.registry.engine_epoch();
+        div()
+            .id("closed-tab-action")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(16.))
+            .when_some(action, |panel, (offer, binding)| {
+                let route = StreamRoute { binding, epoch };
+                panel.child(
+                    div()
+                        .id("restore-closed-tab")
+                        .role(gpui::Role::Button)
+                        .aria_label("Восстановить вкладку")
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .rounded(px(12.))
+                        .border_2()
+                        .border_color(gpui::transparent_black())
+                        .px(px(12.))
+                        .py(px(6.))
+                        .bg(rgb(colors.active))
+                        .hover(|style| style.bg(rgb(colors.hover)))
+                        .focus_visible(|style| style.border_color(rgb(colors.accent)))
+                        .on_click(cx.listener(move |page, _, window, cx| {
+                            if !offer.matches(page.restore_offer.as_ref())
+                                || !route.current(&page.registry, page.tab)
+                                || !page.can_offer_restore()
+                                || page.command_palette.is_open()
+                            {
+                                return;
+                            }
+                            page.restore_tab(cx);
+                            if !page.closed {
+                                window.focus(&page.address_focus, cx);
+                            }
+                        }))
+                        .child("Восстановить вкладку"),
+                )
+            })
+            .when(unavailable, |panel| {
+                panel.child(
+                    div()
+                        .text_color(rgb(colors.secondary))
+                        .child("Восстановление недоступно: нет связи с сохранённой вкладкой."),
+                )
+            })
     }
 
     fn content_surface(&self) -> ContentSurface {
@@ -1415,6 +1494,7 @@ impl StartPage {
             registry,
             window_id,
             closed: false,
+            restore_offer: None,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
             engine_host: engine_host.into(),
