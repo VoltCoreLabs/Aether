@@ -979,8 +979,35 @@ impl Host {
         }
     }
 
+    fn navigate(&self, view: View, page: split::BuiltinPage) -> bool {
+        // Like history, this is a toolbar action: it never selects another
+        // view or requires that web content itself has keyboard focus.
+        if self.views().selected() != Some(view.slot)
+            || self
+                .visible_binding(view.slot)
+                .is_none_or(|binding| binding.surface.view != view)
+            || self
+                .resize
+                .as_ref()
+                .is_some_and(|resize| resize.surface.view == view)
+        {
+            return false;
+        }
+        let path = match page {
+            split::BuiltinPage::Start => "/",
+            split::BuiltinPage::About => "/about",
+        };
+        let url = format!("http://127.0.0.1:{}{path}", self.port)
+            .parse()
+            .expect("own loopback port and built-in path");
+        self.views().engine().navigate(url)
+    }
+
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
-        if let Command::Change(request, _) | Command::History(request, ..) = &packet.body {
+        if let Command::Change(request, _)
+        | Command::History(request, ..)
+        | Command::Navigate(request, ..) = &packet.body
+        {
             if self.request.is_some_and(|previous| previous >= *request) {
                 return output.event(msg(self.session, Event::Rejected(*request)));
             }
@@ -1013,6 +1040,13 @@ impl Host {
                         }
                         _ => Event::Rejected(request),
                     }
+                }
+            }
+            Command::Navigate(request, view, page) => {
+                if self.navigate(view, page) {
+                    Event::Applied(request)
+                } else {
+                    Event::Rejected(request)
                 }
             }
             Command::SetFocus(focus) => {
