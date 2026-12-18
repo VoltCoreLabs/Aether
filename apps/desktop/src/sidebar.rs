@@ -3,6 +3,7 @@ use browser_domain::{BrowserState, TabId, WindowId};
 
 pub const DEFAULT_WIDTH: u16 = 256;
 pub const MIN_WIDTH: u16 = 180;
+pub const RAIL_WIDTH: u16 = 56;
 pub const MAX_WIDTH: u16 = 420;
 pub const MIN_PAGE_WIDTH: u16 = 320;
 pub const WIDTH_STEP: u16 = 8;
@@ -66,27 +67,126 @@ pub struct SidebarWidthLayout {
     pub maximum: u16,
 }
 
-/// Expanded width for one window. A temporary layout limit is not a preference.
-#[derive(Clone, Copy)]
-pub struct SidebarWidth(u16);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SidebarPresentation {
+    Expanded(SidebarWidthLayout),
+    Rail { can_expand: bool },
+}
 
-impl Default for SidebarWidth {
-    fn default() -> Self {
-        Self(DEFAULT_WIDTH)
+impl SidebarPresentation {
+    pub fn width(self) -> u16 {
+        match self {
+            Self::Expanded(layout) => layout.current,
+            Self::Rail { .. } => RAIL_WIDTH,
+        }
+    }
+
+    pub fn can_toggle(self) -> bool {
+        !matches!(self, Self::Rail { can_expand: false })
+    }
+
+    pub fn is_rail(self) -> bool {
+        matches!(self, Self::Rail { .. })
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RailKey {
+    Pass,
+    Consume,
+    Toggle,
+}
+
+/// Per-window stock sidebar sizes. Hiding and collapsing never change the
+/// last chosen expanded width.
+#[derive(Clone, Copy)]
+pub struct SidebarWidth {
+    expanded: u16,
+    collapsed: bool,
+    owns_b: bool,
+}
+
+impl Default for SidebarWidth {
+    fn default() -> Self {
+        Self {
+            expanded: DEFAULT_WIDTH,
+            collapsed: false,
+            owns_b: false,
+        }
+    }
+}
+
+fn available_width(window_width: f32, page_inset: f32) -> Option<u16> {
+    if !window_width.is_finite() || !page_inset.is_finite() || page_inset < 0. {
+        return None;
+    }
+    Some((window_width - f32::from(MIN_PAGE_WIDTH) - 2. * page_inset).floor() as u16)
+}
+
 impl SidebarWidth {
+    pub fn presentation(self, window_width: f32, page_inset: f32) -> Option<SidebarPresentation> {
+        let available = available_width(window_width, page_inset)?;
+        if self.collapsed {
+            (available >= RAIL_WIDTH).then_some(SidebarPresentation::Rail {
+                can_expand: available >= MIN_WIDTH,
+            })
+        } else {
+            self.layout(window_width, page_inset)
+                .map(SidebarPresentation::Expanded)
+        }
+    }
+
     pub fn layout(self, window_width: f32, page_inset: f32) -> Option<SidebarWidthLayout> {
-        if !window_width.is_finite() || !page_inset.is_finite() || page_inset < 0. {
+        if self.collapsed {
             return None;
         }
-        let available = (window_width - f32::from(MIN_PAGE_WIDTH) - 2. * page_inset).floor() as u16;
-        let maximum = available.min(MAX_WIDTH);
+        let maximum = available_width(window_width, page_inset)?.min(MAX_WIDTH);
         (maximum >= MIN_WIDTH).then_some(SidebarWidthLayout {
-            current: self.0.min(maximum),
+            current: self.expanded.min(maximum),
             maximum,
         })
+    }
+
+    pub fn toggle(&mut self, window_width: f32, page_inset: f32) -> bool {
+        if !self
+            .presentation(window_width, page_inset)
+            .is_some_and(SidebarPresentation::can_toggle)
+        {
+            return false;
+        }
+        self.collapsed = !self.collapsed;
+        true
+    }
+
+    /// Retire a lost release only on the next fresh B press. A held B and
+    /// its release belong to the accepted chord even if Control is released.
+    pub fn rail_key_down(
+        &mut self,
+        is_b: bool,
+        exact_ctrl: bool,
+        held: bool,
+        available: bool,
+    ) -> RailKey {
+        if !is_b {
+            return RailKey::Pass;
+        }
+        if held {
+            return if self.owns_b {
+                RailKey::Consume
+            } else {
+                RailKey::Pass
+            };
+        }
+        self.owns_b = exact_ctrl && available;
+        if self.owns_b {
+            RailKey::Toggle
+        } else {
+            RailKey::Pass
+        }
+    }
+
+    pub fn rail_key_up(&mut self, is_b: bool) -> bool {
+        is_b && std::mem::take(&mut self.owns_b)
     }
 
     /// `None` means there is no grip. At a boundary the key can still be
@@ -112,8 +212,126 @@ impl SidebarWidth {
         if next == current {
             return Some(false);
         }
-        self.0 = next;
+        self.expanded = next;
         Some(true)
+    }
+}
+
+/// A left-button gesture owned by the stock grip, not by WebContent.
+#[derive(Default)]
+pub struct SidebarGrab(GrabState);
+
+#[derive(Default)]
+enum GrabState {
+    #[default]
+    Idle,
+    Resizing {
+        side: PreviewSide,
+        x: f32,
+        start: u16,
+        width: f32,
+        inset: f32,
+    },
+    // Resize became invalid; keep the press out of WebContent until button-up.
+    Cancelled,
+    // A move reported no buttons. Let hover/scroll resume, but still absorb
+    // a late release until a genuinely new left press supersedes this one.
+    ReleasedOutside,
+}
+
+impl SidebarGrab {
+    pub fn begin(
+        &mut self,
+        size: SidebarWidth,
+        side: PreviewSide,
+        x: f32,
+        width: f32,
+        inset: f32,
+    ) -> bool {
+        let Some(layout) = size.layout(width, inset).filter(|_| x.is_finite()) else {
+            return false;
+        };
+        self.0 = GrabState::Resizing {
+            side,
+            x,
+            start: layout.current,
+            width,
+            inset,
+        };
+        true
+    }
+
+    pub fn move_to(
+        &mut self,
+        size: &mut SidebarWidth,
+        side: PreviewSide,
+        x: f32,
+        width: f32,
+        inset: f32,
+    ) -> bool {
+        let GrabState::Resizing {
+            side: captured_side,
+            x: captured_x,
+            start,
+            width: captured_width,
+            inset: captured_inset,
+        } = self.0
+        else {
+            return false;
+        };
+        if side != captured_side
+            || width != captured_width
+            || inset != captured_inset
+            || !x.is_finite()
+        {
+            return self.cancel_motion();
+        }
+        let Some(layout) = size.layout(width, inset) else {
+            return self.cancel_motion();
+        };
+        let dx = f64::from(x) - f64::from(captured_x);
+        let delta = match side {
+            PreviewSide::Left => dx,
+            PreviewSide::Right => -dx,
+        };
+        let next = (f64::from(start) + delta)
+            .round()
+            .clamp(f64::from(MIN_WIDTH), f64::from(layout.maximum)) as u16;
+        if next == layout.current {
+            return false;
+        }
+        size.expanded = next;
+        true
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.0, GrabState::Resizing { .. })
+    }
+
+    pub fn blocks_pointer(&self) -> bool {
+        self.is_resizing() || matches!(self.0, GrabState::Cancelled)
+    }
+
+    pub fn cancel_motion(&mut self) -> bool {
+        if self.is_resizing() {
+            self.0 = GrabState::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn observe_no_buttons(&mut self) -> bool {
+        if self.blocks_pointer() {
+            self.0 = GrabState::ReleasedOutside;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish(&mut self) -> bool {
+        !matches!(std::mem::take(&mut self.0), GrabState::Idle)
     }
 }
 
@@ -147,15 +365,17 @@ pub fn confirmed_tab_title(title: &str) -> String {
 }
 
 #[cfg(feature = "native-ui")]
-pub use native::{TabRowStyle, column, tab_row};
+pub use native::{TabRowStyle, column, rail_tab_mark, rail_toggle, tab_row};
 
 #[cfg(feature = "native-ui")]
 mod native {
+    use super::SidebarPresentation;
     use crate::theme::Palette;
     use gpui::{
         Context, Div, ElementId, Render, Role, SharedString, Stateful, Window, div, prelude::*, px,
         rgb, svg,
     };
+    use unicode_segmentation::UnicodeSegmentation;
 
     pub struct TabRowStyle {
         pub selected: bool,
@@ -180,6 +400,60 @@ mod native {
                 .border_color(rgb(self.1.border))
                 .child(self.0.clone())
         }
+    }
+
+    pub fn rail_tab_mark(title: &str) -> String {
+        // This is the confirmed title's initial, not a fabricated site icon.
+        title.graphemes(true).next().unwrap_or_default().to_owned()
+    }
+
+    pub fn rail_toggle(presentation: SidebarPresentation, colors: Palette) -> Stateful<Div> {
+        let rail = presentation.is_rail();
+        let enabled = presentation.can_toggle();
+        let hint = match (rail, enabled, cfg!(any(windows, target_os = "linux"))) {
+            (_, false, _) => "Недостаточно места для раскрытия панели",
+            (true, true, true) => "Развернуть панель (Ctrl+B)",
+            (false, true, true) => "Свернуть панель (Ctrl+B)",
+            (true, true, false) => "Развернуть панель",
+            (false, true, false) => "Свернуть панель",
+        };
+        div()
+            .id("stock-sidebar-rail-toggle")
+            .aria_label(hint)
+            .flex()
+            .flex_none()
+            .size(px(32.))
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .when(!enabled, |button| {
+                button.role(Role::Image).cursor_not_allowed()
+            })
+            .when(enabled, |button| {
+                button
+                    .role(Role::Button)
+                    .aria_expanded(!rail)
+                    .when(cfg!(any(windows, target_os = "linux")), |button| {
+                        button.aria_keyshortcuts("Control+B")
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(colors.hover)))
+                    .active(|style| style.bg(rgb(colors.active)))
+                    .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            })
+            .tooltip(move |_, cx| cx.new(|_| TitleHint(hint.into(), colors)).into())
+            .child(
+                svg()
+                    .data(include_bytes!("../../../assets/icons/sidebar-simple.svg").as_slice())
+                    .size(px(18.))
+                    .text_color(rgb(if enabled {
+                        colors.text
+                    } else {
+                        colors.secondary
+                    })),
+            )
     }
 
     pub fn column(width: u16, colors: Palette) -> Div {
@@ -258,6 +532,148 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_rail_keeps_a_real_column_and_restores_the_expanded_width() {
+        let mut width = SidebarWidth::default();
+        assert_eq!(width.presentation(960., 8.).unwrap().width(), DEFAULT_WIDTH);
+        assert_eq!(
+            width.step(PreviewSide::Left, ResizeArrow::Right, 960., 8.),
+            Some(true)
+        );
+        assert!(width.toggle(960., 8.));
+        assert_eq!(
+            width.presentation(960., 8.),
+            Some(SidebarPresentation::Rail { can_expand: true })
+        );
+        assert_eq!(width.presentation(392., 8.).unwrap().width(), RAIL_WIDTH);
+        assert_eq!(width.presentation(391., 8.), None);
+        assert_eq!(width.presentation(f32::NAN, 8.), None);
+        assert_eq!(
+            width.presentation(515., 8.),
+            Some(SidebarPresentation::Rail { can_expand: false })
+        );
+        assert!(!width.toggle(515., 8.));
+        assert_eq!(
+            width.step(PreviewSide::Right, ResizeArrow::Left, 960., 8.),
+            None
+        );
+        assert!(width.toggle(516., 8.));
+        assert_eq!(width.presentation(516., 8.).unwrap().width(), MIN_WIDTH);
+        assert_eq!(width.presentation(515., 8.), None);
+        assert_eq!(
+            width.presentation(960., 8.).unwrap().width(),
+            DEFAULT_WIDTH + WIDTH_STEP
+        );
+    }
+
+    #[test]
+    fn ctrl_b_owns_only_its_accepted_press_repeat_and_release() {
+        let mut width = SidebarWidth::default();
+        for (b, ctrl, available) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                width.rail_key_down(b, ctrl, false, available),
+                RailKey::Pass
+            );
+            assert!(!width.rail_key_up(b));
+        }
+        assert_eq!(width.rail_key_down(true, true, true, true), RailKey::Pass);
+        assert_eq!(
+            width.rail_key_down(true, true, false, true),
+            RailKey::Toggle
+        );
+        assert_eq!(
+            width.rail_key_down(true, false, true, false),
+            RailKey::Consume
+        );
+        assert!(!width.rail_key_up(false));
+        assert!(width.rail_key_up(true));
+        assert!(!width.rail_key_up(true));
+
+        let mut grab = SidebarGrab::default();
+        assert!(grab.begin(width, PreviewSide::Left, 250., 960., 8.));
+        assert_eq!(
+            width.rail_key_down(true, true, false, !grab.blocks_pointer()),
+            RailKey::Pass
+        );
+        assert!(grab.is_resizing());
+        assert!(!width.rail_key_up(true));
+        assert!(grab.finish());
+        assert_eq!(
+            width.rail_key_down(true, true, false, true),
+            RailKey::Toggle
+        );
+        // A fresh unmodified B must not inherit an older lost release.
+        assert_eq!(width.rail_key_down(true, false, false, true), RailKey::Pass);
+        assert!(!width.rail_key_up(true));
+    }
+
+    #[test]
+    fn pointer_resize_tracks_the_grab_offset_and_mirrors_both_sides() {
+        for (side, direction) in [(PreviewSide::Left, 1.), (PreviewSide::Right, -1.)] {
+            let mut width = SidebarWidth::default();
+            let mut grab = SidebarGrab::default();
+            assert!(!grab.blocks_pointer());
+            assert!(!grab.move_to(&mut width, side, 240., 900., 8.));
+            assert!(grab.begin(width, side, 300., 900., 8.));
+            assert!(!grab.move_to(&mut width, side, 300., 900., 8.));
+            assert!(grab.move_to(&mut width, side, 300. + direction * 35., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, 291);
+            assert!(grab.move_to(&mut width, side, 300. + direction * 1000., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, MAX_WIDTH);
+            assert!(grab.move_to(&mut width, side, 300. - direction * 1000., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, MIN_WIDTH);
+            assert!(grab.finish());
+            assert!(!grab.finish());
+            assert!(!grab.move_to(&mut width, side, 300., 900., 8.));
+        }
+    }
+
+    #[test]
+    fn drag_at_a_temporary_limit_keeps_the_wide_preference_and_page_budget() {
+        let side = PreviewSide::Left;
+        let mut width = SidebarWidth {
+            expanded: MAX_WIDTH,
+            ..SidebarWidth::default()
+        };
+        let mut grab = SidebarGrab::default();
+        assert!(!grab.begin(width, side, 200., 500., 8.));
+        assert!(!grab.begin(width, side, f32::NAN, 560., 8.));
+        assert!(grab.begin(width, side, 200., 560., 8.));
+        assert!(!grab.move_to(&mut width, side, 245., 560., 8.));
+        let narrow = width.layout(560., 8.).unwrap().current;
+        assert_eq!(560 - narrow - 16, MIN_PAGE_WIDTH);
+        assert_eq!(width.layout(900., 8.).unwrap().current, MAX_WIDTH);
+        assert!(grab.move_to(&mut width, side, 192., 560., 8.));
+        assert_eq!(width.layout(900., 8.).unwrap().current, narrow - 8);
+    }
+
+    #[test]
+    fn a_stale_drag_never_restarts_and_a_late_release_stays_owned() {
+        let side = PreviewSide::Right;
+        let mut width = SidebarWidth::default();
+        let mut grab = SidebarGrab::default();
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, side, 620., 850., 8.));
+        assert!(!grab.is_resizing() && grab.blocks_pointer());
+        assert!(!grab.move_to(&mut width, side, 620., 900., 8.));
+        assert_eq!(width.layout(900., 8.).unwrap().current, DEFAULT_WIDTH);
+        assert!(grab.observe_no_buttons());
+        assert!(!grab.blocks_pointer());
+        assert!(grab.finish());
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, PreviewSide::Left, 620., 900., 8.));
+        assert!(!grab.is_resizing());
+        assert!(grab.finish());
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, side, f32::NAN, 900., 8.));
+        assert!(grab.blocks_pointer());
+        assert_eq!(width.layout(900., 8.).unwrap().current, DEFAULT_WIDTH);
+    }
     use browser_domain::{BrowserCommand, ProfileId, WorkspaceId};
 
     fn single_window() -> (BrowserState, WindowId, TabId) {

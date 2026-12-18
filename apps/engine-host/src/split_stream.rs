@@ -881,6 +881,29 @@ impl Host {
                     Ok(!split)
                 }
             }
+            Change::Reload(view) => {
+                // Reload targets the selection, not an arbitrary view or the
+                // web keyboard focus. Keep the current history entry.
+                if self.views().selected() != Some(view.slot)
+                    || self
+                        .visible_binding(view.slot)
+                        .is_none_or(|binding| binding.surface.view != view)
+                {
+                    return Ok(false);
+                }
+                self.views().engine().reload();
+                Ok(true)
+            }
+            Change::PageZoom(target, percent) => {
+                // Like reload, this is a selected-tab toolbar action. The exact
+                // visible size generation must still match, without web focus.
+                let slot = target.view.slot;
+                Ok(self.views().selected() == Some(slot)
+                    && self
+                        .visible_binding(slot)
+                        .is_some_and(|binding| binding.surface == target)
+                    && self.views().engine().set_page_zoom(percent))
+            }
             // Applied means the resize was requested, not that it painted.
             Change::Resize(previous, viewport) => self.resize(previous, viewport),
             Change::Close(_) | Change::Select(_) => Ok(false),
@@ -979,8 +1002,36 @@ impl Host {
         }
     }
 
+    fn navigate(&self, view: View, page: split::BuiltinPage) -> bool {
+        // Like history, this is a toolbar action: it never selects another
+        // view or requires that web content itself has keyboard focus.
+        if self.views().selected() != Some(view.slot)
+            || self
+                .visible_binding(view.slot)
+                .is_none_or(|binding| binding.surface.view != view)
+            || self
+                .resize
+                .as_ref()
+                .is_some_and(|resize| resize.surface.view == view)
+        {
+            return false;
+        }
+        let path = match page {
+            split::BuiltinPage::Start => "/",
+            split::BuiltinPage::About => "/about",
+        };
+        let url = format!("http://127.0.0.1:{}{path}", self.port)
+            .parse()
+            .expect("own loopback port and built-in path");
+        self.views().engine().navigate(url)
+    }
+
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
-        if let Command::Change(request, _) | Command::History(request, ..) = &packet.body {
+        if let Command::Change(request, _)
+        | Command::History(request, ..)
+        | Command::Navigate(request, ..)
+        | Command::QueryHistory(request, _) = &packet.body
+        {
             if self.request.is_some_and(|previous| previous >= *request) {
                 return output.event(msg(self.session, Event::Rejected(*request)));
             }
@@ -1013,6 +1064,33 @@ impl Host {
                         }
                         _ => Event::Rejected(request),
                     }
+                }
+            }
+            Command::Navigate(request, view, page) => {
+                if self.navigate(view, page) {
+                    Event::Applied(request)
+                } else {
+                    Event::Rejected(request)
+                }
+            }
+            Command::QueryHistory(request, target) => {
+                let slot = target.view.slot;
+                if self.resize.is_some()
+                    || self.views().selected() != Some(slot)
+                    || self
+                        .visible_binding(slot)
+                        .is_none_or(|binding| binding.surface != target)
+                {
+                    Event::Rejected(request)
+                } else {
+                    let availability = self.views().engine().history_availability().map_or(
+                        split::HistoryAvailability::Unknown,
+                        |history| split::HistoryAvailability::Known {
+                            back: history.back,
+                            forward: history.forward,
+                        },
+                    );
+                    Event::Page(PageEvent::history(request, target, availability))
                 }
             }
             Command::SetFocus(focus) => {

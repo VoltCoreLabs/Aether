@@ -719,6 +719,14 @@ jobs:
             ${{ runner.temp }}/aether-owned-sidebar-width/right-resized.png
             ${{ runner.temp }}/aether-owned-sidebar-width/left-resized.ready
             ${{ runner.temp }}/aether-owned-sidebar-width/right-resized.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-dragged.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-dragged.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-dragged.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-dragged.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-rail.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-rail.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-rail.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-rail.ready
             ${{ runner.temp }}/aether-owned-sidebar-width/evidence.json
           retention-days: 7
           if-no-files-found: error

@@ -1,10 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
+use profile_storage_id::ProfileStorageId;
 mod sidebar_tabs;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroU128},
 };
 
 macro_rules! id_type {
@@ -50,6 +51,9 @@ pub struct Profile {
     // State clones retain the opening of profiles already present.
     opening: std::sync::Arc<()>,
     workspace_ids: Vec<WorkspaceId>,
+    // A runtime ownership claim, not a replacement for ProfileBindings.
+    workspace_catalog_owner: Option<ProfileStorageId>,
+    essentials: Vec<essentials::Essential>,
     name: String,
 }
 
@@ -77,6 +81,7 @@ pub struct Workspace {
     id: WorkspaceId,
     profile_id: ProfileId,
     name: String,
+    issued_anchor: Option<(ProfileStorageId, NonZeroU128)>,
 }
 
 impl Workspace {
@@ -368,6 +373,15 @@ pub enum BrowserEvent {
         id: ProfileId,
         name: String,
     },
+    EssentialAdded {
+        profile_id: ProfileId,
+        id: essentials::EssentialId,
+        page: essentials::BuiltinPage,
+    },
+    EssentialRemoved {
+        profile_id: ProfileId,
+        id: essentials::EssentialId,
+    },
     EmptyWorkspaceRemoved {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
@@ -376,6 +390,13 @@ pub enum BrowserEvent {
         id: WorkspaceId,
         profile_id: ProfileId,
         name: String,
+    },
+    /// For trusted model replay; this event is not a live profile binding.
+    CatalogWorkspaceCreated {
+        id: WorkspaceId,
+        profile_id: ProfileId,
+        name: String,
+        issued_anchor: (ProfileStorageId, NonZeroU128),
     },
     WorkspaceRenamed {
         id: WorkspaceId,
@@ -497,6 +518,13 @@ pub enum BrowserEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrowserError {
     DuplicateProfileId,
+    /// The token does not refer to this runtime's live profile opening.
+    StaleEssentialAccess,
+    EssentialAlreadyPresent,
+    EssentialNotFound,
+    /// A replayed pin does not have the next unused ID.
+    UnexpectedEssentialId,
+    EssentialIdExhausted,
     DuplicateWorkspaceId,
     DuplicateWindowId,
     DuplicateTabId,
@@ -511,6 +539,10 @@ pub enum BrowserError {
     WorkspaceNotFound,
     WorkspaceProfileMismatch,
     WorkspaceNotEmpty,
+    WorkspaceBindingUnverified,
+    WorkspaceStorageMismatch,
+    WorkspaceAnchorInUse,
+    WorkspaceAnchorRetired,
     WindowNotFound,
     TabNotFound,
     TabNotInWindow,
@@ -527,6 +559,7 @@ pub enum BrowserError {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
+    highest_essential_id: Option<essentials::EssentialId>,
     folders: HashMap<FolderId, folders::Folder>,
     // Keep only IDs so replay or an old snapshot cannot target a replacement folder.
     retired_folders: HashSet<FolderId>,
@@ -536,6 +569,8 @@ pub struct BrowserState {
     // A replayed event or old layout must not target a replacement workspace
     // under an ID that was removed in this runtime.
     retired_workspaces: HashSet<WorkspaceId>,
+    // Retain only the durable owner/key, never workspace names or content.
+    retired_workspace_anchors: HashSet<(ProfileStorageId, NonZeroU128)>,
     windows: HashMap<WindowId, BrowserWindow>,
     // Host callbacks carry only WindowId. Retire closed IDs, but allow
     // previously unseen IDs in any order during session restoration.
@@ -610,7 +645,13 @@ impl BrowserState {
             .get_mut(&profile_id)
             .ok_or(BrowserError::ProfileNotFound)?;
         profile.workspace_ids.remove(position);
-        self.workspaces.remove(&workspace_id);
+        if let Some(anchor) = self
+            .workspaces
+            .remove(&workspace_id)
+            .and_then(|workspace| workspace.issued_anchor)
+        {
+            self.retired_workspace_anchors.insert(anchor);
+        }
         self.retired_workspaces.insert(workspace_id);
         Ok(())
     }
@@ -633,6 +674,8 @@ impl BrowserState {
                 opening: std::sync::Arc::new(()),
                 name,
                 workspace_ids: Vec::new(),
+                workspace_catalog_owner: None,
+                essentials: Vec::new(),
             },
         );
         Ok(())
@@ -864,6 +907,14 @@ impl BrowserState {
             BrowserEvent::PrivateProfileCreated { id, name } => {
                 self.create_profile(id, name, ProfileMode::Private)?
             }
+            BrowserEvent::EssentialAdded {
+                profile_id,
+                id,
+                page,
+            } => self.apply_essential_added(profile_id, id, page)?,
+            BrowserEvent::EssentialRemoved { profile_id, id } => {
+                self.apply_essential_removed(profile_id, id)?;
+            }
             BrowserEvent::EmptyWorkspaceRemoved {
                 profile_id,
                 workspace_id,
@@ -873,23 +924,15 @@ impl BrowserState {
                 profile_id,
                 name,
             } => {
-                if self.workspaces.contains_key(&id) || self.retired_workspaces.contains(&id) {
-                    return Err(BrowserError::DuplicateWorkspaceId);
-                }
-                let profile = self
-                    .profiles
-                    .get_mut(&profile_id)
-                    .ok_or(BrowserError::ProfileNotFound)?;
-                let name = normalized_name(name)?;
-                profile.workspace_ids.push(id);
-                self.workspaces.insert(
-                    id,
-                    Workspace {
-                        id,
-                        profile_id,
-                        name,
-                    },
-                );
+                self.apply_workspace_created(id, profile_id, name, None)?;
+            }
+            BrowserEvent::CatalogWorkspaceCreated {
+                id,
+                profile_id,
+                name,
+                issued_anchor,
+            } => {
+                self.apply_workspace_created(id, profile_id, name, Some(issued_anchor))?;
             }
             BrowserEvent::WorkspaceRenamed {
                 id,
@@ -1266,6 +1309,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod bookmark_folders;
+pub mod essentials;
 pub mod folders;
 pub mod history;
 pub mod presentation;
@@ -1277,3 +1321,4 @@ pub mod split;
 pub mod tab_cycle;
 pub mod tab_search;
 pub mod tab_selection;
+mod workspace_identity;

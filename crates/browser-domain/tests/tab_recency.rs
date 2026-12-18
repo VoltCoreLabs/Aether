@@ -194,3 +194,67 @@ fn cycling_requires_a_focused_window_and_a_distinct_live_choice() {
         assert_eq!(cycle.finish(&live), None);
     }
 }
+
+#[test]
+fn cycling_rejects_a_reopened_choice_even_when_tab_ids_and_recency_match() {
+    let (mut state, window_id, _) = setup();
+    let [a, b] = [1, 2].map(|n| TabId::new(n).unwrap());
+    for command in [
+        OpenTab { id: a, window_id },
+        OpenTab { id: b, window_id },
+        ActivateTab {
+            window_id,
+            tab_id: a,
+        },
+        ReportWindowFocus {
+            window_id,
+            focused: true,
+        },
+    ] {
+        state.dispatch(command).unwrap();
+    }
+
+    let mut ordinary = TabCycle::start(&state).unwrap();
+    assert_eq!(ordinary.forward(), b);
+    assert_eq!(
+        ordinary.finish(&state.clone()),
+        Some(ActivateTab {
+            window_id,
+            tab_id: b
+        })
+    );
+    let before = state.clone();
+    let mut stale = TabCycle::start(&state).unwrap();
+    assert_eq!(stale.forward(), b);
+
+    for command in [
+        CloseTab {
+            window_id,
+            tab_id: b,
+        },
+        RestoreClosedTab {
+            window_id,
+            tab_id: b,
+        },
+        ActivateTab {
+            window_id,
+            tab_id: a,
+        },
+    ] {
+        state.dispatch(command).unwrap();
+    }
+    // The replayable state and numeric MRU agree, but B has a new opening.
+    assert_eq!(state, before);
+    assert_eq!(stale.finish(&state), None);
+    assert_eq!(state, before);
+
+    let mut fresh = TabCycle::start(&state).unwrap();
+    assert_eq!(fresh.forward(), b);
+    assert_eq!(
+        fresh.finish(&state),
+        Some(ActivateTab {
+            window_id,
+            tab_id: b
+        })
+    );
+}

@@ -180,3 +180,61 @@ fn actual_ae02_reselection_returns_current_pixels_in_the_first_frame() {
         pipe.close();
     });
 }
+
+#[test]
+fn actual_ae02_closing_the_selected_view_reveals_its_peers_current_first_frame() {
+    run_host(&["--stream", "--split-v2"], |input, output| {
+        let mut pipe = Pipe::open(input, output);
+        let a = surface(Slot::A);
+        let b = surface(Slot::B);
+        let request = |n| RequestId::new(n).unwrap();
+        let [initial_a, initial_b] = open_visible_pair(&mut pipe, painted, false);
+        let b_frame = initial_b.unwrap();
+
+        let extent = Extent::new(640, 90).unwrap();
+        let viewport = Viewport::new(extent, 1.).unwrap();
+        pipe.send(Command::Change(request(4), Change::Resize(a, viewport)));
+        pipe.expect_event_with_credits_held(Event::Applied(request(4)));
+        pipe.ack(initial_a.unwrap());
+        let published_a = next_frame(&mut pipe);
+        let published_key = published_a.key();
+        assert_eq!(published_key.tag.surface.view, a.view);
+        assert_eq!(
+            published_key.tag.surface.size,
+            SizeGeneration::new(2).unwrap()
+        );
+        assert_eq!(published_a.extent(), extent);
+        assert!(
+            reflowed_card(&published_a),
+            "the initial resize must reflow A"
+        );
+
+        // Closing the selected B, not Select(A) or SetSplit(true), reveals A.
+        // Leave both old leases held until the close has been applied.
+        for (number, change) in [
+            (5, Change::Select(b.view)),
+            (6, Change::SetSplit(false)),
+            (7, Change::Close(b.view)),
+        ] {
+            pipe.send(Command::Change(request(number), change));
+            pipe.expect_event_with_credits_held(Event::Applied(request(number)));
+        }
+
+        pipe.ack(published_a);
+        let first = next_frame(&mut pipe);
+        let first_key = first.key();
+        assert_eq!(first_key.tag.surface, published_key.tag.surface);
+        assert!(first_key.tag.sequence > published_key.tag.sequence);
+        assert_eq!(first.extent(), extent);
+        assert!(
+            reflowed_card(&first),
+            "first wire frame after closing selected B lacks A's CSS edge: sequence={}->{} class={}",
+            published_key.tag.sequence.get(),
+            first_key.tag.sequence.get(),
+            failed_peer_pixel_class(first.rgba(), extent),
+        );
+        pipe.ack(first);
+        pipe.ack(b_frame);
+        pipe.close();
+    });
+}

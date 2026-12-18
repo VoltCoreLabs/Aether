@@ -1,18 +1,32 @@
 //! Navigation controls for the native GPUI window.
 
-use super::{Binding, HistoryAvailability, StartPage, density::ToolbarMetrics};
+use super::{
+    Binding, HistoryAvailability, StartPage, StreamRoute, density::ToolbarMetrics,
+    retained_tab::RestoreOffer,
+};
 use aether::theme::Palette;
 use gpui::{App, Context, Render, Role, Window, div, prelude::*, px, rgb, svg};
 use render_bridge::control::Control;
 use std::time::Duration;
 
 #[path = "motion.rs"]
-mod motion;
+pub(super) mod motion;
 #[path = "toolbar_navigation.rs"]
 mod navigation;
 
 pub(super) use navigation::Action;
 use navigation::NavigationState;
+
+pub(super) struct RestoreContext {
+    pub(super) occurrence: RestoreOffer,
+    pub(super) route: StreamRoute,
+}
+
+// Installed only by the owned toolbar example. This passively observes an
+// activation after the existing Restore action has successfully run.
+type RestoreIconCallback = dyn Fn(&gpui::ClickEvent, &Window, &App);
+pub(super) struct RestoreIconProbe(pub(super) std::rc::Rc<RestoreIconCallback>);
+impl gpui::Global for RestoreIconProbe {}
 
 #[derive(Clone, Copy)]
 pub(super) struct ShortcutContext {
@@ -146,7 +160,23 @@ impl Action {
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> gpui::Stateful<gpui::Div> {
-        if let Some(hint) = self.disabled_hint(context) {
+        self.button_with_restore(context, metrics, colors, None, cx)
+    }
+
+    pub(super) fn button_with_restore(
+        self,
+        context: ShortcutContext,
+        metrics: ToolbarMetrics,
+        colors: Palette,
+        restore: Option<RestoreContext>,
+        cx: &mut Context<StartPage>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let missing_restore = matches!(self, Self::Restore) && restore.is_none();
+        if let Some(hint) = if missing_restore {
+            Some("Восстановление недоступно: нет связи с сохранённой вкладкой")
+        } else {
+            self.disabled_hint(context)
+        } {
             // Keep the toolbar layout stable without exposing a focusable action.
             return self
                 .icon(colors.secondary, metrics)
@@ -194,7 +224,7 @@ impl Action {
             .active(|style| style.bg(rgb(colors.active)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .tooltip(move |_, cx| cx.new(|_| Hint(self.label(), colors)).into())
-            .on_click(cx.listener(move |page, _, window, cx| {
+            .on_click(cx.listener(move |page, event, window, cx| {
                 let current = ShortcutContext::for_page(page, window);
                 // Old toolbar elements must not dispatch into a new binding, even if it is ready.
                 if !self.permits_click(
@@ -216,8 +246,20 @@ impl Action {
                         }
                     }
                     Self::Restore => {
+                        if !restore.as_ref().is_some_and(|offer| {
+                            offer.occurrence.permits(
+                                page.restore_offer.as_ref(),
+                                page.can_offer_restore() && !page.command_palette.is_open(),
+                                offer.route.current(&page.registry, page.tab),
+                            )
+                        }) {
+                            return;
+                        }
                         page.restore_tab(cx);
                         if !page.closed && page.frame.is_some() {
+                            if let Some(probe) = cx.try_global::<RestoreIconProbe>() {
+                                (probe.0)(event, window, cx);
+                            }
                             window.focus(&page.focus, cx);
                         }
                     }

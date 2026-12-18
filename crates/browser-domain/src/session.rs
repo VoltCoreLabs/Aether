@@ -13,11 +13,14 @@ use std::{
 };
 
 mod bound;
+pub mod codec;
 mod folder_layout;
+mod v1_restore;
 
 use folder_layout::WorkspaceFolders;
 
 pub use bound::{BoundLayoutError, BoundProfileLayout};
+pub use v1_restore::SessionV1RestoreError;
 
 /// One in-process preparation for a particular tab opening and engine.
 /// Keep it with the asynchronous work. Drop it to abandon that preparation.

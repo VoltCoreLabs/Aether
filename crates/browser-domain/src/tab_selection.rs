@@ -9,9 +9,26 @@ pub struct TabRangeSelection {
     tabs: Vec<SelectedTab>,
 }
 
-struct SelectedTab {
-    id: TabId,
+/// Model-only identity of one opening; never holds a view or transport handle.
+pub(super) struct SelectedTab {
+    pub(super) id: TabId,
     opening: Arc<()>,
+}
+
+impl SelectedTab {
+    pub(super) fn capture(state: &BrowserState, window_id: WindowId, id: TabId) -> Option<Self> {
+        let tab = state.tab(id).filter(|tab| tab.window_id() == window_id)?;
+        Some(Self {
+            id,
+            opening: Arc::clone(&tab.opening),
+        })
+    }
+
+    pub(super) fn matches(&self, state: &BrowserState, window_id: WindowId) -> bool {
+        state.tab(self.id).is_some_and(|live| {
+            live.window_id() == window_id && Arc::ptr_eq(&self.opening, &live.opening)
+        })
+    }
 }
 
 impl BrowserState {
@@ -26,13 +43,7 @@ impl BrowserState {
         let range = self.window(window_id)?.tab_range(anchor, target)?;
         let tabs = range
             .iter()
-            .map(|&id| {
-                let tab = self.tab(id).filter(|tab| tab.window_id() == window_id)?;
-                Some(SelectedTab {
-                    id,
-                    opening: Arc::clone(&tab.opening),
-                })
-            })
+            .map(|&id| SelectedTab::capture(self, window_id, id))
             .collect::<Option<_>>()?;
         Some(TabRangeSelection { window_id, tabs })
     }
@@ -83,11 +94,10 @@ impl TabRangeSelection {
         window_id: WindowId,
     ) -> Result<Vec<TabId>, BrowserError> {
         if self.window_id != window_id
-            || self.tabs.iter().any(|saved| {
-                !state.tab(saved.id).is_some_and(|live| {
-                    live.window_id() == window_id && Arc::ptr_eq(&saved.opening, &live.opening)
-                })
-            })
+            || !self
+                .tabs
+                .iter()
+                .all(|saved| saved.matches(state, window_id))
         {
             return Err(BrowserError::InvalidTabRange);
         }

@@ -758,6 +758,60 @@ def sidebar_width_receipt(path, pid, phase):
     return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
 
 
+def sidebar_drag_receipt(path, pid, phase):
+    if phase not in ("left-dragged", "right-dragged") or path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected an owned sidebar pointer receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-drag-v1 ([1-9][0-9]{0,9}) (left-dragged|right-dragged) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 420 ([0-9]{1,4}) ([4-7]) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("sidebar pointer receipt does not match the owned phase")
+    w, h, x, radius = map(int, match.groups()[2:6])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and radius < x < w - radius)
+            or not (x < w // 2 if phase == "left-dragged" else x > w // 2)):
+        raise RuntimeError("dragged sidebar grip is outside the expected owned pane")
+    return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
+
+
+def check_sidebar_drag_pair(scratch, pid, side):
+    before = sidebar_width_receipt(scratch / (side + "-resized.ready"), pid, side + "-resized")
+    after = sidebar_drag_receipt(scratch / (side + "-dragged.ready"), pid, side + "-dragged")
+    if before[:2] != after[:2]:
+        raise RuntimeError("sidebar pointer proof changed the owned client extent")
+    edge_before = before[2] if side == "left" else before[0] - before[2]
+    edge_after = after[2] if side == "left" else after[0] - after[2]
+    # The grips are 4 logical px in from 264 and 420. Infer the scale from
+    # the keyboard receipt and compare movement in the same owned window.
+    if abs(260 * edge_after - 416 * edge_before) > 3 * 260:
+        raise RuntimeError("sidebar pointer receipt does not show the expected moved grip")
+
+
+def sidebar_rail_receipt(path, pid, phase):
+    if phase not in ("left-rail", "right-rail") or path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected an owned sidebar rail receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-rail-v1 ([1-9][0-9]{0,9}) (left-rail|right-rail) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 56 ([0-9]{1,2}) ([0-9]{1,3}) "
+                         rb"([0-9]{1,4}) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("sidebar rail receipt does not match the owned phase")
+    w, h, rail, row, page = map(int, match.groups()[2:7])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and 42 <= rail <= 84 and 20 <= row < h // 2)
+            or not (320 <= page <= 1700 and (page + 56) * rail <= (w + 12) * 56)):
+        raise RuntimeError("sidebar rail geometry does not match the owned client")
+    return w, h, rail, row, page, bytes.fromhex(match[8].decode("ascii"))
+
+
+def sidebar_input_receipt(path, pid, phase):
+    if phase in ("left-rail", "right-rail"):
+        return sidebar_rail_receipt(path, pid, phase)
+    if phase in ("left-dragged", "right-dragged"):
+        return sidebar_drag_receipt(path, pid, phase)
+    return sidebar_width_receipt(path, pid, phase)
+
+
 def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
     w, h, center, radius, accent = receipt
     width, height, pixels = window_pixels(png, timeout)
@@ -772,13 +826,38 @@ def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
         raise RuntimeError("focused resized sidebar grip is not visible in the owned X11 frame")
 
 
+def sidebar_input_x11_pixels(png, receipt, phase, timeout):
+    if phase not in ("left-rail", "right-rail"):
+        return sidebar_width_x11_pixels(png, receipt, phase, timeout)
+    w, h, rail, row, _page, accent = receipt
+    width, height, pixels = window_pixels(png, timeout)
+    if (width, height) != (w, h):
+        raise RuntimeError("sidebar rail PNG extent does not match the owned client")
+
+    def pixel(inward, y):
+        x = inward if phase == "left-rail" else w - 1 - inward
+        i = (y * w + x) * 3
+        return pixels[i:i + 3]
+
+    def stroke(around):
+        return any(all(all(abs(a - b) <= 12 for a, b in zip(pixel(x, y), accent))
+                       for y in range(row - 3, row + 4)) for x in range(around - 2, around + 3))
+
+    edge = all(all(4 <= gutter - panel <= 10
+                   for panel, gutter in zip(pixel(rail - 3, y)[:2], pixel(rail + 1, y)[:2]))
+               for y in range(h // 2 - 3, h // 2 + 4))
+    center, half_toggle = rail // 2, (2 * rail + 3) // 7
+    if not (edge and stroke(center - half_toggle) and stroke(center + half_toggle - 1)):
+        raise RuntimeError("owned sidebar rail edge or focused toggle is not visible")
+
+
 def chrome_profile(name):
     if name in ("sidebar-width-left", "sidebar-width-right"):
         side = name.rsplit("-", 1)[1]
-        phases = ((side + "-resized", STAGES[0][1]),)
+        phases = tuple((side + "-" + phase, STAGES[0][1]) for phase in ("resized", "dragged", "rail"))
         proof = f"Aether: stock {side.title()} sidebar arrow resize and restored width passed"
         return (f"--{side}-sidebar-preview", phases, proof, "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
-                "--sidebar-width", sidebar_width_receipt, sidebar_width_x11_pixels)
+                "--sidebar-width", sidebar_input_receipt, sidebar_input_x11_pixels)
     if name == "appearance":
         stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
         proof = "Aether: owned Appearance selected and Escape-restored focus captured"
@@ -964,6 +1043,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     scratch.mkdir(mode=0o700)
     env = dict(base_env, **{variable: str(scratch)})
     report = directory / (profile + ".log")
+    linux_sidebar = sys.platform == "linux" and wgc is None and profile in (
+        "sidebar-width-left", "sidebar-width-right")
     phases, locked_window = {}, None
     deadline = time.monotonic() + 22
 
@@ -1017,6 +1098,10 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 width, height = png_extent(png)
                 phases[phase] = dict(name=png.name, sha256=digest(png), width=width, height=height,
                                      view_width=receipt[0], view_height=receipt[1])
+                if linux_sidebar and phase in ("left-resized", "right-resized"):
+                    # The keyboard evidence is already validated. Use genuine
+                    # X11 focus before granting permission for the pointer phase.
+                    focus_owned_sidebar_window(child, window, own_window, budget)
                 pending = ack.with_suffix(".ack.pending")
                 with pending.open("xb") as signal:
                     signal.write(b"captured\n")
@@ -1035,6 +1120,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 )
             raise
         finally:
+            if linux_sidebar and stage in ("left-dragged", "right-dragged") and stage not in phases:
+                report_sidebar_drag_failure(log, report, stage)
             stop_owned(child)
     stage = "proof"
     if report.stat().st_size > 65536:
@@ -1048,9 +1135,82 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
         raise RuntimeError(f"missing native {profile} success marker")
     if private:
         print(proof)
+    if profile in ("sidebar-width-left", "sidebar-width-right"):
+        side = profile.rsplit("-", 1)[1].title()
+        rail_proof = f"Aether: stock {side} 56px rail capture and expanded width restored"
+        if text.splitlines().count(rail_proof) != 1:
+            raise RuntimeError("missing owned sidebar rail restoration marker")
+        print(rail_proof)
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
+
+
+def focus_owned_sidebar_window(child, xid, lookup, budget):
+    """Focus the exact mapped XID in the sidebar profile's private Xvfb."""
+    try:
+        if child.poll() is not None or lookup() != xid:
+            raise RuntimeError("owned sidebar window was lost before focus")
+        sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=budget(),
+               check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        focused = sp.check_output(["xdotool", "getwindowfocus", "-f"], timeout=budget(),
+                                  stderr=sp.DEVNULL).strip()
+        if focused != xid.encode("ascii") or child.poll() is not None or lookup() != xid:
+            raise RuntimeError("could not verify focus on the owned sidebar window")
+    except (OSError, sp.SubprocessError):
+        raise RuntimeError("could not set focus on the owned sidebar window") from None
+
+
+def sidebar_child_assertion(tail):
+    """Classify a complete own-probe line without emitting child text."""
+    assertions = {
+        b"owned sidebar window must be active for pointer proof": "window-not-active",
+        b"real grip handler owns down": "grip-down-not-owned",
+        b"drag move leaked to page": "held-move-leaked",
+        b"up really is over the resized page": "post-resize-page-miss",
+        b"grip release leaked to WebContent": "release-leaked",
+        b"ordinary page click works immediately after dragging": "post-drag-page-focus",
+        b"the dragged splitter must remain keyboard-reachable": "post-drag-tab-focus",
+    }
+    lines = [line.removesuffix(b"\r") for line in tail.split(b"\n")[:-1]]
+    result = "not-observed"
+    for index, line in enumerate(lines):
+        timeout = re.fullmatch(rb"Stock (?:Left|Right) sidebar smoke timed out at pointer-(frame|capture)", line)
+        if timeout:
+            result = "resized-frame-timeout" if timeout[1] == b"frame" else "drag-receipt-timeout"
+        elif re.fullmatch(
+            rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at "
+            rb"(?:[^:\r\n]{1,384}/)?apps/desktop/examples/toolbar_smoke"
+            rb"(?:\.rs|/(?:sidebar_pointer|startup_capture)\.rs):[1-9][0-9]{0,5}:[1-9][0-9]{0,5}:",
+            line,
+        ):
+            message = lines[index + 1] if index + 1 < len(lines) else b""
+            result = assertions.get(message, "sidebar-probe-panic")
+    return result
+
+
+def report_sidebar_drag_failure(log, report, phase):
+    # Accept only the existing exclusive owned log, never a replacement path.
+    # A separate read fd leaves the child's write position untouched.
+    assertion = "not-observed"
+    try:
+        expected = os.fstat(log.fileno())
+        fd = os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(fd)
+            if stat.S_ISREG(metadata.st_mode) and os.path.samestat(expected, metadata):
+                limit = 8192
+                offset = max(0, metadata.st_size - limit)
+                tail = os.pread(fd, limit, offset)
+                assertion = sidebar_child_assertion(tail.partition(b"\n")[2] if offset else tail)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned sidebar failure phase={phase} assertion={assertion}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return
 
 
 def chrome_leaf(palette, appearance, sidebar_width=False):
@@ -1117,12 +1277,23 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
                 entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), expanded=opened,
                              density="standard", focus="selected-standard" if opened else "trigger")
         if sidebar_width:
+            check_sidebar_drag_pair(scratch, owners[profile]["pid"], profile.rsplit("-", 1)[1])
             for phase, entry in phases.items():
                 receipt = scratch / (phase + ".ready")
-                sidebar_width_receipt(receipt, owners[profile]["pid"], phase)
+                coordinates = sidebar_input_receipt(receipt, owners[profile]["pid"], phase)
                 files.append(receipt)
-                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=264,
+                if phase in ("left-rail", "right-rail"):
+                    entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=56,
+                                 page_width_px=coordinates[4], focus="rail-toggle", input="gpui-keyboard",
+                                 restored_width_px=420, restored_focus="splitter", profile=profile,
+                                 **owners[profile])
+                    continue
+                dragged = phase in ("left-dragged", "right-dragged")
+                width = 420 if dragged else 264
+                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=width,
                              focus="splitter", profile=profile, **owners[profile])
+                if dragged:
+                    entry.update(input="gpui-pointer", focus_method="tab-after-drag")
     if sidebar_width and len({owner["pid"] for owner in owners.values()}) != 2:
         raise RuntimeError("each resized sidebar side needs its own process")
     if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
@@ -1148,6 +1319,8 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
         print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
     elif sidebar_width:
         print("Aether: captured both focused resized sidebars in their owned native windows")
+        print("Aether: captured both pointer-dragged sidebars in their same owned native windows")
+        print("Aether: captured both focused 56px rails and verified expanded restoration")
     elif appearance:
         print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:
