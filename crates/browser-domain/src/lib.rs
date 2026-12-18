@@ -295,6 +295,13 @@ pub enum BrowserCommand {
         tab_id: TabId,
         folder_id: Option<FolderId>,
     },
+    /// Place one contiguous range, in current strip order, in its own workspace
+    /// folder or at the root. Use a live capture for a deferred selection gesture.
+    SetTabRangeFolder {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+        folder_id: Option<FolderId>,
+    },
     /// Remove a folder with no children or associated tabs. Nothing is moved or closed.
     /// A recently closed tab still counts until it is evicted or its window closes.
     RemoveEmptyFolder {
@@ -425,6 +432,11 @@ pub enum BrowserEvent {
     TabFolderSet {
         window_id: WindowId,
         tab_id: TabId,
+        folder_id: Option<FolderId>,
+    },
+    TabRangeFolderSet {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
         folder_id: Option<FolderId>,
     },
     FolderRemoved {
@@ -745,6 +757,15 @@ impl BrowserState {
                 tab_id,
                 folder_id,
             },
+            BrowserCommand::SetTabRangeFolder {
+                window_id,
+                tabs,
+                folder_id,
+            } => BrowserEvent::TabRangeFolderSet {
+                window_id,
+                tabs,
+                folder_id,
+            },
             BrowserCommand::RemoveEmptyFolder {
                 id,
                 profile_id,
@@ -1021,6 +1042,11 @@ impl BrowserState {
                 tab_id,
                 folder_id,
             } => self.set_tab_folder(window_id, tab_id, folder_id)?,
+            BrowserEvent::TabRangeFolderSet {
+                window_id,
+                tabs,
+                folder_id,
+            } => self.set_tab_range_folder(window_id, &tabs, folder_id)?,
             BrowserEvent::FolderRemoved {
                 id,
                 profile_id,

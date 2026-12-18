@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{BrowserCommand, BrowserError, BrowserEvent, BrowserState, TabId, WindowId};
+use super::{BrowserCommand, BrowserError, BrowserEvent, BrowserState, FolderId, TabId, WindowId};
 
 /// A transient range in one window, tied to the selected live tab openings.
 /// This is not a replay event or a persistent selection.
@@ -50,6 +50,38 @@ impl TabRangeSelection {
         window_id: WindowId,
         before: Option<TabId>,
     ) -> Result<Vec<BrowserEvent>, BrowserError> {
+        let tabs = self.validate_openings(state, window_id)?;
+        // Dispatch validates the live order and destination before mutating.
+        state.dispatch(BrowserCommand::MoveTabRange {
+            window_id,
+            tabs,
+            before,
+        })
+    }
+
+    /// Set the folder of this same live range in one operation. The current
+    /// range must still be contiguous and in captured order. A folder must
+    /// belong to this window's workspace; None explicitly selects its root.
+    /// Placement changes do not affect strip order, active tab, or split.
+    pub fn set_folder(
+        &self,
+        state: &mut BrowserState,
+        window_id: WindowId,
+        folder_id: Option<FolderId>,
+    ) -> Result<Vec<BrowserEvent>, BrowserError> {
+        let tabs = self.validate_openings(state, window_id)?;
+        state.dispatch(BrowserCommand::SetTabRangeFolder {
+            window_id,
+            tabs,
+            folder_id,
+        })
+    }
+
+    fn validate_openings(
+        &self,
+        state: &BrowserState,
+        window_id: WindowId,
+    ) -> Result<Vec<TabId>, BrowserError> {
         if self.window_id != window_id
             || self.tabs.iter().any(|saved| {
                 !state.tab(saved.id).is_some_and(|live| {
@@ -59,11 +91,6 @@ impl TabRangeSelection {
         {
             return Err(BrowserError::InvalidTabRange);
         }
-        // Dispatch validates the live order and destination before mutating.
-        state.dispatch(BrowserCommand::MoveTabRange {
-            window_id,
-            tabs: self.tabs.iter().map(|tab| tab.id).collect(),
-            before,
-        })
+        Ok(self.tabs.iter().map(|tab| tab.id).collect())
     }
 }

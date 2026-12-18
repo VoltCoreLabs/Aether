@@ -59,6 +59,33 @@ impl BrowserState {
         {
             return Err(BrowserError::TabNotInWindow);
         }
+        self.set_folder_on_owned_tabs(window_id, workspace, &[tab_id], folder_id)
+    }
+
+    pub(super) fn set_tab_range_folder(
+        &mut self,
+        window_id: WindowId,
+        tabs: &[TabId],
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        let window = self.window(window_id).ok_or(BrowserError::WindowNotFound)?;
+        let first = *tabs.first().ok_or(BrowserError::InvalidTabRange)?;
+        let last = *tabs.last().ok_or(BrowserError::InvalidTabRange)?;
+        // The strip belongs to this window; compare the entire slice so a
+        // stale, duplicated, reordered or foreign member cannot be included.
+        if window.tab_range(first, last) != Some(tabs) {
+            return Err(BrowserError::InvalidTabRange);
+        }
+        self.set_folder_on_owned_tabs(window_id, window.workspace_id(), tabs, folder_id)
+    }
+
+    fn set_folder_on_owned_tabs(
+        &mut self,
+        window_id: WindowId,
+        workspace: WorkspaceId,
+        tabs: &[TabId],
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
         if let Some(id) = folder_id {
             self.folder_in(id, workspace)?;
         }
@@ -66,10 +93,13 @@ impl BrowserState {
             .windows
             .get_mut(&window_id)
             .ok_or(BrowserError::WindowNotFound)?;
-        if let Some(id) = folder_id {
-            window.tab_folders.insert(tab_id, id);
-        } else {
-            window.tab_folders.remove(&tab_id);
+        // No fallible operation after the first placement changes.
+        for &tab_id in tabs {
+            if let Some(id) = folder_id {
+                window.tab_folders.insert(tab_id, id);
+            } else {
+                window.tab_folders.remove(&tab_id);
+            }
         }
         Ok(())
     }
