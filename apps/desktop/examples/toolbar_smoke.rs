@@ -4,6 +4,8 @@ include!("../src/window.rs");
 
 #[path = "toolbar_smoke/sidebar_pointer.rs"]
 mod sidebar_pointer;
+#[path = "toolbar_smoke/sidebar_rail.rs"]
+mod sidebar_rail;
 #[path = "toolbar_smoke/startup.rs"]
 mod startup;
 
@@ -1397,6 +1399,13 @@ async fn check_sidebar(
                         "Aether: stock {side:?} sidebar arrow resize and restored width passed"
                     );
                     if capture.is_none() {
+                        sidebar_rail::check(
+                            &entity,
+                            window,
+                            cx,
+                            side,
+                            retained.expect("owned AE01 route"),
+                        );
                         return Some(true);
                     }
                     before_resize = page.frame.as_ref().map(|frame| frame.id);
