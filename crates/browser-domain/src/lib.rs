@@ -1,8 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
+mod sidebar_tabs;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU64,
 };
 
@@ -101,6 +102,8 @@ pub struct BrowserWindow {
     split: Option<split::Split>,
     mru: Vec<TabId>,
     closed: Vec<TabId>,
+    // Live and still-restorable closed tabs share the window's placement map.
+    tab_folders: BTreeMap<TabId, FolderId>,
 }
 
 impl BrowserWindow {
@@ -286,8 +289,22 @@ pub enum BrowserCommand {
         parent: Option<FolderId>,
         name: String,
     },
+    /// Place a live tab in a folder in its window's workspace, or on the root.
+    /// Strip order, activation and engine bindings are not affected.
+    SetTabFolder {
+        window_id: WindowId,
+        tab_id: TabId,
+        folder_id: Option<FolderId>,
+    },
+    /// Place one contiguous range, in current strip order, in its own workspace
+    /// folder or at the root. Use a live capture for a deferred selection gesture.
+    SetTabRangeFolder {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+        folder_id: Option<FolderId>,
+    },
     /// Remove a folder with no children or associated tabs. Nothing is moved or closed.
-    /// This model does not yet support associating tabs with folders.
+    /// A recently closed tab still counts until it is evicted or its window closes.
     RemoveEmptyFolder {
         id: FolderId,
         profile_id: ProfileId,
@@ -299,6 +316,17 @@ pub enum BrowserCommand {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
+    },
+    /// Reparent a subtree within its workspace, immediately before a live sibling
+    /// of the new parent. The source must still have the captured parent.
+    /// For append or a move within the same parent, use the existing commands.
+    MoveFolderBefore {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
     },
     /// Order a subtree before a sibling, or last if `before` is None.
     /// The current parent must still match, even for an append.
@@ -413,6 +441,16 @@ pub enum BrowserEvent {
         parent: Option<FolderId>,
         name: String,
     },
+    TabFolderSet {
+        window_id: WindowId,
+        tab_id: TabId,
+        folder_id: Option<FolderId>,
+    },
+    TabRangeFolderSet {
+        window_id: WindowId,
+        tabs: Vec<TabId>,
+        folder_id: Option<FolderId>,
+    },
     FolderRemoved {
         id: FolderId,
         profile_id: ProfileId,
@@ -423,6 +461,14 @@ pub enum BrowserEvent {
         profile_id: ProfileId,
         workspace_id: WorkspaceId,
         parent: Option<FolderId>,
+    },
+    FolderMovedBefore {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
     },
     FolderReordered {
         id: FolderId,
@@ -722,6 +768,24 @@ impl BrowserState {
                 parent,
                 name,
             },
+            BrowserCommand::SetTabFolder {
+                window_id,
+                tab_id,
+                folder_id,
+            } => BrowserEvent::TabFolderSet {
+                window_id,
+                tab_id,
+                folder_id,
+            },
+            BrowserCommand::SetTabRangeFolder {
+                window_id,
+                tabs,
+                folder_id,
+            } => BrowserEvent::TabRangeFolderSet {
+                window_id,
+                tabs,
+                folder_id,
+            },
             BrowserCommand::RemoveEmptyFolder {
                 id,
                 profile_id,
@@ -741,6 +805,21 @@ impl BrowserState {
                 profile_id,
                 workspace_id,
                 parent,
+            },
+            BrowserCommand::MoveFolderBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            } => BrowserEvent::FolderMovedBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
             },
             BrowserCommand::ReorderFolder {
                 id,
@@ -893,6 +972,7 @@ impl BrowserState {
                         split: None,
                         mru: vec![],
                         closed: vec![],
+                        tab_folders: BTreeMap::new(),
                     },
                 );
                 // Advance only after successful validation, including replay
@@ -933,6 +1013,8 @@ impl BrowserState {
                 window.tabs.push(id);
                 window.mru.push(id);
                 window.closed.retain(|t| *t != id);
+                // An explicit new OpenTab is not the same as restoring a closed tab.
+                window.tab_folders.remove(&id);
                 self.tabs.insert(id, Tab::opened(id, window_id));
                 // Advance only after validation, including explicit opens and replay.
                 self.highest_tab_id = self.highest_tab_id.max(Some(id));
@@ -953,6 +1035,12 @@ impl BrowserState {
                 }
                 if self.tabs.contains_key(&tab_id) {
                     return Err(BrowserError::DuplicateTabId);
+                }
+                if let Some(id) = window.tab_folder(tab_id) {
+                    let folder = self.folders.get(&id).ok_or(BrowserError::FolderNotFound)?;
+                    if folder.workspace_id() != window.workspace_id {
+                        return Err(BrowserError::FolderWorkspaceMismatch);
+                    }
                 }
                 window.closed.retain(|closed| *closed != tab_id);
                 window.tabs.push(tab_id);
@@ -984,6 +1072,16 @@ impl BrowserState {
                 parent,
                 name,
             } => self.create_folder(id, profile_id, workspace_id, parent, name)?,
+            BrowserEvent::TabFolderSet {
+                window_id,
+                tab_id,
+                folder_id,
+            } => self.set_tab_folder(window_id, tab_id, folder_id)?,
+            BrowserEvent::TabRangeFolderSet {
+                window_id,
+                tabs,
+                folder_id,
+            } => self.set_tab_range_folder(window_id, &tabs, folder_id)?,
             BrowserEvent::FolderRemoved {
                 id,
                 profile_id,
@@ -995,6 +1093,21 @@ impl BrowserState {
                 workspace_id,
                 parent,
             } => self.move_folder(id, profile_id, workspace_id, parent)?,
+            BrowserEvent::FolderMovedBefore {
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            } => self.move_folder_before(
+                id,
+                profile_id,
+                workspace_id,
+                expected_parent,
+                parent,
+                before,
+            )?,
             BrowserEvent::FolderReordered {
                 id,
                 profile_id,
@@ -1078,6 +1191,16 @@ impl BrowserState {
         window
             .closed
             .splice(..0, tabs.iter().rev().copied().take(RECENTLY_CLOSED_LIMIT));
+        // Forget placement for older closed tabs, including members of a large
+        // newly closed range that never fit in the bounded history.
+        if !window.tab_folders.is_empty() {
+            for id in tabs.iter().rev().skip(RECENTLY_CLOSED_LIMIT) {
+                window.tab_folders.remove(id);
+            }
+            for id in window.closed.iter().skip(RECENTLY_CLOSED_LIMIT) {
+                window.tab_folders.remove(id);
+            }
+        }
         window.closed.truncate(RECENTLY_CLOSED_LIMIT);
         Ok(())
     }
@@ -1152,3 +1275,5 @@ pub mod registry;
 pub mod session;
 pub mod split;
 pub mod tab_cycle;
+pub mod tab_search;
+pub mod tab_selection;

@@ -1,8 +1,10 @@
+from contextlib import redirect_stdout
+import io
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from drm_engine_usage import DrmSample, EngineUsage, ProcessPeaks, parse_fdinfo
+from drm_engine_usage import DrmSample, EngineUsage, ProcessPeaks, parse_fdinfo, run
 
 
 class ProcessPeaksTest(unittest.TestCase):
@@ -76,6 +78,60 @@ class EngineUsageTest(unittest.TestCase):
             tracker.observe(DrmSample(identity, {"render": value}))
         self.assertEqual(tracker.delta_ns(), {"render": 80})
         self.assertEqual(EngineUsage().delta_ns(), {})
+
+
+class ResizeRunTest(unittest.TestCase):
+    frames = (
+        "cycle=1 320x180 scale=1",
+        "cycle=1 640x360 scale=2",
+        "cycle=1 480x270 scale=1.5",
+        "cycle=2 320x180 scale=1",
+        "cycle=2 640x360 scale=2",
+        "cycle=2 480x270 scale=1.5",
+    )
+    shutdown = "shutdown complete"
+
+    def simulate(self, mode, markers):
+        def launch(args, *, env, stdout, stderr):
+            self.assertEqual(args, [Path("resize"), "--cycles", "2"])
+            self.assertEqual(env["AETHER_GPU"], "1" if mode == "gpu" else "0")
+            if mode == "gpu":
+                stdout.write("Aether GPU renderer: test adapter\n")
+            stdout.write("\n".join(markers) + "\n")
+            child = Mock()
+            child.poll.return_value = 0
+            child.returncode = 0
+            return child
+
+        out = io.StringIO()
+        with patch("drm_engine_usage.subprocess.Popen", side_effect=launch), redirect_stdout(out):
+            run(Path("resize"), 2, mode)
+        return out.getvalue()
+
+    def test_exact_series_is_reported_separately_for_each_mode(self):
+        markers = (*self.frames[:2], "unrelated diagnostic", *self.frames[2:], self.shutdown)
+        for mode in ("software", "gpu"):
+            with self.subTest(mode=mode):
+                result = self.simulate(mode, markers)
+                self.assertIn(f"{mode}: 6 frames, clean exit", result)
+                self.assertNotIn("unrelated diagnostic", result)
+
+    def test_rejects_wrong_fixture_even_with_the_expected_frame_count(self):
+        f = self.frames
+        cases = {
+            "width": (*f[:1], "cycle=1 641x360 scale=2", *f[2:], self.shutdown),
+            "scale": (*f[:2], "cycle=1 480x270 scale=2", *f[3:], self.shutdown),
+            "cycle": (*f[:3], "cycle=3 320x180 scale=1", *f[4:], self.shutdown),
+            "repeat": (*f[:2], f[1], *f[3:], self.shutdown),
+            "order": (f[1], f[0], *f[2:], self.shutdown),
+            "early shutdown": (*f[:4], self.shutdown, *f[4:]),
+            "repeat shutdown": (*f, self.shutdown, self.shutdown),
+        }
+        for mode in ("software", "gpu"):
+            for name, markers in cases.items():
+                with self.subTest(mode=mode, case=name):
+                    with self.assertRaisesRegex(RuntimeError, rf"^{mode}:"):
+                        self.simulate(mode, markers)
 
 
 if __name__ == "__main__":

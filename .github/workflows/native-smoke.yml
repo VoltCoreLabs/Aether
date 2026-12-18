@@ -626,6 +626,102 @@ jobs:
             ${{ runner.temp }}/aether-owned-palette-history/evidence.json
           retention-days: 7
           if-no-files-found: error
+      - name: Verify the native Appearance keyboard focus
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_THEME: light
+          AETHER_TOOLBAR_DENSITY: standard
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows)
+              temp=$(cygpath -u "$RUNNER_TEMP")
+              host=apps/engine-host/target/debug/aether-engine-host.exe
+              smoke=target/debug/examples/toolbar_smoke.exe
+              command=("$smoke")
+              ;;
+            Linux)
+              temp="$RUNNER_TEMP"
+              host=apps/engine-host/target/debug/aether-engine-host
+              smoke=target/debug/examples/toolbar_smoke
+              command=(xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke")
+              ;;
+            *) echo 'Appearance focus requires a hosted Windows/Linux runner'; exit 1 ;;
+          esac
+          test -s "$host" && test -s "$smoke"
+          products=$(sha256sum "$host" "$smoke")
+          echo "Aether Appearance pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          echo "$products"
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW
+          report=$(mktemp "$temp/aether-appearance-focus.XXXXXX")
+          if "${command[@]}" --appearance-keyboard-focus-ci > "$report" 2>&1; then
+            :
+          else
+            status=$?
+            printf 'Aether: native Appearance focus probe failed (exit=%d)\n' "$status" >&2
+            exit "$status"
+          fi
+          expected='Aether: Appearance opened on the selected density, Tab escaped, selection and Escape restored focus'
+          if ! count=$(tr -d '\r' < "$report" | grep -Fxc "$expected") || [[ "$count" != 1 ]]; then
+            echo 'Aether: native Appearance focus probe did not emit exactly one success marker' >&2
+            exit 1
+          fi
+          if ! current=$(sha256sum "$host" "$smoke" 2>/dev/null) || [[ "$current" != "$products" ]]; then
+            echo 'Aether: native Appearance focus probe binaries changed' >&2
+            exit 1
+          fi
+          printf '%s\n' "$expected"
+      - name: Capture the focused Appearance option and restored trigger
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/dev/owned-x11-smoke.py --appearance-focus-preview-windows
+          else
+            python3 scripts/dev/owned-x11-smoke.py --appearance-focus-preview
+          fi
+      - name: Upload the owned Appearance focus captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-appearance-focus-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-appearance-focus/opened-standard.png
+            ${{ runner.temp }}/aether-owned-appearance-focus/escaped-trigger.png
+            ${{ runner.temp }}/aether-owned-appearance-focus/opened-standard.ready
+            ${{ runner.temp }}/aether-owned-appearance-focus/escaped-trigger.ready
+            ${{ runner.temp }}/aether-owned-appearance-focus/evidence.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Capture both stock sidebar widths after keyboard resize
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/dev/owned-x11-smoke.py --sidebar-width-preview-windows
+          else
+            python3 scripts/dev/owned-x11-smoke.py --sidebar-width-preview
+          fi
+      - name: Upload the owned resized sidebar captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-sidebar-width-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-resized.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-resized.png
+            ${{ runner.temp }}/aether-owned-sidebar-width/left-resized.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/right-resized.ready
+            ${{ runner.temp }}/aether-owned-sidebar-width/evidence.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host

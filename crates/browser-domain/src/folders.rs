@@ -1,7 +1,8 @@
 //! Workspace-local hierarchy with one ordered list per non-empty sibling group.
 //! A move updates the parent link and sibling lists, never the descendants.
 use super::{
-    BrowserError, BrowserState, FolderId, ProfileId, WorkspaceId, move_before, normalized_name,
+    BrowserError, BrowserState, BrowserWindow, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
+    move_before, normalized_name,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +32,78 @@ impl Folder {
     }
 }
 
+impl BrowserWindow {
+    /// The folder of an open or still-restorable closed tab in this window.
+    /// None means there is no association (including an unknown tab).
+    pub fn tab_folder(&self, tab: TabId) -> Option<FolderId> {
+        self.tab_folders.get(&tab).copied()
+    }
+}
+
 impl BrowserState {
+    pub(super) fn set_tab_folder(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        let workspace = self
+            .window(window_id)
+            .ok_or(BrowserError::WindowNotFound)?
+            .workspace_id();
+        if self
+            .tab(tab_id)
+            .ok_or(BrowserError::TabNotFound)?
+            .window_id()
+            != window_id
+        {
+            return Err(BrowserError::TabNotInWindow);
+        }
+        self.set_folder_on_owned_tabs(window_id, workspace, &[tab_id], folder_id)
+    }
+
+    pub(super) fn set_tab_range_folder(
+        &mut self,
+        window_id: WindowId,
+        tabs: &[TabId],
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        let window = self.window(window_id).ok_or(BrowserError::WindowNotFound)?;
+        let first = *tabs.first().ok_or(BrowserError::InvalidTabRange)?;
+        let last = *tabs.last().ok_or(BrowserError::InvalidTabRange)?;
+        // The strip belongs to this window; compare the entire slice so a
+        // stale, duplicated, reordered or foreign member cannot be included.
+        if window.tab_range(first, last) != Some(tabs) {
+            return Err(BrowserError::InvalidTabRange);
+        }
+        self.set_folder_on_owned_tabs(window_id, window.workspace_id(), tabs, folder_id)
+    }
+
+    fn set_folder_on_owned_tabs(
+        &mut self,
+        window_id: WindowId,
+        workspace: WorkspaceId,
+        tabs: &[TabId],
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        if let Some(id) = folder_id {
+            self.folder_in(id, workspace)?;
+        }
+        let window = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(BrowserError::WindowNotFound)?;
+        // No fallible operation after the first placement changes.
+        for &tab_id in tabs {
+            if let Some(id) = folder_id {
+                window.tab_folders.insert(tab_id, id);
+            } else {
+                window.tab_folders.remove(&tab_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this node is visible in the specified workspace tree. Only
     /// ancestors hide a row, so a collapsed folder can still be expanded.
     /// No cached visibility needs to be invalidated when moving a subtree.
@@ -115,7 +187,11 @@ impl BrowserState {
         Ok(())
     }
 
-    fn folder_in(&self, id: FolderId, workspace_id: WorkspaceId) -> Result<&Folder, BrowserError> {
+    pub(super) fn folder_in(
+        &self,
+        id: FolderId,
+        workspace_id: WorkspaceId,
+    ) -> Result<&Folder, BrowserError> {
         let folder = self.folder(id).ok_or(BrowserError::FolderNotFound)?;
         if folder.workspace_id != workspace_id {
             return Err(BrowserError::FolderWorkspaceMismatch);
@@ -183,9 +259,13 @@ impl BrowserState {
     ) -> Result<(), BrowserError> {
         self.check_workspace(profile_id, workspace_id)?;
         let parent = self.folder_in(id, workspace_id)?.parent;
-        // Tabs currently belong to windows, not folders. If membership is
-        // added, associated open or retained tabs must also prevent removal.
-        if !self.folder_children(workspace_id, Some(id)).is_empty() {
+        // Retained closed tabs still need their folder if the user restores them.
+        if !self.folder_children(workspace_id, Some(id)).is_empty()
+            || self.windows.values().any(|window| {
+                window.workspace_id() == workspace_id
+                    && window.tab_folders.values().any(|&folder| folder == id)
+            })
+        {
             return Err(BrowserError::FolderNotEmpty);
         }
         let key = (workspace_id, parent);
@@ -220,14 +300,7 @@ impl BrowserState {
             return Ok(());
         }
 
-        // Walk upward before mutating, without recursion even for deep trees.
-        let mut cursor = parent;
-        while let Some(ancestor) = cursor {
-            if ancestor == id {
-                return Err(BrowserError::FolderCycle);
-            }
-            cursor = self.folder_in(ancestor, workspace_id)?.parent;
-        }
+        self.check_folder_move_target(id, workspace_id, parent)?;
         let folder = self
             .folders
             .get_mut(&id)
@@ -250,6 +323,74 @@ impl BrowserState {
             .or_default()
             .push(id);
         folder.parent = parent;
+        Ok(())
+    }
+
+    pub(super) fn move_folder_before(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+        expected_parent: Option<FolderId>,
+        parent: Option<FolderId>,
+        before: FolderId,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let previous = self.folder_in(id, workspace_id)?.parent;
+        if id == before || previous != expected_parent || previous == parent {
+            return Err(BrowserError::FolderParentMismatch);
+        }
+        if self.folder_in(before, workspace_id)?.parent != parent {
+            return Err(BrowserError::FolderParentMismatch);
+        }
+        self.check_folder_move_target(id, workspace_id, parent)?;
+
+        // The verified parents differ, so these two sibling lists are disjoint.
+        let source_key = (workspace_id, previous);
+        let target_key = (workspace_id, parent);
+        let [Some(source), Some(target)] = self
+            .folder_order
+            .get_disjoint_mut([&source_key, &target_key])
+        else {
+            return Err(BrowserError::FolderNotFound);
+        };
+        let from = source
+            .iter()
+            .position(|&item| item == id)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let to = target
+            .iter()
+            .position(|&item| item == before)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(BrowserError::FolderNotFound)?;
+
+        // No fallible checks remain. Descendants and tab placements keep their IDs.
+        source.remove(from);
+        target.insert(to, id);
+        folder.parent = parent;
+        if source.is_empty() {
+            self.folder_order.remove(&source_key);
+        }
+        Ok(())
+    }
+
+    fn check_folder_move_target(
+        &self,
+        id: FolderId,
+        workspace_id: WorkspaceId,
+        parent: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        // Walk upward before mutating, without recursion even for deep trees.
+        let mut cursor = parent;
+        while let Some(ancestor) = cursor {
+            if ancestor == id {
+                return Err(BrowserError::FolderCycle);
+            }
+            cursor = self.folder_in(ancestor, workspace_id)?.parent;
+        }
         Ok(())
     }
 

@@ -32,6 +32,7 @@ class FrameSummary:
     skips: tuple[tuple[str, int], ...]
     p50_us: int | None
     p95_us: int | None
+    p99_us: int | None
 
     def format(self):
         def sample(value):
@@ -42,6 +43,7 @@ class FrameSummary:
             f"GPUI next-frame callbacks: received={self.received} callbacks={self.callbacks} "
             f"skipped={self.skipped} skip_reasons={reasons} unresolved={self.unresolved}; "
             f"receive_to_callback p50_us={sample(self.p50_us)} p95_us={sample(self.p95_us)}"
+            f" p99_us={sample(self.p99_us)}"
         )
 
 
@@ -99,4 +101,5 @@ def summarize(stderr: bytes) -> FrameSummary:
         received=last_received, callbacks=len(callbacks), skipped=sum(skips.values()),
         unresolved=int(pending is not None), skips=tuple(sorted(skips.items())),
         p50_us=_nearest_rank(callbacks, 50), p95_us=_nearest_rank(callbacks, 95),
+        p99_us=_nearest_rank(callbacks, 99),
     )

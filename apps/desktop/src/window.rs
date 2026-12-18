@@ -12,7 +12,9 @@ mod toolbar;
 #[path = "viewport.rs"]
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
-use aether::sidebar::{self, PreviewSide, TabRowStyle};
+use aether::sidebar::{
+    self, PreviewSide, ResizeArrow, SidebarWidth, SidebarWidthLayout, TabRowStyle,
+};
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
@@ -90,6 +92,8 @@ struct StartPage {
     viewport: Viewport,
     toolbar_density: density::ToolbarDensity,
     sidebar_preview: Option<PreviewSide>,
+    sidebar_width: SidebarWidth,
+    sidebar_resize_focus: FocusHandle,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -690,7 +694,28 @@ impl Render for StartPage {
                 },
             )
         };
-        let chrome = if let Some((side, width)) = self.sidebar_layout(window) {
+        let sidebar = self.sidebar_layout(window);
+        if self.sidebar_resize_focus.is_focused(window)
+            && !self.command_palette.is_open()
+            && (sidebar.is_none() || !self.sidebar_interactive())
+        {
+            // A narrow window or disconnected page can unmount the focused
+            // grip. Don't leave its retired handle in the Tab cycle.
+            let page = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(page) = page.upgrade() {
+                    let page = page.read(cx);
+                    if page.sidebar_resize_focus.is_focused(window)
+                        && !page.command_palette.is_open()
+                        && (page.sidebar_layout(window).is_none() || !page.sidebar_interactive())
+                    {
+                        let address = page.address_focus.clone();
+                        window.focus(&address, cx);
+                    }
+                }
+            });
+        }
+        let chrome = if let Some((side, widths)) = sidebar {
             let web_column = div()
                 .id("preview-web-column")
                 .flex()
@@ -698,7 +723,7 @@ impl Render for StartPage {
                 .flex_1()
                 .min_w_0()
                 .min_h_0();
-            let panel = self.sidebar_panel(side, width, colors, cx);
+            let panel = self.sidebar_panel(side, widths, colors, cx);
             let page = render_page(web_column, cx);
             let row = div().flex().flex_1().min_h_0().w_full();
             chrome.child(match side {
@@ -767,27 +792,106 @@ pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<Previe
 }
 
 impl StartPage {
-    fn sidebar_layout(&self, window: &Window) -> Option<(PreviewSide, u16)> {
-        let side = self.sidebar_preview?;
+    fn sidebar_window_budget(&self, window: &Window) -> (f32, f32) {
         let viewport = self
             .viewport
             .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
-        let width =
-            sidebar::preview_width(f32::from(window.viewport_size().width), viewport.inset)?;
-        Some((side, width))
+        (f32::from(window.viewport_size().width), viewport.inset)
+    }
+
+    fn sidebar_layout(&self, window: &Window) -> Option<(PreviewSide, SidebarWidthLayout)> {
+        let side = self.sidebar_preview?;
+        let (width, inset) = self.sidebar_window_budget(window);
+        Some((side, self.sidebar_width.layout(width, inset)?))
+    }
+
+    fn sidebar_interactive(&self) -> bool {
+        self.content_surface() == ContentSurface::Live && !self.command_palette.is_open()
+    }
+
+    fn sidebar_resize_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_resize_focus.is_focused(window)
+            || !self.sidebar_interactive()
+            || event.keystroke.modifiers != gpui::Modifiers::default()
+        {
+            return;
+        }
+        let Some(side) = self.sidebar_preview else {
+            return;
+        };
+        let arrow = match event.keystroke.key.as_str() {
+            "left" => ResizeArrow::Left,
+            "right" => ResizeArrow::Right,
+            _ => return,
+        };
+        let (width, inset) = self.sidebar_window_budget(window);
+        if let Some(changed) = self.sidebar_width.step(side, arrow, width, inset) {
+            cx.stop_propagation();
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    fn sidebar_splitter(
+        &self,
+        side: PreviewSide,
+        widths: SidebarWidthLayout,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        // Like the demo, use only the panel's inner 8 px padding. This
+        // grip is keyboard-only; it does not install any pointer listeners.
+        div()
+            .id("stock-sidebar-width")
+            .role(gpui::Role::Splitter)
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_label("Ширина панели вкладок")
+            .aria_value(format!("{} px", widths.current))
+            .aria_numeric_value(f64::from(widths.current))
+            .aria_numeric_value_step(f64::from(sidebar::WIDTH_STEP))
+            .aria_min_numeric_value(f64::from(sidebar::MIN_WIDTH))
+            .aria_max_numeric_value(f64::from(widths.maximum))
+            .aria_keyshortcuts("ArrowLeft ArrowRight")
+            .track_focus(&self.sidebar_resize_focus)
+            .rounded(px(4.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .on_key_down(cx.listener(Self::sidebar_resize_key))
+            .absolute()
+            .when(side == PreviewSide::Left, |grip| grip.right_0())
+            .when(side == PreviewSide::Right, |grip| grip.left_0())
+            .top_0()
+            .bottom_0()
+            .w(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(2.))
+                    .h(px(32.))
+                    .rounded(px(1.))
+                    .bg(rgb(colors.border)),
+            )
     }
 
     fn sidebar_panel(
         &self,
         side: PreviewSide,
-        width: u16,
+        widths: SidebarWidthLayout,
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
-        let interactive =
-            self.content_surface() == ContentSurface::Live && !self.command_palette.is_open();
-        sidebar::column(width, colors)
+        let interactive = self.sidebar_interactive();
+        sidebar::column(widths.current, colors)
             .id(match side {
                 PreviewSide::Left => "left-sidebar-preview",
                 PreviewSide::Right => "right-sidebar-preview",
@@ -850,6 +954,9 @@ impl StartPage {
                         )
                     }),
             )
+            .when(interactive, |panel| {
+                panel.child(self.sidebar_splitter(side, widths, colors, cx))
+            })
     }
 
     fn address_value(&self) -> &str {
@@ -1297,6 +1404,8 @@ impl StartPage {
                 std::env::var("AETHER_TOOLBAR_DENSITY").ok().as_deref(),
             ),
             sidebar_preview: None,
+            sidebar_width: SidebarWidth::default(),
+            sidebar_resize_focus: cx.focus_handle().tab_stop(true),
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
