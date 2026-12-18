@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -807,6 +808,76 @@ def report_palette_child_failure(log, profile, phase):
         return
 
 
+def windows_unknown_log_summary(tail):
+    """Classify only closed checkpoint and Rust panic markers from the fixture."""
+    checkpoint, late_load, fatal = "-", False, "not-observed"
+    for line in tail.split(b"\n")[:-1]:
+        line = line.removesuffix(b"\r")
+        state = re.fullmatch(
+            rb"Aether palette Unknown prerequisite "
+            rb"checkpoint=(Open|Search|Capture|CaptureStarted|Enter|EnterAfterCapture) "
+            rb"result=(waiting-load|invalid) "
+            rb"(surface=(?:Closed|AwaitingFrame|Live|Unavailable) frame_present=(?:true|false) "
+            rb"input_present=(?:true|false) loading=(?:true|false) about_match=(?:true|false) "
+            rb"history_unknown=(?:true|false) route_current=(?:true|false) "
+            rb"focus=(?:address|palette|web|other-or-none) palette_open=(?:true|false) "
+            rb"zoom_default=(?:true|false))",
+            line,
+        )
+        if state:
+            checkpoint = state[1].decode("ascii")
+            late_load = (state[1] in (b"CaptureStarted", b"EnterAfterCapture")
+                         and state[2] == b"invalid"
+                         and state[3] == (
+                             b"surface=Live frame_present=true input_present=true loading=true "
+                             b"about_match=true history_unknown=true route_current=true focus=palette "
+                             b"palette_open=true zoom_default=true"))
+        panic = re.fullmatch(rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at (.{1,512}):", line)
+        if panic:
+            palette_source = re.fullmatch(
+                rb"(?:.{1,384}[/\\])?apps[/\\]desktop[/\\]examples[/\\]toolbar_smoke[/\\]"
+                rb"palette_history\.rs:[1-9][0-9]{0,5}:[1-9][0-9]{0,5}",
+                panic[1],
+            )
+            if late_load and palette_source:
+                fatal = "late-load-after-capture-start"
+            elif fatal == "not-observed":
+                fatal = "rust-panic"
+    return checkpoint, fatal
+
+
+def report_windows_unknown_lookup_failure(child, writer, report):
+    try:
+        exit_code = child.poll()
+        status = "running" if exit_code is None else str(exit_code) if type(exit_code) is int else "-"
+    except (OSError, ValueError):
+        status = "-"
+    checkpoint, fatal, log_state = "-", "not-observed", "unavailable"
+    try:
+        # Keep the writer position untouched and never read a replacement file.
+        with report.open("rb") as reader:
+            owned = os.fstat(writer.fileno())
+            actual = os.fstat(reader.fileno())
+            if stat.S_ISREG(actual.st_mode) and actual.st_ino and os.path.samestat(actual, owned):
+                limit = 8192
+                offset = max(0, actual.st_size - limit)
+                reader.seek(offset)
+                tail = reader.read(limit)
+                if offset:
+                    tail = tail.partition(b"\n")[2]
+                checkpoint, fatal = windows_unknown_log_summary(tail)
+                log_state = "read"
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned Windows palette Unknown lookup child_status={status} "
+              f"checkpoint={checkpoint} fatal={fatal} probe_log={log_state}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # The original HWND lookup failure remains the error.
+        pass
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
@@ -841,8 +912,14 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 receipt = read_receipt(ready, child.pid, phase)
 
                 def own_window():
-                    return (toolbar_windows_handle(child, budget) if wgc
-                            else owned_window(child.pid, title, budget))
+                    if not wgc:
+                        return owned_window(child.pid, title, budget)
+                    try:
+                        return toolbar_windows_handle(child, budget)
+                    except (OSError, RuntimeError, sp.SubprocessError):
+                        if sys.platform == "win32" and profile == "palette-unknown":
+                            report_windows_unknown_lookup_failure(child, log, report)
+                        raise
 
                 window = wait_owned(child, own_window, f"{phase} own window", deadline, profile)
                 if locked_window is None:
