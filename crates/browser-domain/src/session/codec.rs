@@ -17,7 +17,8 @@ use std::{
 
 use super::{BoundLayoutError, ProfileLayout};
 use crate::{
-    BrowserState, ProfileId, WorkspaceId, profile_storage_id::ProfileStorageId, split::Axis,
+    BrowserError, BrowserState, ProfileId, WorkspaceId, profile_catalog::ProfileBindings,
+    profile_storage_id::ProfileStorageId, split::Axis,
 };
 
 pub const MAX_SESSION_V1_BYTES: usize = 8 * 1024 * 1024;
@@ -55,6 +56,8 @@ impl WorkspaceAnchor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
     Binding(BoundLayoutError),
+    Workspace(BrowserError),
+    UnanchoredWorkspace(WorkspaceId),
     InvalidAnchors,
     InvalidHeader,
     UnsupportedVersion,
@@ -130,33 +133,36 @@ pub struct SplitV1 {
 
 type Anchors = HashMap<WorkspaceId, WorkspaceAnchor>;
 
-/// Preflight model counts and names before making an owned layout copy. The
-/// caller must already have verified the exact live regular profile binding.
+/// Resolve live catalog keys and check model counts and names before making
+/// an owned layout copy. The binding and its storage owner are already
+/// checked by the caller.
 pub(super) fn preflight(
     state: &BrowserState,
+    bindings: &ProfileBindings,
     profile_id: ProfileId,
-    supplied: &[(WorkspaceId, WorkspaceAnchor)],
+    storage_id: ProfileStorageId,
 ) -> Result<Anchors, CodecError> {
     let spaces = state
         .profile(profile_id)
         .ok_or(CodecError::InvalidAnchors)?
         .workspace_ids();
-    if spaces.len().max(supplied.len()) > MAX_WORKSPACES {
+    if spaces.len() > MAX_WORKSPACES {
         return Err(CodecError::LimitExceeded);
-    }
-    if spaces.len() != supplied.len() {
-        return Err(CodecError::InvalidAnchors);
     }
     let mut anchors = HashMap::with_capacity(spaces.len());
     let mut unique = HashSet::with_capacity(spaces.len());
-    for &(id, anchor) in supplied {
-        if !spaces.contains(&id)
-            || state
-                .workspace(id)
-                .is_none_or(|space| space.profile_id() != profile_id)
-            || anchors.insert(id, anchor).is_some()
-            || !unique.insert(anchor)
-        {
+    for &id in spaces {
+        let (owner, key) = state
+            .workspace_catalog_anchor(bindings, profile_id, id)
+            .map_err(CodecError::Workspace)?
+            .ok_or(CodecError::UnanchoredWorkspace(id))?;
+        if owner != storage_id {
+            return Err(CodecError::Workspace(
+                BrowserError::WorkspaceStorageMismatch,
+            ));
+        }
+        let anchor = WorkspaceAnchor(key);
+        if anchors.insert(id, anchor).is_some() || !unique.insert(anchor) {
             return Err(CodecError::InvalidAnchors);
         }
     }

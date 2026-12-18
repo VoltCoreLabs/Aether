@@ -12,7 +12,7 @@ use browser_domain::{
     registry::Registry,
     session::{
         RestoreLayoutError, SessionV1RestoreError,
-        codec::{SessionV1, WorkspaceAnchor, decode_session_v1},
+        codec::{SessionV1, decode_session_v1},
     },
     split::{Axis, Split},
 };
@@ -77,23 +77,7 @@ fn add_space(
 }
 
 fn encode(state: &BrowserState, bindings: &ProfileBindings, profile: ProfileId) -> Vec<u8> {
-    let anchors = state
-        .profile(profile)
-        .unwrap()
-        .workspace_ids()
-        .iter()
-        .map(|&space| {
-            let (storage, key) = state
-                .workspace_catalog_anchor(bindings, profile, space)
-                .unwrap()
-                .unwrap();
-            assert_eq!(storage, owner());
-            (space, WorkspaceAnchor::new(key.get()).unwrap())
-        })
-        .collect::<Vec<_>>();
-    state
-        .encode_session_v1(bindings, profile, &anchors)
-        .unwrap()
+    state.encode_session_v1(bindings, profile).unwrap()
 }
 
 fn source() -> (BrowserState, ProfileBindings, Vec<u8>) {
