@@ -5,6 +5,9 @@ include!("../src/window.rs");
 #[path = "toolbar_smoke/startup.rs"]
 mod startup;
 
+#[path = "toolbar_smoke/appearance_focus.rs"]
+mod appearance_focus;
+
 use std::time::{Duration, Instant};
 
 struct KeyboardProbe {
@@ -1321,6 +1324,9 @@ fn main() {
         );
     }
     if palette_history::try_run() {
+        return;
+    }
+    if appearance_focus::try_run() {
         return;
     }
     let command_palette = std::env::args_os()

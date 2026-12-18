@@ -626,6 +626,41 @@ jobs:
             ${{ runner.temp }}/aether-owned-palette-history/evidence.json
           retention-days: 7
           if-no-files-found: error
+      - name: Verify the native Appearance keyboard focus
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_THEME: light
+          AETHER_TOOLBAR_DENSITY: standard
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows)
+              temp=$(cygpath -u "$RUNNER_TEMP")
+              host=apps/engine-host/target/debug/aether-engine-host.exe
+              smoke=target/debug/examples/toolbar_smoke.exe
+              command=("$smoke")
+              ;;
+            Linux)
+              temp="$RUNNER_TEMP"
+              host=apps/engine-host/target/debug/aether-engine-host
+              smoke=target/debug/examples/toolbar_smoke
+              command=(xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke")
+              ;;
+            *) echo 'Appearance focus requires a hosted Windows/Linux runner'; exit 1 ;;
+          esac
+          test -s "$host" && test -s "$smoke"
+          products=$(sha256sum "$host" "$smoke")
+          echo "Aether Appearance pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          echo "$products"
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW
+          report=$(mktemp "$temp/aether-appearance-focus.XXXXXX")
+          "${command[@]}" --appearance-keyboard-focus-ci | tee "$report"
+          expected='Aether: Appearance opened on the selected density, Tab escaped, selection and Escape restored focus'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+          test "$(sha256sum "$host" "$smoke")" = "$products"
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host
