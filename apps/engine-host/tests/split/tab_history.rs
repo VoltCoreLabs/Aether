@@ -19,7 +19,7 @@ fn next_url(pipe: &mut Pipe) -> (View, String) {
     }
 }
 
-fn click_start_link(pipe: &mut Pipe, first: Frame, focus: FocusGeneration) {
+pub(super) fn click_start_link(pipe: &mut Pipe, first: Frame, focus: FocusGeneration) {
     let target = first.key().tag.surface;
     let mut point = link(&first);
     pipe.ack(first);

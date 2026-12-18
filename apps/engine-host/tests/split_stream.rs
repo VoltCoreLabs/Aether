@@ -460,6 +460,7 @@ fn a_default_build_does_not_silently_run_ae01_for_an_ae02_request() {
 #[cfg(feature = "split-v2")]
 mod split {
     mod tab_history;
+    mod tab_reload;
 
     use super::*;
     use render_bridge::control::Control;

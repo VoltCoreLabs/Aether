@@ -229,6 +229,9 @@ pub enum Change {
     Select(View),
     SetSplit(bool),
     Resize(Surface, Viewport),
+    /// Reload in place on a matching host, which must support this command.
+    /// Applied acknowledges dispatch, not a completed load.
+    Reload(View),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +410,10 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                         _ => b's',
                     }
                 }
+                Change::Reload(view) => {
+                    push_view(&mut body, *view);
+                    b'l'
+                }
                 Change::SetSplit(enabled) => {
                     body.push(u8::from(*enabled));
                     b'p'
@@ -466,13 +473,14 @@ pub fn read_command(
     let mut storage = [0; MAX_COMMAND_BYTES];
     let mut body = read_body(input, &mut storage, len)?;
     let command = match tag {
-        b'o' | b'c' | b's' | b'p' | b'r' => {
+        b'o' | b'c' | b's' | b'p' | b'r' | b'l' => {
             let request = body.request()?;
             let change = match tag {
                 b'o' => Change::Open(body.view()?),
                 b'c' => Change::Close(body.view()?),
                 b's' => Change::Select(body.view()?),
                 b'p' => Change::SetSplit(body.boolean()?),
+                b'l' => Change::Reload(body.view()?),
                 _ => Change::Resize(
                     body.surface()?,
                     Viewport::new(body.extent()?, f32::from_le_bytes(body.take()?))

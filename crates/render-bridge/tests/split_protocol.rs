@@ -143,6 +143,28 @@ fn commands_round_trip_with_exact_routes_and_request_ids() {
 }
 
 #[test]
+fn reload_has_its_own_fixed_wire_tag_and_exact_requested_view() {
+    let sid = id(7);
+    let body = Command::Change(
+        RequestId::new(31).unwrap(),
+        Change::Reload(view(Slot::B, 9)),
+    );
+    let request = message(sid, body);
+    let mut wire = Vec::new();
+    split::write_command(&mut wire, &request).unwrap();
+    assert_eq!(&wire[..5], b"l\x11\0\0\0");
+    let mut stream = &wire[..];
+    assert_eq!(
+        split::read_command(&mut stream, sid).unwrap(),
+        Some(request)
+    );
+    assert!(stream.is_empty());
+    wire[1] += 1;
+    wire.push(0);
+    assert!(split::read_command(&mut &wire[..], sid).is_err());
+}
+
+#[test]
 fn history_requests_round_trip_for_exact_views() {
     let sid = id(7);
     for (direction, slot, kind) in [
