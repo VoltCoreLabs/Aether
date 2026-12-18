@@ -1,12 +1,18 @@
+use std::num::NonZeroU128;
+
 use browser_domain::{
     BrowserCommand::{
         ActivateTab, CloseTab, CreateFolder, CreatePrivateProfile, CreateProfile, CreateWorkspace,
-        OpenTab, OpenWindow, SetFolderCollapsed, SetSplit, SetTabFolder,
+        MoveWorkspace, OpenTab, OpenWindow, RemoveEmptyWorkspace, RenameWorkspace,
+        SetFolderCollapsed, SetSplit, SetTabFolder,
     },
-    BrowserState, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
+    BrowserError, BrowserState, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
     profile_catalog::{ProfileBindings, ProfileCatalog},
     profile_storage_id::ProfileStorageId,
-    session::codec::{CodecError, MAX_SESSION_V1_BYTES, WorkspaceAnchor, decode_session_v1},
+    session::{
+        BoundLayoutError,
+        codec::{CodecError, MAX_SESSION_V1_BYTES, WorkspaceAnchor, decode_session_v1},
+    },
     split::{Axis, Split},
 };
 
@@ -50,7 +56,7 @@ const GOLDEN_EMPTY: &[u8] = &[
 fn golden_payload_preserves_an_empty_profile_without_live_ids() {
     let state = regular(profile(9));
     let bytes = state
-        .encode_session_v1(&bindings(&state, profile(9)), profile(9), &[])
+        .encode_session_v1(&bindings(&state, profile(9)), profile(9))
         .unwrap();
     assert_eq!(bytes, GOLDEN_EMPTY);
     let decoded = decode_session_v1(GOLDEN_EMPTY, storage(42)).unwrap();
@@ -59,20 +65,45 @@ fn golden_payload_preserves_an_empty_profile_without_live_ids() {
     assert!(decoded.windows().is_empty());
 }
 
-fn graph(offset: u64) -> (BrowserState, ProfileId, [(WorkspaceId, WorkspaceAnchor); 3]) {
+// Captured before catalog-derived encoding with this synthetic topology.
+const GOLDEN_GRAPH: &[u8] = &[
+    0x41, 0x45, 0x54, 0x48, 0x53, 0x45, 0x53, 0x53, 0x01, 0x00, 0xba, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x6f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x00, 0x00, 0x00, 0xd0,
+    0xa0, 0xd0, 0xb0, 0xd0, 0xb1, 0xd0, 0xbe, 0xd1, 0x82, 0xd0, 0xb0, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0xe6, 0x9c, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x03,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x25, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn graph(offset: u64) -> (BrowserState, ProfileId) {
     let owner = profile(offset + 1);
     let [work, empty, other] = [1, 2, 3].map(|n| space(offset + n));
     let [first, second, third] = [1, 2, 3].map(|n| WindowId::new(offset + n).unwrap());
     let [a, b, c, closed, elsewhere] = [1, 2, 3, 4, 5].map(|n| TabId::new(offset + n).unwrap());
     let [parent, child] = [1, 2].map(|n| FolderId::new(offset + n).unwrap());
     let mut state = regular(owner);
-    for (id, name) in [(work, "Work"), (empty, "Empty"), (other, "Other")] {
+    let catalog = bindings(&state, owner);
+    for (id, name, key) in [
+        (work, "Work", 111),
+        (empty, "Empty", 222),
+        (other, "Other", 333),
+    ] {
         state
-            .dispatch(CreateWorkspace {
+            .create_catalog_workspace(
+                &catalog,
+                owner,
                 id,
-                profile_id: owner,
-                name: name.into(),
-            })
+                name.into(),
+                (storage(42), NonZeroU128::new(key).unwrap()),
+            )
             .unwrap();
     }
     for (id, workspace_id) in [(first, work), (second, other), (third, work)] {
@@ -148,28 +179,20 @@ fn graph(offset: u64) -> (BrowserState, ProfileId, [(WorkspaceId, WorkspaceAncho
     ] {
         state.dispatch(command).unwrap();
     }
-    (
-        state,
-        owner,
-        [
-            (work, anchor(111)),
-            (empty, anchor(222)),
-            (other, anchor(333)),
-        ],
-    )
+    (state, owner)
 }
 
 #[test]
 fn canonical_payload_preserves_the_graph_without_reusing_runtime_numbers() {
-    let (source, owner, anchors) = graph(0);
+    let (source, owner) = graph(0);
     let bytes = source
-        .encode_session_v1(&bindings(&source, owner), owner, &anchors)
+        .encode_session_v1(&bindings(&source, owner), owner)
         .unwrap();
-    let (renumbered, new_owner, mut new_anchors) = graph(4000);
-    new_anchors.reverse(); // the binding list is a set, not the workspace display order
+    let (renumbered, new_owner) = graph(4000);
     let renamed = renumbered
-        .encode_session_v1(&bindings(&renumbered, new_owner), new_owner, &new_anchors)
+        .encode_session_v1(&bindings(&renumbered, new_owner), new_owner)
         .unwrap();
+    assert_eq!(bytes, GOLDEN_GRAPH);
     assert_eq!(bytes, renamed);
 
     let out = decode_session_v1(&bytes, storage(42)).unwrap();
@@ -217,38 +240,13 @@ fn canonical_payload_preserves_the_graph_without_reusing_runtime_numbers() {
 }
 
 #[test]
-fn live_owner_and_complete_unique_workspace_anchors_are_required_before_encoding() {
-    let (source, owner, anchors) = graph(0);
+fn encoding_rejects_unanchored_workspace_and_unverified_bindings_before_capture() {
+    let (mut source, owner) = graph(0);
     let known = bindings(&source, owner);
-    assert!(WorkspaceAnchor::new(0).is_none());
-    assert_eq!(
-        source.encode_session_v1(&known, owner, &anchors[..2]),
-        Err(CodecError::InvalidAnchors)
-    );
-    let mut same_durable = anchors;
-    same_durable[2].1 = same_durable[0].1;
-    assert_eq!(
-        source.encode_session_v1(&known, owner, &same_durable),
-        Err(CodecError::InvalidAnchors)
-    );
-    let mut same_live = anchors;
-    same_live[2].0 = same_live[0].0;
-    assert_eq!(
-        source.encode_session_v1(&known, owner, &same_live),
-        Err(CodecError::InvalidAnchors)
-    );
-    let mut wrong = anchors;
-    wrong[2].0 = space(99);
-    assert_eq!(
-        source.encode_session_v1(&known, owner, &wrong),
-        Err(CodecError::InvalidAnchors)
-    );
+    let (independent, _) = graph(0);
+    let stale = Err(CodecError::Binding(BoundLayoutError::UnverifiedBinding));
+    assert_eq!(independent.encode_session_v1(&known, owner), stale);
 
-    let (independent, _, _) = graph(0);
-    assert!(matches!(
-        independent.encode_session_v1(&known, owner, &anchors),
-        Err(CodecError::Binding(_))
-    ));
     let mut private = BrowserState::default();
     private
         .dispatch(CreatePrivateProfile {
@@ -256,10 +254,91 @@ fn live_owner_and_complete_unique_workspace_anchors_are_required_before_encoding
             name: "Private fixture".into(),
         })
         .unwrap();
-    assert!(matches!(
-        private.encode_session_v1(&known, owner, &anchors),
-        Err(CodecError::Binding(_))
-    ));
+    assert_eq!(private.encode_session_v1(&known, owner), stale);
+
+    let different_storage = storage(43);
+    let wrong = ProfileCatalog::from_entries([(different_storage, "Other owner".into())])
+        .unwrap()
+        .bind_profiles(&source, [(different_storage, owner)])
+        .unwrap();
+    assert_eq!(
+        source.encode_session_v1(&wrong, owner),
+        Err(CodecError::Workspace(
+            BrowserError::WorkspaceStorageMismatch
+        ))
+    );
+
+    let legacy = space(99);
+    source
+        .dispatch(CreateWorkspace {
+            id: legacy,
+            profile_id: owner,
+            name: "Legacy".into(),
+        })
+        .unwrap();
+    let before = source.clone();
+    assert_eq!(
+        source.encode_session_v1(&known, owner),
+        Err(CodecError::UnanchoredWorkspace(legacy))
+    );
+    assert_eq!(source, before);
+}
+
+#[test]
+fn canonical_windows_follow_issued_anchors_after_rename_reorder_and_removal() {
+    let (mut source, owner) = graph(0);
+    let known = bindings(&source, owner);
+    for command in [
+        RenameWorkspace {
+            id: space(1),
+            profile_id: owner,
+            name: "New name".into(),
+        },
+        MoveWorkspace {
+            profile_id: owner,
+            workspace_id: space(2),
+            before: Some(space(1)),
+        },
+    ] {
+        source.dispatch(command).unwrap();
+    }
+    let bytes = source.encode_session_v1(&known, owner).unwrap();
+    let reordered = decode_session_v1(&bytes, storage(42)).unwrap();
+    assert!(reordered.workspaces().iter().map(|w| w.anchor).eq([
+        anchor(222),
+        anchor(111),
+        anchor(333)
+    ]));
+    assert!(
+        reordered
+            .windows()
+            .iter()
+            .map(|w| reordered.workspaces()[w.workspace_index].anchor)
+            .eq([anchor(111), anchor(333), anchor(111)])
+    );
+
+    source
+        .dispatch(RemoveEmptyWorkspace {
+            profile_id: owner,
+            workspace_id: space(2),
+        })
+        .unwrap();
+    let bytes = source.encode_session_v1(&known, owner).unwrap();
+    let without_retired = decode_session_v1(&bytes, storage(42)).unwrap();
+    assert!(
+        without_retired
+            .workspaces()
+            .iter()
+            .map(|w| w.anchor)
+            .eq([anchor(111), anchor(333)])
+    );
+    assert!(
+        without_retired
+            .windows()
+            .iter()
+            .map(|w| without_retired.workspaces()[w.workspace_index].anchor)
+            .eq([anchor(111), anchor(333), anchor(111)])
+    );
 }
 
 #[test]
@@ -300,15 +379,22 @@ fn rejects_truncation_trailing_unknown_versions_other_owners_and_length_budgets(
 
 #[test]
 fn rejects_malformed_anchor_folder_and_cross_workspace_references() {
-    let (state, owner, anchors) = graph(0);
+    let (state, owner) = graph(0);
     let payload = state
-        .encode_session_v1(&bindings(&state, owner), owner, &anchors)
+        .encode_session_v1(&bindings(&state, owner), owner)
         .unwrap();
     // First workspace key starts at 34; first folder starts at 54.
     let mut zero_anchor = payload.clone();
     zero_anchor[34..50].fill(0);
     assert_eq!(
         decode_session_v1(&zero_anchor, storage(42)),
+        Err(CodecError::InvalidAnchors)
+    );
+    let mut duplicate_key = payload.clone();
+    // Workspace 2 follows the first workspace's two folder records.
+    duplicate_key[87..103].copy_from_slice(&payload[34..50]);
+    assert_eq!(
+        decode_session_v1(&duplicate_key, storage(42)),
         Err(CodecError::InvalidAnchors)
     );
     let mut forward_parent = payload.clone();
@@ -345,9 +431,9 @@ fn rejects_malformed_anchor_folder_and_cross_workspace_references() {
 
 #[test]
 fn rejects_bad_recency_closed_count_and_split_codes_in_own_window() {
-    let (state, owner, anchors) = graph(0);
+    let (state, owner) = graph(0);
     let encoded = state
-        .encode_session_v1(&bindings(&state, owner), owner, &anchors)
+        .encode_session_v1(&bindings(&state, owner), owner)
         .unwrap();
     let first_window = 54 + 21 + 12 + 40 + 4;
     let mru = first_window + 12 + (3 + 1) * 4;
@@ -415,7 +501,7 @@ fn aggregate_tab_budget_applies_even_when_each_window_is_valid_and_payload_is_sm
 
 #[test]
 fn encoder_rejects_over_budget_folder_labels_instead_of_truncating() {
-    let (mut state, owner, anchors) = graph(0);
+    let (mut state, owner) = graph(0);
     state
         .dispatch(CreateFolder {
             id: FolderId::new(3).unwrap(),
@@ -427,7 +513,7 @@ fn encoder_rejects_over_budget_folder_labels_instead_of_truncating() {
         .unwrap();
     let original = state.clone();
     assert_eq!(
-        state.encode_session_v1(&bindings(&state, owner), owner, &anchors),
+        state.encode_session_v1(&bindings(&state, owner), owner),
         Err(CodecError::LimitExceeded)
     );
     assert_eq!(state, original);
