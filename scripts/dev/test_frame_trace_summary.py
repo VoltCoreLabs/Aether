@@ -35,26 +35,33 @@ class FrameTraceSummaryTest(unittest.TestCase):
         )
         self.assertEqual((report.received, report.callbacks, report.skipped, report.unresolved), (6, 1, 4, 1))
         self.assertEqual(report.skips, (("closed", 1), ("hidden", 1), ("retired", 1), ("superseded", 1)))
-        self.assertEqual((report.p50_us, report.p95_us), (14, 14))
+        self.assertEqual((report.p50_us, report.p95_us, report.p99_us), (14, 14, 14))
         self.assertNotIn("private-not-for-report", report.format())
 
     def test_nearest_rank_for_completed_callbacks_only(self):
-        entries = [event for seq in range(1, 21) for event in (received(seq), callback(seq, 21 - seq))]
-        entries.extend((received(21), skipped(21, b"closed")))
+        entries = [event for seq in range(1, 101) for event in (received(seq), callback(seq, 101 - seq))]
+        entries.extend((received(101), skipped(101, b"closed")))
         report = digest(*entries)
-        self.assertEqual((report.p50_us, report.p95_us), (10, 19))
-        self.assertEqual(report.callbacks, 20)
+        self.assertEqual((report.p50_us, report.p95_us, report.p99_us), (50, 95, 99))
+        self.assertEqual(report.callbacks, 100)
+        self.assertEqual(
+            report.format(),
+            "GPUI next-frame callbacks: received=101 callbacks=100 skipped=1 "
+            "skip_reasons=closed:1 unresolved=0; receive_to_callback "
+            "p50_us=50 p95_us=95 p99_us=99",
+        )
 
     def test_no_completed_callbacks_is_not_a_zero_duration(self):
         report = digest(received(1), skipped(1, b"retired"), received(2))
         self.assertIsNone(report.p50_us)
         self.assertIsNone(report.p95_us)
-        self.assertIn("p50_us=n/a", report.format())
+        self.assertIsNone(report.p99_us)
+        self.assertTrue(report.format().endswith("p50_us=n/a p95_us=n/a p99_us=n/a"))
         self.assertEqual(report.unresolved, 1)
 
     def test_zero_microseconds_is_a_valid_completed_measurement(self):
         report = digest(received(1), callback(1, 0))
-        self.assertEqual((report.p50_us, report.p95_us), (0, 0))
+        self.assertEqual((report.p50_us, report.p95_us, report.p99_us), (0, 0, 0))
 
     def test_duplicate_or_concatenated_streams_are_not_counted(self):
         with self.assertRaisesRegex(TraceError, "duplicate frame receipt"):
