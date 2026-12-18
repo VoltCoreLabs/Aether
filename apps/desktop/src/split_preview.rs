@@ -583,7 +583,12 @@ impl Render for Preview {
             .flex_col()
             .gap(px(12.))
             .m(px(16.))
-            .child(div().role(Role::Status).child(status))
+            .child(
+                div()
+                    .id("local-split-status")
+                    .role(Role::Status)
+                    .child(status),
+            )
             .when(ready, |root| {
                 root.child(div().flex().gap(px(12.)).children(SLOTS.map(|slot| {
                     let i = index(slot);
