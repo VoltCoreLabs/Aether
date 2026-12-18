@@ -556,6 +556,76 @@ jobs:
               "${linux_toolbar[@]}" --restart-after-disconnect --hidden
           fi
           sha256sum --check "$scratch/products.sha256"
+      - name: Verify stock engine history through the native command palette
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP"
+          case "$RUNNER_OS" in
+            Windows)
+              evidence=$(cygpath -u "$evidence")
+              host=apps/engine-host/target/debug/aether-engine-host.exe
+              smoke=target/debug/examples/toolbar_smoke.exe
+              for dll in libEGL.dll libGLESv2.dll; do
+                test -s "apps/engine-host/target/debug/$dll"
+              done
+              ;;
+            Linux)
+              host=apps/engine-host/target/debug/aether-engine-host
+              smoke=target/debug/examples/toolbar_smoke
+              ;;
+            *) echo 'Palette history smoke requires a supported native runner'; exit 1 ;;
+          esac
+          test -f "$host" && test -s "$host"
+          test -f "$smoke" && test -s "$smoke"
+          echo "Aether palette history pr_head_sha=$AETHER_PR_HEAD_SHA checkout_sha=$(git rev-parse --verify HEAD)"
+          sha256sum "$host" "$smoke"
+          unset AETHER_ENGINE_HOST AETHER_WEBVIEW AETHER_OWN_WINDOW_CAPTURE_DIR
+
+          run_probe() {
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              "$smoke" "$1"
+            else
+              xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' "$smoke" "$1"
+            fi
+          }
+          report="$evidence/aether-palette-reported-history.log"
+          run_probe --palette-history-controls | tee "$report"
+          expected='Aether: stock palette Back/Forward, restored focus and EOF passed'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+
+          report="$evidence/aether-palette-unknown-history.log"
+          run_probe --palette-history-unknown | tee "$report"
+          expected='Aether: stock palette left Unknown history unavailable'
+          test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+      - name: Capture stock Known and Unknown command palette history
+        timeout-minutes: 2
+        env:
+          AETHER_GPU: '0'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) python -X utf8 scripts/dev/owned-x11-smoke.py --palette-history-preview-windows ;;
+            Linux) python3 -X utf8 scripts/dev/owned-x11-smoke.py --palette-history-preview ;;
+            *) echo 'Owned palette capture needs a native Windows/Linux runner'; exit 1 ;;
+          esac
+      - name: Upload the owned command palette history captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-owned-palette-history-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-owned-palette-history/known-back.png
+            ${{ runner.temp }}/aether-owned-palette-history/known-forward.png
+            ${{ runner.temp }}/aether-owned-palette-history/unknown.png
+            ${{ runner.temp }}/aether-owned-palette-history/evidence.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Verify the Servo fixture with software rendering
         if: runner.os == 'Linux'
         working-directory: apps/engine-host

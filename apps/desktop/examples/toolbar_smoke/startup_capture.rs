@@ -9,9 +9,12 @@ use std::{
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     Held,
     Ready,
+    KnownBack,
+    KnownForward,
+    Unknown,
 }
 
 impl Phase {
@@ -19,6 +22,9 @@ impl Phase {
         match self {
             Self::Held => "held",
             Self::Ready => "ready",
+            Self::KnownBack => "known-back",
+            Self::KnownForward => "known-forward",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -32,14 +38,28 @@ struct Geometry {
     radius: u32,
 }
 
-pub(super) struct WindowCapture {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CaptureGeometry {
+    Toolbar(Geometry),
+    Palette([u32; 8]),
+}
+
+pub(crate) struct WindowCapture {
     directory: PathBuf,
-    geometry: Option<Geometry>,
+    geometry: Option<CaptureGeometry>,
     pending: Option<Phase>,
 }
 
 impl WindowCapture {
     pub(super) fn from_hosted_ci() -> io::Result<Self> {
+        Self::from_hosted_directory("AETHER_STARTUP_CAPTURE_DIR")
+    }
+
+    pub(crate) fn palette_from_hosted_ci() -> io::Result<Self> {
+        Self::from_hosted_directory("AETHER_PALETTE_CAPTURE_DIR")
+    }
+
+    fn from_hosted_directory(variable: &str) -> io::Result<Self> {
         let invalid =
             || io::Error::other("toolbar capture requires a fresh owned hosted CI directory");
         let os = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -52,9 +72,7 @@ impl WindowCapture {
             return Err(invalid());
         }
         let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or_else(invalid)?).canonicalize()?;
-        let directory =
-            PathBuf::from(env::var_os("AETHER_STARTUP_CAPTURE_DIR").ok_or_else(invalid)?)
-                .canonicalize()?;
+        let directory = PathBuf::from(env::var_os(variable).ok_or_else(invalid)?).canonicalize()?;
         if directory == temp
             || !directory.starts_with(&temp)
             || fs::read_dir(&directory)?.next().is_some()
@@ -74,32 +92,94 @@ impl WindowCapture {
         window: &mut Window,
         metrics: ToolbarMetrics,
     ) -> io::Result<bool> {
-        if !window.is_visible() {
+        if !matches!(phase, Phase::Held | Phase::Ready) {
+            return Err(io::Error::other("invalid startup toolbar capture phase"));
+        }
+        let Some((scale, w, h, _)) = viewport(window)? else {
             return Ok(false);
-        }
-        let scale = window.scale_factor();
-        let view = window.viewport_size();
-        let (w, h) = (
-            f32::from(view.width) * scale,
-            f32::from(view.height) * scale,
-        );
-        if !(0.75..=1.5).contains(&scale)
-            || !(320. ..=1250.).contains(&w)
-            || !(240. ..=750.).contains(&h)
-        {
-            return Err(io::Error::other(
-                "toolbar capture viewport outside owned bounds",
-            ));
-        }
+        };
         let px = |value: f32| (value * scale).round() as u32;
         let geometry = Geometry {
-            width: w.round() as u32,
-            height: h.round() as u32,
+            width: w,
+            height: h,
             centers: [0., 1., 2.]
                 .map(|column| px(8. + metrics.button / 2. + column * (metrics.button + 4.))),
             row: px(metrics.height / 2.),
             radius: px(metrics.icon / 2. + 1.),
         };
+        self.receive(phase, window, CaptureGeometry::Toolbar(geometry), || {
+            let Geometry {
+                width,
+                height,
+                centers: [back, forward, reload],
+                row,
+                radius,
+            } = geometry;
+            let colors = Theme::Light.palette(false);
+            format!(
+                "toolbar-v1 {} {} {width} {height} {back} {forward} {reload} {row} {radius} {:06x} {:06x}\n",
+                std::process::id(),
+                phase.name(),
+                colors.secondary,
+                colors.text,
+            )
+        })
+    }
+
+    pub(crate) fn palette_checkpoint(
+        &mut self,
+        phase: Phase,
+        window: &mut Window,
+        metrics: ToolbarMetrics,
+    ) -> io::Result<bool> {
+        if !matches!(
+            phase,
+            Phase::KnownBack | Phase::KnownForward | Phase::Unknown
+        ) {
+            return Err(io::Error::other("invalid palette capture phase"));
+        }
+        let Some((scale, w, h, logical_width)) = viewport(window)? else {
+            return Ok(false);
+        };
+        let px = |value: f32| (value * scale).round() as u32;
+        let dialog_width = (logical_width - 16.).clamp(0., 640.);
+        let left = (logical_width - dialog_width) / 2.;
+        let top = metrics.height + 8.;
+        // Match the real dialog: inset 8 plus border 1, 36 px search box,
+        // 4 px gap, then 44 px rows separated by 2 px. No paint is added.
+        let first_row = top + 9. + 36. + 4. + 22.;
+        let points = [
+            w,
+            h,
+            px(logical_width / 2.),
+            px(top + 10.),
+            px(first_row),
+            px(first_row + 2. * 46.),
+            px(left + 20.),
+            px(10.),
+        ];
+        self.receive(phase, window, CaptureGeometry::Palette(points), || {
+            let [w, h, x, search, first, third, label, radius] = points;
+            let colors = Theme::Light.palette(false);
+            format!(
+                "palette-v1 {} {} {w} {h} {x} {search} {first} {third} {label} {radius} {:06x} {:06x} {:06x} {:06x}\n",
+                std::process::id(),
+                phase.name(),
+                colors.accent,
+                colors.active,
+                colors.surface,
+                colors.text,
+            )
+        })
+    }
+
+    fn receive(
+        &mut self,
+        phase: Phase,
+        window: &mut Window,
+        geometry: CaptureGeometry,
+        receipt: impl FnOnce() -> String,
+    ) -> io::Result<bool> {
         if self.geometry.is_some_and(|previous| previous != geometry)
             || self.pending.is_some_and(|pending| pending != phase)
         {
@@ -129,20 +209,7 @@ impl WindowCapture {
         }
         if self.pending.is_none() {
             let marker = self.directory.join(format!("{name}.ready"));
-            let Geometry {
-                width,
-                height,
-                centers: [back, forward, reload],
-                row,
-                radius,
-            } = geometry;
-            let colors = Theme::Light.palette(false);
-            let receipt = format!(
-                "toolbar-v1 {} {name} {width} {height} {back} {forward} {reload} {row} {radius} {:06x} {:06x}\n",
-                std::process::id(),
-                colors.secondary,
-                colors.text,
-            );
+            let receipt = receipt();
             // Publish only after two native frame callbacks, as in history capture.
             // The observer must still verify pixels; this isn't a GPU present fence.
             window.on_next_frame(move |window, _| {
@@ -169,4 +236,28 @@ impl WindowCapture {
         }
         Ok(false)
     }
+}
+
+fn viewport(window: &Window) -> io::Result<Option<(f32, u32, u32, f32)>> {
+    if !window.is_visible() {
+        return Ok(None);
+    }
+    let scale = window.scale_factor();
+    let view = window.viewport_size();
+    let logical_width = f32::from(view.width);
+    let (w, h) = (logical_width * scale, f32::from(view.height) * scale);
+    if !(0.75..=1.5).contains(&scale)
+        || !(320. ..=1250.).contains(&w)
+        || !(240. ..=750.).contains(&h)
+    {
+        return Err(io::Error::other(
+            "toolbar capture viewport outside owned bounds",
+        ));
+    }
+    Ok(Some((
+        scale,
+        w.round() as u32,
+        h.round() as u32,
+        logical_width,
+    )))
 }
