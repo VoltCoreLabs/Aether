@@ -29,6 +29,31 @@ fn release(window: &mut Window, cx: &mut App, key: &'static str) -> bool {
         .default_prevented
 }
 
+fn audit_key(
+    entity: &Entity<StartPage>,
+    window: &mut Window,
+    cx: &mut App,
+    phase: &'static str,
+    dispatch: impl FnOnce(&mut Window, &mut App) -> bool,
+) {
+    let (observe, commands) = std::sync::mpsc::sync_channel::<Control>(8);
+    let live = entity
+        .update(cx, |page, _| page.input.replace(observe))
+        .expect("same live sender");
+    let handled = dispatch(window, cx);
+    assert!(
+        entity
+            .update(cx, |page, _| page.input.replace(live))
+            .is_some(),
+        "sidebar key audit lost the live sender"
+    );
+    assert!(handled, "sidebar chord {phase} was not consumed");
+    assert!(
+        commands.try_iter().next().is_none(),
+        "sidebar chord {phase} sent a control to the page"
+    );
+}
+
 fn assert_width(
     entity: &Entity<StartPage>,
     window: &Window,
@@ -99,31 +124,30 @@ pub(super) fn check(
 
     history_press(window, cx, "ctrl-l", None);
     history_press(window, cx, "escape", None);
+    // Resolve the preceding focus/layout work with the real sender in place.
+    window.draw(cx).clear(cx);
     assert!(web.is_focused(window));
     for expected in [sidebar::RAIL_WIDTH, before.current] {
-        // Observe only the synchronous chord, never replace the live host nor
-        // intercept the layout's ordinary Resize after the next draw.
-        let (observe, commands) = std::sync::mpsc::sync_channel::<Control>(8);
-        let live = entity
-            .update(cx, |page, _| page.input.replace(observe))
-            .expect("same live sender");
-        assert!(press(window, cx, "ctrl-b", false));
-        assert!(release(window, cx, "ctrl-b"));
+        audit_key(entity, window, cx, "Down", |window, cx| {
+            press(window, cx, "ctrl-b", false)
+        });
+        // GPUI draws a dirty window before dispatching the next key, including
+        // KeyUp. Commit the real dock resize with the live sender restored
+        // between the two isolated input audits, not through either audit.
+        window.draw(cx).clear(cx);
+        assert_width(entity, window, cx, side, expected);
         assert!(
-            entity
-                .update(cx, |page, _| page.input.replace(live))
-                .is_some()
+            web.is_focused(window),
+            "sidebar layout moved WebContent focus"
         );
-        assert!(
-            commands.try_iter().next().is_none(),
-            "sidebar chord leaked to the page"
-        );
+
+        audit_key(entity, window, cx, "Up", |window, cx| {
+            release(window, cx, "ctrl-b")
+        });
         assert!(
             web.is_focused(window),
             "focus outside the sidebar must not move"
         );
-        window.draw(cx).clear(cx);
-        assert_width(entity, window, cx, side, expected);
         let page = entity.read(cx);
         assert!(
             window.window_handle().window_id() == owner
