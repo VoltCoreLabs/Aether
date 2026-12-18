@@ -21,7 +21,7 @@ const OPTIONS: [(&str, &str, ToolbarDensity); 3] = [
 
 pub(super) struct ToolbarAppearance {
     pub(super) expanded: bool,
-    trigger: FocusHandle,
+    pub(super) trigger: FocusHandle,
     options: [FocusHandle; OPTIONS.len()],
 }
 
@@ -31,6 +31,22 @@ impl ToolbarAppearance {
             expanded: false,
             trigger: cx.focus_handle().tab_stop(true),
             options: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        }
+    }
+
+    pub(super) fn density_focus(&self, current: ToolbarDensity) -> &FocusHandle {
+        OPTIONS
+            .iter()
+            .zip(&self.options)
+            .find_map(|((_, _, density), focus)| (*density == current).then_some(focus))
+            .unwrap_or(&self.trigger)
+    }
+
+    fn opening_focus(&self, current: ToolbarDensity, keyboard: bool) -> &FocusHandle {
+        if keyboard {
+            self.density_focus(current)
+        } else {
+            &self.trigger
         }
     }
 
@@ -61,12 +77,15 @@ impl ToolbarAppearance {
             .active(|style| style.bg(rgb(colors.active)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .on_key_down(cx.listener(Self::on_escape))
-            .on_click(cx.listener(|page, _, window, cx| {
+            .on_click(cx.listener(|page, event: &gpui::ClickEvent, window, cx| {
                 if page.appearance.expanded {
                     Self::close(page, window, cx);
                 } else {
                     page.appearance.expanded = true;
-                    window.focus(&page.appearance.trigger, cx);
+                    let focus = page
+                        .appearance
+                        .opening_focus(page.toolbar_density, event.is_keyboard());
+                    window.focus(focus, cx);
                     cx.notify();
                 }
             }))
@@ -242,7 +261,9 @@ mod tests {
 
                     send("enter", window, cx);
                     assert!(page.read(cx).appearance.expanded);
-                    send("tab", window, cx);
+                    assert!(page.read(cx).appearance.options[1].is_focused(window));
+                    assert_eq!(page.read(cx).toolbar_density, ToolbarDensity::Standard);
+                    send("shift-tab", window, cx);
                     assert!(page.read(cx).appearance.options[0].is_focused(window));
                     send("space", window, cx);
                     geometry(44., cx);
@@ -250,7 +271,8 @@ mod tests {
 
                     send("space", window, cx);
                     assert!(page.read(cx).appearance.expanded);
-                    for key in ["tab", "tab", "tab"] {
+                    assert!(page.read(cx).appearance.options[0].is_focused(window));
+                    for key in ["tab", "tab"] {
                         send(key, window, cx);
                     }
                     assert!(page.read(cx).appearance.options[2].is_focused(window));
@@ -259,7 +281,7 @@ mod tests {
                     assert!(page.read(cx).appearance.trigger.is_focused(window));
 
                     send("enter", window, cx);
-                    send("tab", window, cx);
+                    assert!(page.read(cx).appearance.options[2].is_focused(window));
                     send("escape", window, cx);
                     geometry(60., cx);
                     assert!(page.read(cx).appearance.trigger.is_focused(window));
