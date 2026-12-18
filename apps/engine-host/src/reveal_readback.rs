@@ -1,4 +1,4 @@
-//! The one unpublished AE02 reveal readback still owns buffer capacity until
+//! Each unpublished AE02 reveal readback owns its slot and buffer capacity until
 //! its producer replies or drops the callback, even after visibility changes.
 use render_bridge::split::{Extent, Surface};
 use std::cell::RefCell;
@@ -16,6 +16,64 @@ pub(super) struct Binding {
 pub(super) struct RevealMark {
     pub(super) binding: Binding,
     pub(super) visibility: u64,
+}
+
+/// Keep a mark only while its exact surface is visible. A new mark requires a
+/// hidden-to-visible transition of a surface that has already published pixels.
+pub(super) fn reveal_after_visibility_change(
+    previous: Option<RevealMark>,
+    before: Option<Binding>,
+    visible: Option<Binding>,
+    published: Option<Binding>,
+    visibility: &mut u64,
+) -> io::Result<Option<RevealMark>> {
+    let Some(binding) = visible else {
+        return Ok(None);
+    };
+    if before.is_none() && published == Some(binding) {
+        *visibility = visibility
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("AE02 visibility identity exhausted"))?;
+        return Ok(Some(RevealMark {
+            binding,
+            visibility: *visibility,
+        }));
+    }
+    Ok(previous.filter(|mark| mark.binding == binding))
+}
+
+/// Closing a peer may preserve an existing mark, but never starts a reveal.
+pub(super) fn retain_reveal_on_close(
+    mark: Option<RevealMark>,
+    before: Option<Binding>,
+    visible: Option<Binding>,
+) -> Option<RevealMark> {
+    mark.filter(|mark| before == Some(mark.binding) && visible == before)
+}
+
+/// Unpublished callbacks cannot be ACKed. They still occupy their own slot and
+/// share the same byte budget as the old leases until the producer is done.
+pub(super) fn blocks_frame<T>(
+    pending: &[Option<Readback<T>>; 2],
+    candidate: Binding,
+    leased: usize,
+    limit: usize,
+) -> bool {
+    if pending
+        .iter()
+        .flatten()
+        .any(|readback| readback.mark.binding.surface.view.slot == candidate.surface.view.slot)
+    {
+        return true;
+    }
+    pending
+        .iter()
+        .flatten()
+        .try_fold(leased, |bytes, readback| {
+            bytes.checked_add(readback.mark.binding.extent.rgba_bytes())
+        })
+        .and_then(|bytes| bytes.checked_add(candidate.extent.rgba_bytes()))
+        .is_none_or(|bytes| bytes > limit)
 }
 
 pub(super) type Reply<T> = Rc<RefCell<Option<T>>>;
@@ -55,12 +113,6 @@ impl<T> Readback<T> {
             reply,
             phase: Phase::Current,
         }
-    }
-
-    pub(super) fn blocks_frame(&self, candidate: Binding, leased: usize, limit: usize) -> bool {
-        let binding = self.mark.binding;
-        binding.surface.view.slot == candidate.surface.view.slot
-            || leased + binding.extent.rgba_bytes() + candidate.extent.rgba_bytes() > limit
     }
 
     pub(super) fn next_wake(&self, now: Instant) -> Option<Duration> {
@@ -141,7 +193,11 @@ impl<T> Readback<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use render_bridge::split::{BindingGeneration, SizeGeneration, Slot, View};
+    use render_bridge::split::{
+        BindingGeneration, Command, FrameCredits, FrameKey, FrameSequence, FrameTag, Message,
+        SessionId, SizeGeneration, Slot, View,
+    };
+    use std::num::NonZeroUsize;
 
     fn mark(slot: Slot, visibility: u64) -> RevealMark {
         RevealMark {
@@ -161,6 +217,257 @@ mod tests {
             },
             visibility,
         }
+    }
+
+    #[test]
+    fn only_a_hidden_to_visible_exact_published_binding_starts_a_reveal() {
+        let a = mark(Slot::A, 1).binding;
+        let wrong_extent = Binding {
+            extent: mark(Slot::B, 1).binding.extent,
+            ..a
+        };
+        let wrong_size = Binding {
+            surface: Surface {
+                size: SizeGeneration::new(1).unwrap(),
+                ..a.surface
+            },
+            ..a
+        };
+        let wrong_view = Binding {
+            surface: Surface {
+                view: View {
+                    generation: BindingGeneration::new(2).unwrap(),
+                    ..a.surface.view
+                },
+                ..a.surface
+            },
+            ..a
+        };
+        let mut visibility = 0;
+        for previous in [None, Some(wrong_extent), Some(wrong_size), Some(wrong_view)] {
+            assert!(
+                reveal_after_visibility_change(None, None, Some(a), previous, &mut visibility)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            reveal_after_visibility_change(None, Some(a), Some(a), Some(a), &mut visibility)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(visibility, 0);
+        let fresh =
+            reveal_after_visibility_change(None, None, Some(a), Some(a), &mut visibility).unwrap();
+        assert!(fresh == Some(mark(Slot::A, 1)));
+        assert_eq!(visibility, 1);
+    }
+
+    #[test]
+    fn hide_then_return_in_one_batch_cannot_publish_the_old_callback() {
+        let a = mark(Slot::A, 1);
+        let b = mark(Slot::B, 2);
+        let mut visibility = 2;
+        let hidden = reveal_after_visibility_change(
+            Some(a),
+            Some(a.binding),
+            None,
+            Some(a.binding),
+            &mut visibility,
+        )
+        .unwrap();
+        assert!(hidden.is_none());
+        let unchanged = reveal_after_visibility_change(
+            Some(b),
+            Some(b.binding),
+            Some(b.binding),
+            Some(b.binding),
+            &mut visibility,
+        )
+        .unwrap();
+        assert!(unchanged == Some(b));
+        let returned = reveal_after_visibility_change(
+            hidden,
+            None,
+            Some(a.binding),
+            Some(a.binding),
+            &mut visibility,
+        )
+        .unwrap();
+        assert!(returned == Some(mark(Slot::A, 3)));
+
+        let now = Instant::now();
+        let reply = Reply::default();
+        let producer = Rc::clone(&reply);
+        let mut pending = Readback::new(a, now, Duration::from_secs(10), reply);
+        producer.replace(Some(10));
+        assert!(matches!(
+            pending
+                .advance(now, Some(a.binding), returned, |_| panic!(
+                    "already completed"
+                ))
+                .unwrap(),
+            RevealStep::Retired
+        ));
+    }
+
+    #[test]
+    fn closing_a_peer_preserves_reselection_before_ack_or_during_readback() {
+        let a = mark(Slot::A, 1);
+        let b = mark(Slot::B, 2);
+        let session = SessionId::new(1).unwrap();
+        let key = |sequence| FrameKey {
+            session,
+            tag: FrameTag {
+                surface: a.binding.surface,
+                sequence: FrameSequence::new(sequence).unwrap(),
+            },
+        };
+        let limit = NonZeroUsize::new(2 * a.binding.extent.rgba_bytes()).unwrap();
+        let now = Instant::now();
+        for close_before_ack in [true, false] {
+            let mut credits = FrameCredits::new(session, limit);
+            credits.reserve(key(1), a.binding.extent).unwrap();
+            let mut visibility = 0;
+            let selected = reveal_after_visibility_change(
+                None,
+                None,
+                Some(a.binding),
+                Some(a.binding),
+                &mut visibility,
+            )
+            .unwrap();
+            assert!(selected == Some(a));
+
+            let mut live_mark = selected;
+            if close_before_ack {
+                live_mark = retain_reveal_on_close(live_mark, Some(a.binding), Some(a.binding));
+                assert_eq!(
+                    credits.check(key(2), a.binding.extent).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            assert!(credits.acknowledge(&Message {
+                session,
+                body: Command::FrameAck(key(1).tag),
+            }));
+            assert!(credits.check(key(2), a.binding.extent).is_ok());
+            let reply = Reply::default();
+            let producer = Rc::clone(&reply);
+            let mut pending = Readback::new(a, now, Duration::from_secs(10), reply);
+            if !close_before_ack {
+                live_mark = retain_reveal_on_close(live_mark, Some(a.binding), Some(a.binding));
+            }
+            assert!(live_mark == Some(a));
+            assert!(retain_reveal_on_close(Some(b), Some(b.binding), None).is_none());
+            assert!(matches!(
+                pending
+                    .advance(now, Some(a.binding), live_mark, |current| {
+                        assert!(current, "Close(B) must not cancel A's existing readback");
+                        producer.replace(Some(20));
+                        Ok(())
+                    })
+                    .unwrap(),
+                RevealStep::Ready(20)
+            ));
+        }
+    }
+
+    #[test]
+    fn close_clears_changed_surfaces_and_does_not_create_new_marks() {
+        let a = mark(Slot::A, 1);
+        let changed_extent = Binding {
+            extent: mark(Slot::B, 2).binding.extent,
+            ..a.binding
+        };
+        let replacement = Binding {
+            surface: Surface {
+                view: View {
+                    generation: BindingGeneration::new(2).unwrap(),
+                    ..a.binding.surface.view
+                },
+                ..a.binding.surface
+            },
+            ..a.binding
+        };
+        for visible in [None, Some(changed_extent), Some(replacement)] {
+            assert!(retain_reveal_on_close(Some(a), Some(a.binding), visible).is_none());
+        }
+        assert!(retain_reveal_on_close(Some(a), None, Some(a.binding)).is_none());
+        assert!(retain_reveal_on_close(None, None, Some(a.binding)).is_none());
+    }
+
+    #[test]
+    fn pending_callbacks_use_the_shared_budget_without_blocking_a_free_peer_slot() {
+        let a = mark(Slot::A, 1);
+        let b = mark(Slot::B, 2);
+        let now = Instant::now();
+        let limit = Duration::from_secs(10);
+        let slot_bytes = a.binding.extent.rgba_bytes();
+        let pair_bytes = 2 * slot_bytes;
+        let reply_a = Reply::<u8>::default();
+        let producer_a = Rc::clone(&reply_a);
+        let mut pending = [Some(Readback::new(a, now, limit, reply_a)), None];
+
+        let session = SessionId::new(1).unwrap();
+        let key = |sequence| FrameKey {
+            session,
+            tag: FrameTag {
+                surface: b.binding.surface,
+                sequence: FrameSequence::new(sequence).unwrap(),
+            },
+        };
+        let mut credits = FrameCredits::new(session, NonZeroUsize::new(pair_bytes).unwrap());
+        credits.reserve(key(1), b.binding.extent).unwrap();
+        let ack = |tag| Message {
+            session,
+            body: Command::FrameAck(tag),
+        };
+        assert!(!credits.acknowledge(&ack(key(2).tag)));
+        assert!(blocks_frame(
+            &pending,
+            b.binding,
+            credits.in_flight_bytes(),
+            pair_bytes
+        ));
+        assert!(credits.acknowledge(&ack(key(1).tag)));
+        assert!(!blocks_frame(
+            &pending,
+            b.binding,
+            credits.in_flight_bytes(),
+            pair_bytes
+        ));
+        assert!(blocks_frame(
+            &pending,
+            a.binding,
+            credits.in_flight_bytes(),
+            pair_bytes
+        ));
+
+        let reply_b = Reply::<u8>::default();
+        let producer_b = Rc::clone(&reply_b);
+        pending[1] = Some(Readback::new(b, now, limit, reply_b));
+        assert!(blocks_frame(&pending, b.binding, 0, pair_bytes));
+        producer_b.replace(Some(20));
+        let mut ready_b = pending[1].take().unwrap();
+        assert!(matches!(
+            ready_b
+                .advance(now, Some(b.binding), Some(b), |_| panic!(
+                    "already completed"
+                ))
+                .unwrap(),
+            RevealStep::Ready(20)
+        ));
+        assert!(!blocks_frame(&pending, b.binding, 0, pair_bytes));
+        credits.reserve(key(2), b.binding.extent).unwrap();
+        assert_eq!(credits.in_flight_bytes(), slot_bytes);
+        assert!(blocks_frame(
+            &pending,
+            a.binding,
+            credits.in_flight_bytes(),
+            pair_bytes
+        ));
+        drop(producer_a);
     }
 
     #[test]
@@ -202,9 +509,11 @@ mod tests {
             RevealStep::Quarantined
         ));
         assert_eq!(pending.next_wake(now + limit), None);
-        assert!(pending.blocks_frame(a.binding, 0, pair_limit));
-        assert!(pending.blocks_frame(b.binding, resized_a, pair_limit));
-        assert!(!pending.blocks_frame(b.binding, 0, pair_limit));
+        let mut slots = [Some(pending), None];
+        assert!(blocks_frame(&slots, a.binding, 0, pair_limit));
+        assert!(blocks_frame(&slots, b.binding, resized_a, pair_limit));
+        assert!(!blocks_frame(&slots, b.binding, 0, pair_limit));
+        let mut pending = slots[0].take().unwrap();
 
         let next_show = mark(Slot::A, 2);
         let replacement = Binding {

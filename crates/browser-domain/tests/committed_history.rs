@@ -166,3 +166,114 @@ fn only_a_current_regular_profile_and_its_own_live_window_can_record() {
     );
     assert_eq!(history.entries(&model).unwrap(), [a]);
 }
+
+#[test]
+fn deletion_removes_only_the_exact_commit_and_preserves_surviving_order() {
+    let (model, _) = setup();
+    let mut history =
+        HistoryProjection::new(&model, profile(1), NonZeroUsize::new(3).unwrap()).unwrap();
+    let mut other = HistoryProjection::new(&model, profile(2), NonZeroUsize::MIN).unwrap();
+    let first = visit(9, 1, 1);
+    let removed = visit(6, 1, 1);
+    let last = visit(7, 1, 1);
+    let unrelated = visit(6, 2, 1);
+    for record in [first, removed, last] {
+        assert_eq!(
+            history.record_confirmed(&model, record),
+            Ok(RecordVisit::Recorded)
+        );
+    }
+    assert_eq!(
+        other.record_confirmed(&model, unrelated),
+        Ok(RecordVisit::Recorded)
+    );
+
+    assert_eq!(history.delete_visit(&model, removed.id), Ok(true));
+    assert_eq!(history.delete_visit(&model, removed.id), Ok(false));
+    assert_eq!(history.entries(&model).unwrap(), [first, last]);
+    assert_eq!(other.entries(&model).unwrap(), [unrelated]);
+    assert_eq!(
+        history.record_confirmed(&model, last),
+        Ok(RecordVisit::AlreadyRecorded)
+    );
+}
+
+#[test]
+fn deleted_ids_share_the_original_budget_without_restoring_the_deleted_visit() {
+    let (model, _) = setup();
+    let mut history =
+        HistoryProjection::new(&model, profile(1), NonZeroUsize::new(2).unwrap()).unwrap();
+    let a = visit(7, 1, 1);
+    let b = visit(8, 1, 1);
+    let fresh = visit(9, 1, 1);
+
+    assert_eq!(
+        history.record_confirmed(&model, a),
+        Ok(RecordVisit::Recorded)
+    );
+    assert_eq!(history.delete_visit(&model, a.id), Ok(true));
+    for retry in [a, visit(7, 1, 2)] {
+        assert_eq!(
+            history.record_confirmed(&model, retry),
+            Err(HistoryError::DeletedCommit)
+        );
+        assert!(history.entries(&model).unwrap().is_empty());
+    }
+    for unknown in [b.id, fresh.id] {
+        assert_eq!(history.delete_visit(&model, unknown), Ok(false));
+    }
+    assert_eq!(
+        history.record_confirmed(&model, b),
+        Ok(RecordVisit::Recorded)
+    );
+    assert_eq!(history.delete_visit(&model, b.id), Ok(true));
+    assert_eq!(
+        history.record_confirmed(&model, fresh),
+        Err(HistoryError::Full)
+    );
+    assert_eq!(
+        history.record_confirmed(&model, b),
+        Err(HistoryError::DeletedCommit)
+    );
+    assert!(history.entries(&model).unwrap().is_empty());
+}
+
+#[test]
+fn deletion_requires_the_current_profile_opening_even_when_its_window_has_closed() {
+    let (mut model, events) = setup();
+    let mut replay = BrowserState::default();
+    for event in events {
+        replay.reduce(event).unwrap();
+    }
+    let mut private = BrowserState::default();
+    private
+        .dispatch(CreatePrivateProfile {
+            id: profile(1),
+            name: "Same numeric ID".into(),
+        })
+        .unwrap();
+    let missing = BrowserState::default();
+    let mut history = HistoryProjection::new(&model, profile(1), NonZeroUsize::MIN).unwrap();
+    let visit = visit(7, 1, 1);
+    assert_eq!(
+        history.record_confirmed(&model, visit),
+        Ok(RecordVisit::Recorded)
+    );
+
+    for (state, error) in [
+        (&replay, HistoryError::DifferentOpening),
+        (&private, HistoryError::PrivateProfile),
+        (&missing, HistoryError::ProfileNotFound),
+    ] {
+        assert_eq!(history.delete_visit(state, visit.id), Err(error));
+        assert_eq!(history.entries(&model).unwrap(), [visit]);
+    }
+
+    model
+        .dispatch(CloseWindow {
+            window_id: window(1),
+        })
+        .unwrap();
+    assert_eq!(history.delete_visit(&model.clone(), visit.id), Ok(true));
+    assert!(history.entries(&model).unwrap().is_empty());
+}
