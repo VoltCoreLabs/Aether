@@ -286,6 +286,13 @@ pub enum BrowserCommand {
         parent: Option<FolderId>,
         name: String,
     },
+    /// Remove a folder with no children or associated tabs. Nothing is moved or closed.
+    /// This model does not yet support associating tabs with folders.
+    RemoveEmptyFolder {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
     /// Reparent a subtree without changing its workspace or moving tabs.
     MoveFolder {
         id: FolderId,
@@ -406,6 +413,11 @@ pub enum BrowserEvent {
         parent: Option<FolderId>,
         name: String,
     },
+    FolderRemoved {
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    },
     FolderMoved {
         id: FolderId,
         profile_id: ProfileId,
@@ -460,6 +472,7 @@ pub enum BrowserError {
     InvalidTabRange,
     DuplicateFolderId,
     FolderNotFound,
+    FolderNotEmpty,
     FolderWorkspaceMismatch,
     FolderParentMismatch,
     FolderCycle,
@@ -469,6 +482,8 @@ pub enum BrowserError {
 pub struct BrowserState {
     highest_tab_id: Option<TabId>,
     folders: HashMap<FolderId, folders::Folder>,
+    // Keep only IDs so replay or an old snapshot cannot target a replacement folder.
+    retired_folders: HashSet<FolderId>,
     folder_order: HashMap<(WorkspaceId, Option<FolderId>), Vec<FolderId>>,
     profiles: HashMap<ProfileId, Profile>,
     workspaces: HashMap<WorkspaceId, Workspace>,
@@ -706,6 +721,15 @@ impl BrowserState {
                 workspace_id,
                 parent,
                 name,
+            },
+            BrowserCommand::RemoveEmptyFolder {
+                id,
+                profile_id,
+                workspace_id,
+            } => BrowserEvent::FolderRemoved {
+                id,
+                profile_id,
+                workspace_id,
             },
             BrowserCommand::MoveFolder {
                 id,
@@ -960,6 +984,11 @@ impl BrowserState {
                 parent,
                 name,
             } => self.create_folder(id, profile_id, workspace_id, parent, name)?,
+            BrowserEvent::FolderRemoved {
+                id,
+                profile_id,
+                workspace_id,
+            } => self.remove_empty_folder(id, profile_id, workspace_id)?,
             BrowserEvent::FolderMoved {
                 id,
                 profile_id,
