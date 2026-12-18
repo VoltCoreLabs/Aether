@@ -894,6 +894,16 @@ impl Host {
                 self.views().engine().reload();
                 Ok(true)
             }
+            Change::PageZoom(target, percent) => {
+                // Like reload, this is a selected-tab toolbar action. The exact
+                // visible size generation must still match, without web focus.
+                let slot = target.view.slot;
+                Ok(self.views().selected() == Some(slot)
+                    && self
+                        .visible_binding(slot)
+                        .is_some_and(|binding| binding.surface == target)
+                    && self.views().engine().set_page_zoom(percent))
+            }
             // Applied means the resize was requested, not that it painted.
             Change::Resize(previous, viewport) => self.resize(previous, viewport),
             Change::Close(_) | Change::Select(_) => Ok(false),

@@ -165,6 +165,54 @@ fn reload_has_its_own_fixed_wire_tag_and_exact_requested_view() {
 }
 
 #[test]
+fn page_zoom_is_bounded_and_uses_the_exact_ordered_surface() {
+    let session = id(7);
+    let target = surface(view(Slot::B, 9), 3);
+    let request = |percent: u16| {
+        message(
+            session,
+            Command::Change(
+                RequestId::new(31).unwrap(),
+                Change::PageZoom(target, percent),
+            ),
+        )
+    };
+
+    for percent in [50, 150, 300] {
+        let mut wire = Vec::new();
+        split::write_command(&mut wire, &request(percent)).unwrap();
+        assert_eq!(&wire[..5], b"z\x1b\0\0\0");
+        assert_eq!(&wire[wire.len() - 2..], &percent.to_le_bytes());
+        let mut stream = wire.as_slice();
+        assert_eq!(
+            split::read_command(&mut stream, session).unwrap(),
+            Some(request(percent))
+        );
+        assert!(stream.is_empty());
+        assert!(split::read_command(&mut wire.as_slice(), id(8)).is_err());
+
+        let mut invalid = wire.clone();
+        let offset = invalid.len() - 2;
+        invalid[offset..].copy_from_slice(&301_u16.to_le_bytes());
+        assert!(split::read_command(&mut invalid.as_slice(), session).is_err());
+        wire[1] += 1;
+        wire.push(0);
+        assert!(split::read_command(&mut wire.as_slice(), session).is_err());
+    }
+    for percent in [49, 301] {
+        let mut wire = Vec::new();
+        assert_eq!(
+            split::write_command(&mut wire, &request(percent))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(wire.is_empty());
+    }
+    assert!(WebInput::new(Control::PageZoom(150)).is_err());
+}
+
+#[test]
 fn history_requests_round_trip_for_exact_views() {
     let sid = id(7);
     for (direction, slot, kind) in [

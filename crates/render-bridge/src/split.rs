@@ -15,7 +15,7 @@
 //! Stamp only pixels actually captured for that surface/size, never pixels
 //! retagged from an earlier size. A later adapter must verify the live result.
 
-use crate::control::Control;
+use crate::control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM};
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -232,6 +232,9 @@ pub enum Change {
     /// Reload in place on a matching host, which must support this command.
     /// Applied acknowledges dispatch, not a completed load.
     Reload(View),
+    /// Set the zoom on the exact active viewport with a matching host.
+    /// Applied confirms the zoom setter, not a new layout or painted frame.
+    PageZoom(Surface, u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -414,6 +417,17 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                     push_view(&mut body, *view);
                     b'l'
                 }
+                Change::PageZoom(surface, percent) => {
+                    if !(MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(percent) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid AE02 zoom",
+                        ));
+                    }
+                    push_surface(&mut body, *surface);
+                    body.extend_from_slice(&percent.to_le_bytes());
+                    b'z'
+                }
                 Change::SetSplit(enabled) => {
                     body.push(u8::from(*enabled));
                     b'p'
@@ -473,7 +487,7 @@ pub fn read_command(
     let mut storage = [0; MAX_COMMAND_BYTES];
     let mut body = read_body(input, &mut storage, len)?;
     let command = match tag {
-        b'o' | b'c' | b's' | b'p' | b'r' | b'l' => {
+        b'o' | b'c' | b's' | b'p' | b'r' | b'l' | b'z' => {
             let request = body.request()?;
             let change = match tag {
                 b'o' => Change::Open(body.view()?),
@@ -481,6 +495,14 @@ pub fn read_command(
                 b's' => Change::Select(body.view()?),
                 b'p' => Change::SetSplit(body.boolean()?),
                 b'l' => Change::Reload(body.view()?),
+                b'z' => {
+                    let surface = body.surface()?;
+                    let percent = u16::from_le_bytes(body.take()?);
+                    if !(MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent) {
+                        return Err(invalid("invalid AE02 zoom"));
+                    }
+                    Change::PageZoom(surface, percent)
+                }
                 _ => Change::Resize(
                     body.surface()?,
                     Viewport::new(body.extent()?, f32::from_le_bytes(body.take()?))
