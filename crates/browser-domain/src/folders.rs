@@ -1,7 +1,8 @@
 //! Workspace-local hierarchy with one ordered list per non-empty sibling group.
 //! A move updates the parent link and sibling lists, never the descendants.
 use super::{
-    BrowserError, BrowserState, FolderId, ProfileId, WorkspaceId, move_before, normalized_name,
+    BrowserError, BrowserState, BrowserWindow, FolderId, ProfileId, TabId, WindowId, WorkspaceId,
+    move_before, normalized_name,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +32,48 @@ impl Folder {
     }
 }
 
+impl BrowserWindow {
+    /// The folder of an open or still-restorable closed tab in this window.
+    /// None means there is no association (including an unknown tab).
+    pub fn tab_folder(&self, tab: TabId) -> Option<FolderId> {
+        self.tab_folders.get(&tab).copied()
+    }
+}
+
 impl BrowserState {
+    pub(super) fn set_tab_folder(
+        &mut self,
+        window_id: WindowId,
+        tab_id: TabId,
+        folder_id: Option<FolderId>,
+    ) -> Result<(), BrowserError> {
+        let workspace = self
+            .window(window_id)
+            .ok_or(BrowserError::WindowNotFound)?
+            .workspace_id();
+        if self
+            .tab(tab_id)
+            .ok_or(BrowserError::TabNotFound)?
+            .window_id()
+            != window_id
+        {
+            return Err(BrowserError::TabNotInWindow);
+        }
+        if let Some(id) = folder_id {
+            self.folder_in(id, workspace)?;
+        }
+        let window = self
+            .windows
+            .get_mut(&window_id)
+            .ok_or(BrowserError::WindowNotFound)?;
+        if let Some(id) = folder_id {
+            window.tab_folders.insert(tab_id, id);
+        } else {
+            window.tab_folders.remove(&tab_id);
+        }
+        Ok(())
+    }
+
     /// Whether this node is visible in the specified workspace tree. Only
     /// ancestors hide a row, so a collapsed folder can still be expanded.
     /// No cached visibility needs to be invalidated when moving a subtree.
@@ -115,7 +157,11 @@ impl BrowserState {
         Ok(())
     }
 
-    fn folder_in(&self, id: FolderId, workspace_id: WorkspaceId) -> Result<&Folder, BrowserError> {
+    pub(super) fn folder_in(
+        &self,
+        id: FolderId,
+        workspace_id: WorkspaceId,
+    ) -> Result<&Folder, BrowserError> {
         let folder = self.folder(id).ok_or(BrowserError::FolderNotFound)?;
         if folder.workspace_id != workspace_id {
             return Err(BrowserError::FolderWorkspaceMismatch);
@@ -183,9 +229,13 @@ impl BrowserState {
     ) -> Result<(), BrowserError> {
         self.check_workspace(profile_id, workspace_id)?;
         let parent = self.folder_in(id, workspace_id)?.parent;
-        // Tabs currently belong to windows, not folders. If membership is
-        // added, associated open or retained tabs must also prevent removal.
-        if !self.folder_children(workspace_id, Some(id)).is_empty() {
+        // Retained closed tabs still need their folder if the user restores them.
+        if !self.folder_children(workspace_id, Some(id)).is_empty()
+            || self.windows.values().any(|window| {
+                window.workspace_id() == workspace_id
+                    && window.tab_folders.values().any(|&folder| folder == id)
+            })
+        {
             return Err(BrowserError::FolderNotEmpty);
         }
         let key = (workspace_id, parent);

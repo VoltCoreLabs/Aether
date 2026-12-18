@@ -1,7 +1,10 @@
 //! Hosted CI handoff for two real owned startup-window captures.
 use super::Window;
 use crate::density::ToolbarMetrics;
-use aether::theme::Theme;
+use aether::{
+    sidebar::{DEFAULT_WIDTH, PreviewSide, WIDTH_STEP},
+    theme::Theme,
+};
 use std::{
     env, fs,
     io::{self, Write},
@@ -45,6 +48,7 @@ pub(crate) enum Phase {
     Unknown,
     AppearanceOpened,
     AppearanceRestored,
+    SidebarWidth(PreviewSide),
 }
 
 impl Phase {
@@ -57,6 +61,8 @@ impl Phase {
             Self::Unknown => "unknown",
             Self::AppearanceOpened => "opened-standard",
             Self::AppearanceRestored => "escaped-trigger",
+            Self::SidebarWidth(PreviewSide::Left) => "left-resized",
+            Self::SidebarWidth(PreviewSide::Right) => "right-resized",
         }
     }
 }
@@ -75,6 +81,7 @@ enum CaptureGeometry {
     Toolbar(Geometry),
     Palette([u32; 8]),
     Appearance([u32; 2]),
+    SidebarWidth([u32; 4]),
 }
 
 pub(crate) struct WindowCapture {
@@ -239,6 +246,43 @@ impl WindowCapture {
                 phase.name(),
             )
         })
+    }
+
+    pub(crate) fn sidebar_width_from_hosted_ci() -> io::Result<Self> {
+        Self::from_hosted_directory("AETHER_SIDEBAR_WIDTH_CAPTURE_DIR")
+    }
+
+    pub(crate) fn sidebar_width_checkpoint(
+        &mut self,
+        side: PreviewSide,
+        window: &mut Window,
+        width: u16,
+        grip_x: f32,
+    ) -> io::Result<bool> {
+        let Some((scale, w, h, _)) = viewport(window)? else {
+            return Ok(false);
+        };
+        let x = (grip_x * scale).round() as u32;
+        let radius = (4. * scale).ceil() as u32 + 1;
+        if width != DEFAULT_WIDTH + WIDTH_STEP || !(radius + 1..w - radius).contains(&x) {
+            return Err(io::Error::other(
+                "invalid owned sidebar width or grip geometry",
+            ));
+        }
+        let phase = Phase::SidebarWidth(side);
+        self.receive(
+            phase,
+            window,
+            CaptureGeometry::SidebarWidth([w, h, x, radius]),
+            || {
+                let accent = Theme::Light.palette(false).accent;
+                format!(
+                    "sidebar-width-v1 {} {} {w} {h} {width} {x} {radius} {accent:06x}\n",
+                    std::process::id(),
+                    phase.name()
+                )
+            },
+        )
     }
 
     fn receive(

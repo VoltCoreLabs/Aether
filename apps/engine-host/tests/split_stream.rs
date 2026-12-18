@@ -1184,6 +1184,139 @@ mod split {
         });
     }
 
+    #[test]
+    fn actual_ae02_reopening_the_last_slot_does_not_publish_closed_pixels() {
+        run_host(&["--stream", "--split-v2"], |input, output| {
+            let mut pipe = Pipe::open(input, output);
+            let a = surface(Slot::A);
+            let id = |n| RequestId::new(n).unwrap();
+            pipe.send(Command::Change(id(1), Change::Open(a.view)));
+            pipe.until_event(Event::Applied(id(1)));
+
+            let (mut start, mut initial_frame) = (None, None);
+            while start.is_none() || initial_frame.is_none() {
+                match pipe.next() {
+                    HostPacket::Event(event) => {
+                        if let Event::Page(page) = event.body
+                            && page.view == a.view
+                            && page.field == PageField::Url
+                            && is_start(page.text())
+                        {
+                            start = Some(page.text().to_owned());
+                        }
+                    }
+                    HostPacket::Frame(frame) => {
+                        assert_eq!(frame.key().tag.surface, a);
+                        if painted(&frame) {
+                            assert!(initial_frame.replace(frame).is_none());
+                        } else {
+                            pipe.ack(frame);
+                        }
+                    }
+                }
+            }
+            let start = start.unwrap();
+            let about = format!("{start}about");
+            let focus = Focus {
+                generation: FocusGeneration::new(1).unwrap(),
+                target: Some(a.view),
+            };
+            pipe.send(Command::SetFocus(focus));
+            pipe.expect_event_with_credits_held(Event::FocusConfirmed(focus));
+
+            let initial_frame = initial_frame.unwrap();
+            let mut point = link(&initial_frame);
+            pipe.ack(initial_frame);
+            if point.is_none() {
+                pointer(&mut pipe, a, focus.generation, b'W', 75., 125., -420.);
+            }
+            while point.is_none() {
+                let frame = next_frame(&mut pipe);
+                assert_eq!(frame.key().tag.surface, a);
+                point = link(&frame);
+                pipe.ack(frame);
+            }
+            let (x, y) = point.unwrap();
+            for action in [b'M', b'D', b'U'] {
+                pointer(&mut pipe, a, focus.generation, action, x, y, 0.);
+            }
+
+            let (mut arrived, mut old) = (false, None);
+            while !arrived || old.is_none() {
+                match pipe.next() {
+                    HostPacket::Event(event) => {
+                        if let Event::Page(page) = event.body
+                            && page.view == a.view
+                            && page.field == PageField::Url
+                        {
+                            arrived |= page.text() == about;
+                        }
+                    }
+                    HostPacket::Frame(frame) => {
+                        assert_eq!(frame.key().tag.surface, a);
+                        if painted(&frame) && about_badge(&frame) {
+                            assert!(old.replace(frame).is_none());
+                        } else {
+                            pipe.ack(frame);
+                        }
+                    }
+                }
+            }
+
+            let old = old.unwrap();
+            let mut sequence = old.key().tag.sequence;
+            let replacement = Surface {
+                view: View {
+                    generation: BindingGeneration::new(2).unwrap(),
+                    ..a.view
+                },
+                ..a
+            };
+            // There is no peer: a new WebView reuses the empty host's context,
+            // but only the old generation's exact ACK retires its old lease.
+            for (request, change) in [
+                (id(2), Change::Close(a.view)),
+                (id(3), Change::Open(replacement.view)),
+            ] {
+                pipe.send(Command::Change(request, change));
+                pipe.expect_event_with_credits_held(Event::Applied(request));
+            }
+            pipe.ack(old);
+
+            let (mut at_start, mut start_painted) = (false, false);
+            while !at_start || !start_painted {
+                match pipe.next() {
+                    HostPacket::Event(event) => {
+                        if let Event::Page(page) = event.body
+                            && page.field == PageField::Url
+                        {
+                            assert_eq!(page.view, replacement.view);
+                            assert_eq!(page.text(), start);
+                            at_start = true;
+                        }
+                    }
+                    HostPacket::Frame(frame) => {
+                        assert_eq!(frame.key().tag.surface, replacement);
+                        assert_eq!((frame.extent().width(), frame.extent().height()), FIXED);
+                        assert!(frame.key().tag.sequence > sequence);
+                        sequence = frame.key().tag.sequence;
+                        // An initial blank can precede layout; the closed
+                        // document must never be published under the new tag.
+                        assert!(
+                            !about_badge(&frame),
+                            "closed About pixels in replacement frame sequence={}",
+                            sequence.get()
+                        );
+                        start_painted |= start_card_layout(&frame);
+                        pipe.ack(frame);
+                    }
+                }
+            }
+            assert_eq!(pipe.credits.in_flight_bytes(), 0);
+            pipe.close();
+        });
+    }
+
     mod peer_recovery;
     mod peer_reshow;
     mod peer_resize;

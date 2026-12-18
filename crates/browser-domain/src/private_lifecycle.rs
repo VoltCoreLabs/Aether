@@ -3,9 +3,46 @@
 
 use std::collections::HashSet;
 
-use super::{BrowserState, ProfileId, ProfileMode};
+use super::{
+    BrowserCommand, BrowserError, BrowserEvent, BrowserState, ProfileId, ProfileMode, WorkspaceId,
+};
 
 impl BrowserState {
+    /// Create a new private profile, its first workspace and first model window
+    /// as one operation. A failed step leaves the original state and allocators
+    /// untouched. The returned events are for in-memory replay only.
+    ///
+    /// This does not launch a native window, create a view, or touch storage.
+    pub fn create_first_private_window(
+        &mut self,
+        profile_id: ProfileId,
+        profile_name: String,
+        workspace_id: WorkspaceId,
+        workspace_name: String,
+    ) -> Result<Vec<BrowserEvent>, BrowserError> {
+        let mut next = self.clone();
+        let mut events = Vec::with_capacity(3);
+        for command in [
+            BrowserCommand::CreatePrivateProfile {
+                id: profile_id,
+                name: profile_name,
+            },
+            BrowserCommand::CreateWorkspace {
+                id: workspace_id,
+                profile_id,
+                name: workspace_name,
+            },
+            BrowserCommand::CreateWindow {
+                profile_id,
+                workspace_id,
+            },
+        ] {
+            events.extend(next.dispatch(command)?);
+        }
+        *self = next;
+        Ok(events)
+    }
+
     /// Called only after a live window has been removed. The same reducer
     /// applies on replay; no independent cleanup event can remove a profile.
     pub(super) fn finish_private_profile_after_close(&mut self, profile_id: ProfileId) {
