@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -926,6 +927,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     scratch.mkdir(mode=0o700)
     env = dict(base_env, **{variable: str(scratch)})
     report = directory / (profile + ".log")
+    linux_sidebar = sys.platform == "linux" and wgc is None and profile in (
+        "sidebar-width-left", "sidebar-width-right")
     phases, locked_window = {}, None
     deadline = time.monotonic() + 22
 
@@ -974,6 +977,10 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 width, height = png_extent(png)
                 phases[phase] = dict(name=png.name, sha256=digest(png), width=width, height=height,
                                      view_width=receipt[0], view_height=receipt[1])
+                if linux_sidebar and phase in ("left-resized", "right-resized"):
+                    # The keyboard evidence is already validated. Use genuine
+                    # X11 focus before granting permission for the pointer phase.
+                    focus_owned_sidebar_window(child, window, own_window, budget)
                 pending = ack.with_suffix(".ack.pending")
                 with pending.open("xb") as signal:
                     signal.write(b"captured\n")
@@ -988,6 +995,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 report_palette_failure(profile, error)
             raise
         finally:
+            if linux_sidebar and stage in ("left-dragged", "right-dragged") and stage not in phases:
+                report_sidebar_drag_failure(log, report, stage)
             stop_owned(child)
     stage = "proof"
     if report.stat().st_size > 65536:
@@ -1003,6 +1012,73 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
+
+
+def focus_owned_sidebar_window(child, xid, lookup, budget):
+    """Focus the exact mapped XID in the sidebar profile's private Xvfb."""
+    try:
+        if child.poll() is not None or lookup() != xid:
+            raise RuntimeError("owned sidebar window was lost before focus")
+        sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=budget(),
+               check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        focused = sp.check_output(["xdotool", "getwindowfocus", "-f"], timeout=budget(),
+                                  stderr=sp.DEVNULL).strip()
+        if focused != xid.encode("ascii") or child.poll() is not None or lookup() != xid:
+            raise RuntimeError("could not verify focus on the owned sidebar window")
+    except (OSError, sp.SubprocessError):
+        raise RuntimeError("could not set focus on the owned sidebar window") from None
+
+
+def sidebar_child_assertion(tail):
+    """Classify a complete own-probe line without emitting child text."""
+    assertions = {
+        b"owned sidebar window must be active for pointer proof": "window-not-active",
+        b"real grip handler owns down": "grip-down-not-owned",
+        b"drag move leaked to page": "held-move-leaked",
+        b"up really is over the resized page": "post-resize-page-miss",
+        b"grip release leaked to WebContent": "release-leaked",
+        b"ordinary page click works immediately after dragging": "post-drag-page-focus",
+        b"the dragged splitter must remain keyboard-reachable": "post-drag-tab-focus",
+    }
+    lines = [line.removesuffix(b"\r") for line in tail.split(b"\n")[:-1]]
+    result = "not-observed"
+    for index, line in enumerate(lines):
+        timeout = re.fullmatch(rb"Stock (?:Left|Right) sidebar smoke timed out at pointer-(frame|capture)", line)
+        if timeout:
+            result = "resized-frame-timeout" if timeout[1] == b"frame" else "drag-receipt-timeout"
+        elif re.fullmatch(
+            rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at "
+            rb"(?:[^:\r\n]{1,384}/)?apps/desktop/examples/toolbar_smoke"
+            rb"(?:\.rs|/(?:sidebar_pointer|startup_capture)\.rs):[1-9][0-9]{0,5}:[1-9][0-9]{0,5}:",
+            line,
+        ):
+            message = lines[index + 1] if index + 1 < len(lines) else b""
+            result = assertions.get(message, "sidebar-probe-panic")
+    return result
+
+
+def report_sidebar_drag_failure(log, report, phase):
+    # Accept only the existing exclusive owned log, never a replacement path.
+    # A separate read fd leaves the child's write position untouched.
+    assertion = "not-observed"
+    try:
+        expected = os.fstat(log.fileno())
+        fd = os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(fd)
+            if stat.S_ISREG(metadata.st_mode) and os.path.samestat(expected, metadata):
+                limit = 8192
+                offset = max(0, metadata.st_size - limit)
+                tail = os.pread(fd, limit, offset)
+                assertion = sidebar_child_assertion(tail.partition(b"\n")[2] if offset else tail)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned sidebar failure phase={phase} assertion={assertion}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return
 
 
 def chrome_leaf(palette, appearance, sidebar_width=False):
