@@ -324,6 +324,14 @@ struct Pane {
     image: Arc<RenderImage>,
 }
 
+fn into_gpui_bgra(mut rgba: Vec<u8>) -> Vec<u8> {
+    // AE02 transports RGBA; RenderImage stores BGRA without converting it.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    rgba
+}
+
 type HitBox = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 pub(super) struct Preview {
@@ -417,9 +425,9 @@ impl Preview {
         {
             return Err(bad("stale or wrong-sized AE02 preview pixels"));
         }
-        let rgba = image::RgbaImage::from_raw(WIDTH, HEIGHT, frame.into_rgba())
+        let bgra = image::RgbaImage::from_raw(WIDTH, HEIGHT, into_gpui_bgra(frame.into_rgba()))
             .ok_or_else(|| bad("invalid fixed AE02 preview pixels"))?;
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]));
         if let Some(previous) = pane.replace(Pane { key, image }) {
             cx.drop_image(previous.image, None);
         }
@@ -737,6 +745,18 @@ mod tests {
             );
             assert_eq!(routes.phase, Phase::Visible);
         }
+    }
+
+    #[test]
+    fn preview_converts_owned_rgba_to_gpui_bgra_in_place() {
+        let rgba = vec![37, 36, 44, 255, 105, 74, 176, 255, 232, 225, 250, 192];
+        let allocation = rgba.as_ptr();
+        let bgra = into_gpui_bgra(rgba);
+        assert_eq!(bgra.as_ptr(), allocation);
+        assert_eq!(
+            bgra,
+            [44, 36, 37, 255, 176, 74, 105, 255, 250, 225, 232, 192]
+        );
     }
 
     #[test]
