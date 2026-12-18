@@ -47,7 +47,7 @@ def fingerprint(path):
     return {"sha256": digest.hexdigest(), "bytes": info.st_size}
 
 
-def cargo_product(output, workspace, target, name, suffix, feature):
+def cargo_product(output, manifest, target, name, suffix, feature):
     finished = []
     products = []
     for line in output.splitlines():
@@ -65,20 +65,20 @@ def cargo_product(output, workspace, target, name, suffix, feature):
     expected = target / "debug" / (name + suffix)
     if (
         feature not in artifact["features"]
-        or Path(artifact["manifest_path"]) != workspace / "Cargo.toml"
+        or Path(artifact["manifest_path"]) != manifest
         or Path(artifact["executable"]) != expected
     ):
         raise ValueError(f"Cargo did not report the exact {name} manifest, feature and debug executable")
     return expected
 
 
-def cargo_build(workspace, target, name, suffix, feature):
+def cargo_build(workspace, target, name, suffix, feature, *, manifest):
     output = run([
         "cargo", "build", "--locked", "--target-dir", str(target),
         "-p", name, "--bin", name, "--features", feature,
         "--message-format=json-render-diagnostics",
     ], workspace)
-    return cargo_product(output, workspace, target, name, suffix, feature)
+    return cargo_product(output, manifest, target, name, suffix, feature)
 
 
 def stage(root, system, source, products):
@@ -140,7 +140,10 @@ def build_bundle(root, system):
         engine_target / "debug" / ("aether-engine-host" + suffix),
     )):
         raise ValueError("local AE02 build outputs must not be redirected")
-    desktop = cargo_build(root, desktop_target, "aether", suffix, "native-ui")
+    desktop = cargo_build(
+        root, desktop_target, "aether", suffix, "native-ui",
+        manifest=root / "apps/desktop/Cargo.toml",
+    )
     products = {desktop: fingerprint(desktop)}
     if windows:
         run([
@@ -152,7 +155,10 @@ def build_bundle(root, system):
             path = engine_target / "debug" / name
             products[path] = fingerprint(path)
     else:
-        host = cargo_build(engine, engine_target, "aether-engine-host", suffix, "split-v2")
+        host = cargo_build(
+            engine, engine_target, "aether-engine-host", suffix, "split-v2",
+            manifest=engine / "Cargo.toml",
+        )
         products[host] = fingerprint(host)
     return stage(root, system, source, products)
 

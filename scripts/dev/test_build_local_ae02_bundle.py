@@ -41,7 +41,7 @@ class LocalBundleTest(unittest.TestCase):
     def select(self, *records, success=True):
         output = "\n".join(map(json.dumps, (*records, {"reason": "build-finished", "success": success})))
         return bundle.cargo_product(
-            output, self.engine, self.target, "aether-engine-host", "", "split-v2",
+            output, self.manifest, self.target, "aether-engine-host", "", "split-v2",
         )
 
     def test_requires_unique_successful_exact_feature_artifact(self):
@@ -59,11 +59,44 @@ class LocalBundleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.select(self.record(), success=False)
 
+    def test_desktop_build_accepts_package_manifest_not_virtual_workspace_manifest(self):
+        package = self.file(self.root / "apps/desktop/Cargo.toml")
+        virtual = self.file(self.root / "Cargo.toml")
+        target = self.root / "target/local-ae02"
+        executable = self.file(target / "debug/aether")
+
+        def read_cargo(command, cwd):
+            self.assertEqual(command[:3], ["cargo", "build", "--locked"])
+            if cwd == self.root:
+                self.assertIn("aether", command)
+                record = self.record(
+                    target={"name": "aether", "kind": ["bin"]}, features=["native-ui"],
+                    manifest_path=str(manifest), executable=str(executable),
+                )
+            else:
+                self.assertEqual(cwd, self.engine)
+                record = self.record()
+            return "\n".join(map(json.dumps, (record, {"reason": "build-finished", "success": True})))
+
+        with (
+            mock.patch.object(bundle, "checkout", return_value=SOURCE),
+            mock.patch.object(bundle, "run", side_effect=read_cargo),
+        ):
+            manifest = package
+            stage = bundle.build_bundle(self.root, "Linux")
+            receipt = json.loads((stage / "bundle.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(receipt["files"]), {"aether", "aether-engine-host"})
+            for manifest in (virtual, self.engine / "Cargo.toml"):
+                with self.subTest(manifest=manifest), self.assertRaisesRegex(ValueError, "exact aether manifest"):
+                    bundle.build_bundle(self.root, "Linux")
+
     def test_linux_and_windows_stage_only_the_matching_pair(self):
         default_host = self.file(self.engine / "target/debug/aether-engine-host", b"old AE01")
         default_host_win = self.file(default_host.with_suffix(".exe"), b"old Windows AE01")
 
-        def cargo(workspace, target, name, suffix, feature):
+        def cargo(workspace, target, name, suffix, feature, *, manifest):
+            expected_manifest = "apps/desktop/Cargo.toml" if name == "aether" else "apps/engine-host/Cargo.toml"
+            self.assertEqual(manifest, self.root / expected_manifest)
             expected_target = self.root / "target/local-ae02" if name == "aether" else self.target
             self.assertEqual(target, expected_target)
             self.assertEqual(workspace, self.root if name == "aether" else self.engine)
