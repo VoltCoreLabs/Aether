@@ -1,5 +1,5 @@
 //! Stock-only history through the real palette in an owned native GPUI window.
-use super::startup::capture::{Phase, WindowCapture};
+use super::startup::capture::{KnownBackMark, Phase, WindowCapture};
 use super::{
     ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId,
     bind_chrome_keys, history_press, toolbar,
@@ -56,6 +56,10 @@ pub(super) fn try_run() -> bool {
     );
     let capture = capture_ci
         .then(|| WindowCapture::palette_from_hosted_ci().expect("private hosted palette capture"));
+    let known_back_evidence = mode == Mode::Reported && capture.is_some();
+    if known_back_evidence {
+        KnownBackMark::ProcessEntry.emit();
+    }
     let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../engine-host/target/debug")
         .join(format!(
@@ -89,7 +93,12 @@ pub(super) fn try_run() -> bool {
         });
         cx.spawn(async move |cx| {
             match open.await {
-                Ok(handle) => finished.set(check(handle.into(), cx, mode, capture).await),
+                Ok(handle) => {
+                    if known_back_evidence {
+                        KnownBackMark::OwnedWindow.emit();
+                    }
+                    finished.set(check(handle.into(), cx, mode, capture).await);
+                }
                 Err(error) => eprintln!("Opening own stock palette window failed: {error}"),
             }
             cx.update(|cx| cx.quit());
@@ -262,6 +271,7 @@ struct Probe {
     unknown_before_enter: Option<UnknownProbeState>,
     unknown_wait_logged: Option<UnknownCheckpoint>,
     unknown_capture_started: bool,
+    known_back_checkpoint_started: bool,
     capture: Option<WindowCapture>,
 }
 
@@ -417,6 +427,9 @@ impl Probe {
                 self.stage = Stage::FirstAbout;
             }
             Stage::FirstAbout if live(page, &self.about, self.mode.history(true, false)) => {
+                if self.mode == Mode::Reported && self.capture.is_some() {
+                    KnownBackMark::LiveAboutKnownHistory.emit();
+                }
                 if self.mode == Mode::Unknown {
                     self.unknown_first_about = Some(self.unknown_state(page, window));
                 }
@@ -456,6 +469,9 @@ impl Probe {
                     }
                 }
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                if matches!(attempt, Attempt::Reported(Direction::Back)) && self.capture.is_some() {
+                    KnownBackMark::PaletteSearchFocused.emit();
+                }
                 if let (Some(capture), Attempt::Unknown(Direction::Back)) =
                     (&mut self.capture, attempt)
                 {
@@ -505,6 +521,10 @@ impl Probe {
                         ),
                     };
                     assert!(live(page, address, history));
+                    if phase == Phase::KnownBack && !self.known_back_checkpoint_started {
+                        self.known_back_checkpoint_started = true;
+                        KnownBackMark::BeforeCheckpoint.emit();
+                    }
                     if !capture
                         .palette_checkpoint(phase, window, page.toolbar_density.metrics())
                         .expect("Known palette capture")
@@ -639,6 +659,7 @@ async fn check(
         unknown_before_enter: None,
         unknown_wait_logged: None,
         unknown_capture_started: false,
+        known_back_checkpoint_started: false,
         capture,
     };
     while Instant::now() < deadline {

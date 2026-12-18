@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -663,7 +664,10 @@ def palette_receipt(path, pid, phase):
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("expected a regular palette readiness receipt")
     with path.open("rb") as stream:
-        raw = stream.read(161)
+        return palette_receipt_bytes(stream.read(161), pid, phase)
+
+
+def palette_receipt_bytes(raw, pid, phase):
     match = re.fullmatch(
         rb"palette-v1 ([1-9][0-9]{0,9}) (known-back|known-forward|unknown) "
         rb"([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,3}) ([0-9]{1,3}) "
@@ -754,6 +758,41 @@ def sidebar_width_receipt(path, pid, phase):
     return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
 
 
+def sidebar_drag_receipt(path, pid, phase):
+    if phase not in ("left-dragged", "right-dragged") or path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected an owned sidebar pointer receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-drag-v1 ([1-9][0-9]{0,9}) (left-dragged|right-dragged) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 420 ([0-9]{1,4}) ([4-7]) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("sidebar pointer receipt does not match the owned phase")
+    w, h, x, radius = map(int, match.groups()[2:6])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and radius < x < w - radius)
+            or not (x < w // 2 if phase == "left-dragged" else x > w // 2)):
+        raise RuntimeError("dragged sidebar grip is outside the expected owned pane")
+    return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
+
+
+def check_sidebar_drag_pair(scratch, pid, side):
+    before = sidebar_width_receipt(scratch / (side + "-resized.ready"), pid, side + "-resized")
+    after = sidebar_drag_receipt(scratch / (side + "-dragged.ready"), pid, side + "-dragged")
+    if before[:2] != after[:2]:
+        raise RuntimeError("sidebar pointer proof changed the owned client extent")
+    edge_before = before[2] if side == "left" else before[0] - before[2]
+    edge_after = after[2] if side == "left" else after[0] - after[2]
+    # The grips are 4 logical px in from 264 and 420. Infer the scale from
+    # the keyboard receipt and compare movement in the same owned window.
+    if abs(260 * edge_after - 416 * edge_before) > 3 * 260:
+        raise RuntimeError("sidebar pointer receipt does not show the expected moved grip")
+
+
+def sidebar_input_receipt(path, pid, phase):
+    if phase in ("left-dragged", "right-dragged"):
+        return sidebar_drag_receipt(path, pid, phase)
+    return sidebar_width_receipt(path, pid, phase)
+
+
 def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
     w, h, center, radius, accent = receipt
     width, height, pixels = window_pixels(png, timeout)
@@ -771,10 +810,10 @@ def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
 def chrome_profile(name):
     if name in ("sidebar-width-left", "sidebar-width-right"):
         side = name.rsplit("-", 1)[1]
-        phases = ((side + "-resized", STAGES[0][1]),)
+        phases = ((side + "-resized", STAGES[0][1]), (side + "-dragged", STAGES[0][1]))
         proof = f"Aether: stock {side.title()} sidebar arrow resize and restored width passed"
         return (f"--{side}-sidebar-preview", phases, proof, "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
-                "--sidebar-width", sidebar_width_receipt, sidebar_width_x11_pixels)
+                "--sidebar-width", sidebar_input_receipt, sidebar_width_x11_pixels)
     if name == "appearance":
         stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
         proof = "Aether: owned Appearance selected and Escape-restored focus captured"
@@ -884,6 +923,75 @@ def report_palette_child_failure(log, profile, phase):
         return
 
 
+_KNOWN_BACK_STAGES = (
+    "process-entry", "owned-window", "live-about-known-history",
+    "palette-search-focused", "before-checkpoint", "receipt-committed",
+)
+_KNOWN_BACK_MARKERS = {
+    ("Aether owned Known Back marker: " + stage).encode("ascii"): stage
+    for stage in _KNOWN_BACK_STAGES
+}
+
+
+def known_back_last_stage(tail):
+    stage = "not-observed"
+    for line in tail.split(b"\n")[:-1]:
+        stage = _KNOWN_BACK_MARKERS.get(line.removesuffix(b"\r"), stage)
+    return stage
+
+
+def read_known_back_file(path, limit, writer=None):
+    # Read only an owned regular file without changing the child writer's position.
+    expected = path.lstat()
+    if not stat.S_ISREG(expected.st_mode) or not expected.st_ino:
+        raise ValueError("not an owned known-back file")
+    if writer is not None and not os.path.samestat(expected, os.fstat(writer.fileno())):
+        raise ValueError("known-back child log identity changed")
+    with path.open("rb") as reader:
+        actual = os.fstat(reader.fileno())
+        current = path.lstat()
+        if (not stat.S_ISREG(actual.st_mode) or not stat.S_ISREG(current.st_mode)
+                or not os.path.samestat(actual, expected) or not os.path.samestat(current, expected)):
+            raise ValueError("known-back observation identity changed")
+        offset = max(0, actual.st_size - limit) if writer is not None else 0
+        reader.seek(offset)
+        data = reader.read(limit)
+    return data.partition(b"\n")[2] if offset else data
+
+
+def report_windows_known_back_failure(child, writer, report, ready, wgc_attempted):
+    numeric, marker, receipt = "-", "not-observed", "not-observed"
+    try:
+        status = child.poll()
+        if type(status) is int:
+            numeric = str(status)
+    except (OSError, ValueError):
+        pass
+    try:
+        marker = known_back_last_stage(read_known_back_file(report, 8192, writer=writer))
+    except (OSError, ValueError):
+        pass
+    try:
+        palette_receipt_bytes(read_known_back_file(ready, 161), child.pid, "known-back")
+        receipt = "valid"
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RuntimeError):
+        receipt = "invalid"
+    try:
+        print(f"Aether: owned Windows Known Back child_exit={numeric} last_marker={marker} "
+              f"receipt={receipt} wgc_attempted={'yes' if wgc_attempted else 'no'}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Never replace the original failure or change its exit.
+        pass
+
+
+def remove_known_back_markers_from_success(text):
+    allowed = {entry.decode("ascii") for entry in _KNOWN_BACK_MARKERS}
+    return "".join(line for line in text.splitlines(keepends=True) if line.rstrip("\r\n") not in allowed)
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
@@ -891,6 +999,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     scratch.mkdir(mode=0o700)
     env = dict(base_env, **{variable: str(scratch)})
     report = directory / (profile + ".log")
+    linux_sidebar = sys.platform == "linux" and wgc is None and profile in (
+        "sidebar-width-left", "sidebar-width-right")
     phases, locked_window = {}, None
     deadline = time.monotonic() + 22
 
@@ -902,6 +1012,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
 
     stage = "launch"
     linux_palette = sys.platform == "linux" and wgc is None and profile in ("palette-known", "palette-unknown")
+    windows_known = sys.platform == "win32" and wgc is not None and profile == "palette-known"
+    wgc_attempted = False
     with report.open("x+b" if linux_palette else "xb") as log:
         child = sp.Popen([str(smoke), flag], env=env, stdout=log, stderr=sp.STDOUT)
         try:
@@ -927,8 +1039,11 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 if window != locked_window:
                     raise RuntimeError("owned chrome window changed between capture phases")
                 if wgc:
+                    worker_budget = budget(8)
+                    if windows_known and phase == "known-back":
+                        wgc_attempted = True
                     sp.run([str(wgc), wgc_mode, str(child.pid), window, phase],
-                           env=env, check=True, timeout=budget(8))
+                           env=env, check=True, timeout=worker_budget)
                 else:
                     sp.run(["import", "-quiet", "-window", window, str(png)], check=True, timeout=budget(4))
                     check_x11(png, receipt, phase, budget(4))
@@ -939,6 +1054,10 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 width, height = png_extent(png)
                 phases[phase] = dict(name=png.name, sha256=digest(png), width=width, height=height,
                                      view_width=receipt[0], view_height=receipt[1])
+                if linux_sidebar and phase in ("left-resized", "right-resized"):
+                    # The keyboard evidence is already validated. Use genuine
+                    # X11 focus before granting permission for the pointer phase.
+                    focus_owned_sidebar_window(child, window, own_window, budget)
                 pending = ack.with_suffix(".ack.pending")
                 with pending.open("xb") as signal:
                     signal.write(b"captured\n")
@@ -951,13 +1070,20 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
             # can replace it with a second exception.
             if profile in ("palette-known", "palette-unknown"):
                 report_palette_failure(profile, error)
+            if windows_known and stage == "known-back":
+                report_windows_known_back_failure(
+                    child, log, report, scratch / "known-back.ready", wgc_attempted
+                )
             raise
         finally:
+            if linux_sidebar and stage in ("left-dragged", "right-dragged") and stage not in phases:
+                report_sidebar_drag_failure(log, report, stage)
             stop_owned(child)
     stage = "proof"
     if report.stat().st_size > 65536:
         raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
+    text = remove_known_back_markers_from_success(text) if windows_known else text
     private = profile in ("appearance", "sidebar-width-left", "sidebar-width-right")
     if not private:
         print(text, end="")
@@ -968,6 +1094,73 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
+
+
+def focus_owned_sidebar_window(child, xid, lookup, budget):
+    """Focus the exact mapped XID in the sidebar profile's private Xvfb."""
+    try:
+        if child.poll() is not None or lookup() != xid:
+            raise RuntimeError("owned sidebar window was lost before focus")
+        sp.run(["xdotool", "windowfocus", "--sync", xid], timeout=budget(),
+               check=True, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        focused = sp.check_output(["xdotool", "getwindowfocus", "-f"], timeout=budget(),
+                                  stderr=sp.DEVNULL).strip()
+        if focused != xid.encode("ascii") or child.poll() is not None or lookup() != xid:
+            raise RuntimeError("could not verify focus on the owned sidebar window")
+    except (OSError, sp.SubprocessError):
+        raise RuntimeError("could not set focus on the owned sidebar window") from None
+
+
+def sidebar_child_assertion(tail):
+    """Classify a complete own-probe line without emitting child text."""
+    assertions = {
+        b"owned sidebar window must be active for pointer proof": "window-not-active",
+        b"real grip handler owns down": "grip-down-not-owned",
+        b"drag move leaked to page": "held-move-leaked",
+        b"up really is over the resized page": "post-resize-page-miss",
+        b"grip release leaked to WebContent": "release-leaked",
+        b"ordinary page click works immediately after dragging": "post-drag-page-focus",
+        b"the dragged splitter must remain keyboard-reachable": "post-drag-tab-focus",
+    }
+    lines = [line.removesuffix(b"\r") for line in tail.split(b"\n")[:-1]]
+    result = "not-observed"
+    for index, line in enumerate(lines):
+        timeout = re.fullmatch(rb"Stock (?:Left|Right) sidebar smoke timed out at pointer-(frame|capture)", line)
+        if timeout:
+            result = "resized-frame-timeout" if timeout[1] == b"frame" else "drag-receipt-timeout"
+        elif re.fullmatch(
+            rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at "
+            rb"(?:[^:\r\n]{1,384}/)?apps/desktop/examples/toolbar_smoke"
+            rb"(?:\.rs|/(?:sidebar_pointer|startup_capture)\.rs):[1-9][0-9]{0,5}:[1-9][0-9]{0,5}:",
+            line,
+        ):
+            message = lines[index + 1] if index + 1 < len(lines) else b""
+            result = assertions.get(message, "sidebar-probe-panic")
+    return result
+
+
+def report_sidebar_drag_failure(log, report, phase):
+    # Accept only the existing exclusive owned log, never a replacement path.
+    # A separate read fd leaves the child's write position untouched.
+    assertion = "not-observed"
+    try:
+        expected = os.fstat(log.fileno())
+        fd = os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(fd)
+            if stat.S_ISREG(metadata.st_mode) and os.path.samestat(expected, metadata):
+                limit = 8192
+                offset = max(0, metadata.st_size - limit)
+                tail = os.pread(fd, limit, offset)
+                assertion = sidebar_child_assertion(tail.partition(b"\n")[2] if offset else tail)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned sidebar failure phase={phase} assertion={assertion}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        return
 
 
 def chrome_leaf(palette, appearance, sidebar_width=False):
@@ -1034,12 +1227,17 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
                 entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), expanded=opened,
                              density="standard", focus="selected-standard" if opened else "trigger")
         if sidebar_width:
+            check_sidebar_drag_pair(scratch, owners[profile]["pid"], profile.rsplit("-", 1)[1])
             for phase, entry in phases.items():
                 receipt = scratch / (phase + ".ready")
-                sidebar_width_receipt(receipt, owners[profile]["pid"], phase)
+                sidebar_input_receipt(receipt, owners[profile]["pid"], phase)
                 files.append(receipt)
-                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=264,
+                dragged = phase in ("left-dragged", "right-dragged")
+                width = 420 if dragged else 264
+                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=width,
                              focus="splitter", profile=profile, **owners[profile])
+                if dragged:
+                    entry.update(input="gpui-pointer", focus_method="tab-after-drag")
     if sidebar_width and len({owner["pid"] for owner in owners.values()}) != 2:
         raise RuntimeError("each resized sidebar side needs its own process")
     if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
@@ -1065,6 +1263,7 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
         print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
     elif sidebar_width:
         print("Aether: captured both focused resized sidebars in their owned native windows")
+        print("Aether: captured both pointer-dragged sidebars in their same owned native windows")
     elif appearance:
         print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:

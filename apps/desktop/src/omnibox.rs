@@ -1,5 +1,6 @@
 //! Edit and parse address text locally. No network requests or remote suggestions.
 use std::ops::Range;
+use unicode_segmentation::GraphemeCursor;
 use url::Url;
 
 const MAX_PASTED_DRAFT_BYTES: usize = 2048;
@@ -37,6 +38,39 @@ enum Caret {
     All,
 }
 
+#[derive(Clone, Copy)]
+enum GraphemeSide {
+    Before,
+    After,
+}
+
+impl GraphemeSide {
+    fn adjacent(self, text: &str, byte: usize) -> usize {
+        let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+        let (boundary, edge) = match self {
+            Self::Before => (cursor.prev_boundary(text, 0), 0),
+            Self::After => (cursor.next_boundary(text, 0), text.len()),
+        };
+        // The entire draft is available, and the cursor starts on a UTF-8 boundary.
+        boundary
+            .expect("complete UTF-8 address text")
+            .unwrap_or(edge)
+    }
+
+    fn snap(self, text: &str, byte: usize) -> usize {
+        let byte = text.floor_char_boundary(byte.min(text.len()));
+        let mut cursor = GraphemeCursor::new(byte, text.len(), true);
+        if cursor
+            .is_boundary(text, 0)
+            .expect("complete UTF-8 address text")
+        {
+            byte
+        } else {
+            self.adjacent(text, byte)
+        }
+    }
+}
+
 /// Unsubmitted UI text, separate from the address last confirmed by Servo.
 /// A present, empty draft is still an edit, not an instruction to reload.
 #[derive(Default)]
@@ -63,7 +97,7 @@ impl Editor {
         match self.caret {
             Caret::End => text.len()..text.len(),
             Caret::At(byte) => {
-                let byte = text.floor_char_boundary(byte.min(text.len()));
+                let byte = GraphemeSide::Before.snap(text, byte);
                 byte..byte
             }
             Caret::All => 0..text.len(),
@@ -100,20 +134,8 @@ impl Editor {
     pub fn edit(&mut self, confirmed: &str, key: EditKey) {
         let selection = self.selection(confirmed);
         let text = self.value(confirmed);
-        // Offsets always land between UTF-8 scalar values.
-        let previous = || {
-            text[..selection.start]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(byte, _)| byte)
-        };
-        let next = || {
-            selection.end
-                + text[selection.end..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8)
-        };
+        let previous = || GraphemeSide::Before.adjacent(text, selection.start);
+        let next = || GraphemeSide::After.adjacent(text, selection.end);
         self.caret = match key {
             EditKey::Left if !selection.is_empty() => Caret::At(selection.start),
             EditKey::Right if !selection.is_empty() => Caret::At(selection.end),
@@ -136,10 +158,12 @@ impl Editor {
     }
 
     fn replace(&mut self, confirmed: &str, range: Range<usize>, text: &str) {
-        self.caret = Caret::At(range.start + text.len());
-        self.draft
-            .get_or_insert_with(|| confirmed.to_owned())
-            .replace_range(range, text);
+        let inserted_end = range.start + text.len();
+        let draft = self.draft.get_or_insert_with(|| confirmed.to_owned());
+        draft.replace_range(range, text);
+        // Inserting or removing text can join clusters across the old caret.
+        // Leave the caret after the joined cluster, without changing its text.
+        self.caret = Caret::At(GraphemeSide::After.snap(draft, inserted_end));
     }
 }
 
@@ -392,6 +416,117 @@ mod tests {
         assert_eq!(editor.value(current), "а日é/");
         editor.insert(current, "\n");
         assert_eq!(editor.value(current), "а日é/");
+    }
+
+    #[test]
+    fn left_right_backspace_and_delete_keep_extended_graphemes_whole() {
+        for grapheme in ["e\u{301}", "👩‍💻", "🇺🇳"] {
+            let text = format!("a{grapheme}z");
+            let after = 1 + grapheme.len();
+            let mut editor = Editor::default();
+            editor.edit(&text, Left);
+            assert_eq!(editor.selection(&text), after..after);
+            editor.edit(&text, Left);
+            assert_eq!(editor.selection(&text), 1..1);
+            editor.edit(&text, Right);
+            assert_eq!(editor.selection(&text), after..after);
+            editor.edit(&text, Backspace);
+            assert_eq!(editor.value(&text), "az");
+            assert_eq!(editor.selection(&text), 1..1);
+
+            let mut editor = Editor::default();
+            editor.edit(&text, Home);
+            editor.edit(&text, Right);
+            editor.edit(&text, Delete);
+            assert_eq!(editor.value(&text), "az");
+            assert_eq!(editor.selection(&text), 1..1);
+        }
+    }
+
+    #[test]
+    fn insertion_moves_past_the_whole_new_grapheme_when_neighbors_join() {
+        let text = "\u{301}z";
+        let mut editor = Editor::default();
+        editor.edit(text, Home);
+        editor.insert(text, "e");
+        assert_eq!(editor.value(text), "e\u{301}z");
+        let end = "e\u{301}".len();
+        assert_eq!(editor.selection(text), end..end);
+        editor.edit(text, Backspace);
+        assert_eq!(editor.value(text), "z");
+
+        let text = "👩💻z";
+        let mut editor = Editor::default();
+        editor.edit(text, Home);
+        editor.edit(text, Right);
+        assert!(editor.paste_text(text, "\u{200d}"));
+        assert_eq!(editor.value(text), "👩‍💻z");
+        let end = "👩‍💻".len();
+        assert_eq!(editor.selection(text), end..end);
+        editor.edit(text, Delete);
+        assert_eq!(editor.value(text), "👩‍💻");
+    }
+
+    #[test]
+    fn dropping_a_separator_cannot_leave_the_caret_inside_a_joined_flag() {
+        let text = "🇦x🇧z";
+        for key in [Backspace, Delete] {
+            let mut editor = Editor::default();
+            editor.edit(text, Home);
+            editor.edit(text, Right);
+            if matches!(key, Backspace) {
+                editor.edit(text, Right);
+            }
+            editor.edit(text, key);
+            assert_eq!(editor.value(text), "🇦🇧z");
+            let end = "🇦🇧".len();
+            assert_eq!(editor.selection(text), end..end);
+            editor.edit(text, Backspace);
+            assert_eq!(editor.value(text), "z");
+        }
+    }
+
+    #[test]
+    fn stale_offsets_clamp_to_a_real_grapheme_boundary() {
+        let text = "ae\u{301}z";
+        for byte in [2, 3] {
+            let editor = Editor {
+                draft: None,
+                caret: Caret::At(byte),
+            };
+            assert_eq!(editor.selection(text), 1..1);
+        }
+    }
+
+    #[test]
+    fn ascii_editing_and_an_explicit_empty_draft_are_unchanged() {
+        let text = "abc";
+        let mut editor = Editor::default();
+        editor.edit(text, Left);
+        editor.edit(text, Delete);
+        editor.insert(text, "d");
+        assert_eq!(editor.value(text), "abd");
+        assert_eq!(editor.selection(text), 3..3);
+        editor.select_all();
+        editor.edit(text, Backspace);
+        assert_eq!(editor.value(text), "");
+        assert_eq!(editor.selection(text), 0..0);
+        editor.cancel();
+        assert_eq!(editor.value(text), text);
+    }
+
+    #[test]
+    fn rejected_paste_preserves_the_utf8_draft_and_caret() {
+        let current = "a👩‍💻z";
+        let mut editor = Editor::default();
+        editor.edit(current, Left);
+        let before = editor.selection(current);
+        for rejected in ["\u{2028}", "\n", &"x".repeat(MAX_PASTED_DRAFT_BYTES)] {
+            assert!(!editor.paste_text(current, rejected));
+            assert_eq!(editor.value(current), current);
+            assert_eq!(editor.selection(current), before);
+            assert!(editor.draft.is_none());
+        }
     }
 
     #[test]

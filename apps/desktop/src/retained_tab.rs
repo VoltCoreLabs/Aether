@@ -1,5 +1,36 @@
 use browser_domain::{BrowserCommand, BrowserError, BrowserState, TabId, WindowId};
+use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, TrySendError};
+
+/// A render-time offer belongs to one close, even if the same view is restored
+/// and then closed again without changing its binding.
+#[derive(Clone, Default)]
+pub(super) struct RestoreOffer(Rc<()>);
+
+impl RestoreOffer {
+    pub(super) fn permits(
+        &self,
+        current: Option<&Self>,
+        eligible: bool,
+        exact_route: bool,
+    ) -> bool {
+        eligible && exact_route && current.is_some_and(|other| Rc::ptr_eq(&self.0, &other.0))
+    }
+}
+
+pub(super) fn can_offer_restore(
+    state: &BrowserState,
+    window: WindowId,
+    tab: TabId,
+    closed: bool,
+    owned_view: bool,
+) -> bool {
+    closed
+        && owned_view
+        && state
+            .window(window)
+            .is_some_and(|state| state.recently_closed().contains(&tab))
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum RestoreError {
@@ -54,7 +85,9 @@ pub(super) fn restore_retained_tab<C>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RestoreError, restore_retained_tab, restore_status};
+    use super::{
+        RestoreError, RestoreOffer, can_offer_restore, restore_retained_tab, restore_status,
+    };
     use browser_domain::{
         BrowserCommand::{CloseTab, CreateProfile, CreateWorkspace, OpenTab, OpenWindow},
         BrowserError, BrowserState, ProfileId, TabId, WindowId, WorkspaceId,
@@ -91,6 +124,45 @@ mod tests {
             state.dispatch(command).unwrap();
         }
         (state, window_id, tab_id)
+    }
+
+    #[test]
+    fn restore_action_requires_the_recent_close_and_an_owned_view() {
+        let (mut state, window, tab) = closed_tab();
+        assert!(can_offer_restore(&state, window, tab, true, true));
+        assert!(!can_offer_restore(&state, window, tab, false, true));
+        assert!(!can_offer_restore(&state, window, tab, true, false));
+        assert!(!can_offer_restore(
+            &state,
+            WindowId::new(2).unwrap(),
+            tab,
+            true,
+            true
+        ));
+        assert!(!can_offer_restore(
+            &state,
+            window,
+            TabId::new(2).unwrap(),
+            true,
+            true
+        ));
+        let (tx, rx) = sync_channel(1);
+        restore_retained_tab(&mut state, window, tab, Some((&tx, "show"))).unwrap();
+        assert_eq!(rx.try_recv(), Ok("show"));
+        assert!(!can_offer_restore(&state, window, tab, true, true));
+    }
+
+    #[test]
+    fn a_rendered_restore_offer_never_matches_the_next_close() {
+        let first = RestoreOffer::default();
+        let rendered = first.clone();
+        assert!(rendered.permits(Some(&first), true, true));
+        assert!(!rendered.permits(Some(&first), false, true));
+        assert!(!rendered.permits(Some(&first), true, false));
+        assert!(!rendered.permits(None, true, true));
+        let same_tab_closed_again = RestoreOffer::default();
+        assert!(!rendered.permits(Some(&same_tab_closed_again), true, true));
+        assert!(same_tab_closed_again.permits(Some(&same_tab_closed_again), true, true));
     }
 
     #[test]
