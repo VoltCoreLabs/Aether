@@ -13,7 +13,7 @@ mod toolbar;
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
 use aether::sidebar::{
-    self, PreviewSide, ResizeArrow, SidebarWidth, SidebarWidthLayout, TabRowStyle,
+    self, PreviewSide, ResizeArrow, SidebarGrab, SidebarWidth, SidebarWidthLayout, TabRowStyle,
 };
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
@@ -93,6 +93,7 @@ struct StartPage {
     toolbar_density: density::ToolbarDensity,
     sidebar_preview: Option<PreviewSide>,
     sidebar_width: SidebarWidth,
+    sidebar_grab: SidebarGrab,
     sidebar_resize_focus: FocusHandle,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
@@ -356,6 +357,10 @@ impl Render for StartPage {
         let viewport = self
             .viewport
             .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
+        let sidebar = self.sidebar_layout(window);
+        if sidebar.is_none() || !self.sidebar_interactive() || !window.is_window_active() {
+            self.sidebar_grab.cancel_motion();
+        }
         let colors = self.theme.palette(matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -563,7 +568,11 @@ impl Render for StartPage {
                             .id("web-content")
                             .role(gpui::Role::WebView)
                             .aria_label("Веб-страница")
-                            .cursor(self.cursor)
+                            .cursor(if self.sidebar_grab.is_resizing() {
+                                gpui::CursorStyle::ResizeColumn
+                            } else {
+                                self.cursor
+                            })
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -694,7 +703,6 @@ impl Render for StartPage {
                 },
             )
         };
-        let sidebar = self.sidebar_layout(window);
         if self.sidebar_resize_focus.is_focused(window)
             && !self.command_palette.is_open()
             && (sidebar.is_none() || !self.sidebar_interactive())
@@ -733,11 +741,21 @@ impl Render for StartPage {
         } else {
             render_page(chrome, cx)
         };
-        chrome.when(self.command_palette.is_open(), |root| {
-            root.child(command_palette::CommandPalette::overlay(
-                self, colors, toolbar, window, cx,
-            ))
-        })
+        chrome
+            .when(self.sidebar_preview.is_some(), |root| {
+                root.capture_any_mouse_down(cx.listener(Self::sidebar_new_press))
+                    .capture_any_mouse_up(cx.listener(Self::sidebar_release))
+                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::sidebar_release))
+                    .on_mouse_move(cx.listener(Self::sidebar_move))
+                    .when(self.sidebar_grab.is_resizing(), |root| {
+                        root.cursor(gpui::CursorStyle::ResizeColumn)
+                    })
+            })
+            .when(self.command_palette.is_open(), |root| {
+                root.child(command_palette::CommandPalette::overlay(
+                    self, colors, toolbar, window, cx,
+                ))
+            })
     }
 }
 
@@ -831,10 +849,97 @@ impl StartPage {
         };
         let (width, inset) = self.sidebar_window_budget(window);
         if let Some(changed) = self.sidebar_width.step(side, arrow, width, inset) {
+            let cancelled = self.sidebar_grab.cancel_motion();
             cx.stop_propagation();
-            if changed {
+            if changed || cancelled {
                 cx.notify();
             }
+        }
+    }
+
+    fn sidebar_begin_grab(
+        &mut self,
+        side: PreviewSide,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_preview != Some(side)
+            || !self.sidebar_interactive()
+            || !window.is_window_active()
+        {
+            return;
+        }
+        let (width, inset) = self.sidebar_window_budget(window);
+        if self.sidebar_grab.begin(
+            self.sidebar_width,
+            side,
+            f32::from(event.position.x),
+            width,
+            inset,
+        ) {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn sidebar_new_press(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A new real left press supersedes an old grab whose release was
+        // outside the window. Let this new press take its ordinary route.
+        if event.button == gpui::MouseButton::Left && self.sidebar_grab.finish() {
+            cx.notify();
+        }
+    }
+
+    fn sidebar_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_grab.blocks_pointer() {
+            return;
+        }
+        let changed = match (event.pressed_button, self.sidebar_preview) {
+            (None, _) => self.sidebar_grab.observe_no_buttons(),
+            (Some(gpui::MouseButton::Left), Some(side))
+                if self.sidebar_interactive() && window.is_window_active() =>
+            {
+                let (width, inset) = self.sidebar_window_budget(window);
+                self.sidebar_grab.move_to(
+                    &mut self.sidebar_width,
+                    side,
+                    f32::from(event.position.x),
+                    width,
+                    inset,
+                )
+            }
+            _ => self.sidebar_grab.cancel_motion(),
+        };
+        cx.stop_propagation();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn sidebar_release(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == gpui::MouseButton::Left && self.sidebar_grab.finish() {
+            // Capture both inside and outside the panel; do not give the
+            // engine a button-up for a down it never received.
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -845,8 +950,7 @@ impl StartPage {
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        // Like the demo, use only the panel's inner 8 px padding. This
-        // grip is keyboard-only; it does not install any pointer listeners.
+        // Like the demo, the grip stays in the panel's inner 8 px padding.
         div()
             .id("stock-sidebar-width")
             .role(gpui::Role::Splitter)
@@ -864,6 +968,13 @@ impl StartPage {
             .border_color(gpui::transparent_black())
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .on_key_down(cx.listener(Self::sidebar_resize_key))
+            .cursor(gpui::CursorStyle::ResizeColumn)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |page, event, window, cx| {
+                    page.sidebar_begin_grab(side, event, window, cx)
+                }),
+            )
             .absolute()
             .when(side == PreviewSide::Left, |grip| grip.right_0())
             .when(side == PreviewSide::Right, |grip| grip.left_0())
@@ -1178,7 +1289,8 @@ impl StartPage {
         cx.notify();
     }
     fn pointer(&self, viewport: Viewport, pos: Point<Pixels>, tag: u8, delta: f32) {
-        if self.command_palette.is_open() {
+        // WebContent's bubble listener runs before the chrome's move handler.
+        if self.command_palette.is_open() || self.sidebar_grab.blocks_pointer() {
             return;
         }
         let scale = self.scale.get();
@@ -1405,6 +1517,7 @@ impl StartPage {
             ),
             sidebar_preview: None,
             sidebar_width: SidebarWidth::default(),
+            sidebar_grab: SidebarGrab::default(),
             sidebar_resize_focus: cx.focus_handle().tab_stop(true),
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
