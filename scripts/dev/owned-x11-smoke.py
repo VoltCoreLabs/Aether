@@ -751,6 +751,45 @@ def report_palette_failure(profile, error):
     error._aether_palette_reported = True
 
 
+def report_palette_child_failure(log, profile, phase):
+    """Log only allowlisted breadcrumbs from the owned Linux palette probe."""
+    try:
+        limit = 8192
+        offset = max(0, os.fstat(log.fileno()).st_size - limit)
+        # Read the same private file without seeking the child's output fd.
+        tail = os.pread(log.fileno(), limit, offset)
+        if offset:
+            tail = tail.partition(b"\n")[2]
+        fatal, source, probe_stage = "not-observed", "-", "-"
+        for line in tail.split(b"\n")[:-1]:
+            line = line.removesuffix(b"\r")
+            deadline = re.fullmatch(
+                rb"Native palette history probe deadline: "
+                rb"(Startup|AddressFocus|AddressDraft|FirstAbout|Retire|Reaping|"
+                rb"(?:Open|Search|Enter|Observe|Dismissed)\((?:Reported|Unknown|Eof)\((?:Back|Forward)\)\))",
+                line,
+            )
+            if deadline:
+                probe_stage = deadline[1].decode("ascii")
+            panic = re.fullmatch(rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at (.{1,512}):", line)
+            if panic:
+                fatal = "rust-panic"
+                location = re.fullmatch(
+                    rb"(?:.{1,384}[/\\])?apps[/\\]desktop[/\\]examples[/\\]"
+                    rb"(?:toolbar_smoke[/\\](palette_history\.rs)|(toolbar_smoke\.rs))"
+                    rb":([1-9][0-9]{0,5}):[1-9][0-9]{0,5}",
+                    panic[1],
+                )
+                if location and source == "-":
+                    filename = location[1] or location[2]
+                    source = (filename + b":" + location[3]).decode("ascii")
+        print(f"Aether: owned palette child profile={profile} stage={phase} "
+              f"fatal={fatal} source={source} probe_stage={probe_stage}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Diagnostics must not replace the original readiness failure.
+        return
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
@@ -768,14 +807,20 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
         return min(maximum, remain)
 
     stage = "launch"
-    with report.open("xb") as log:
+    linux_palette = sys.platform == "linux" and wgc is None and profile in ("palette-known", "palette-unknown")
+    with report.open("x+b" if linux_palette else "xb") as log:
         child = sp.Popen([str(smoke), flag], env=env, stdout=log, stderr=sp.STDOUT)
         try:
             for phase, title in stages:
                 stage = phase
                 ready, png, ack = (scratch / (phase + ext) for ext in (".ready", ".png", ".ack"))
-                wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
-                           phase, deadline, profile)
+                try:
+                    wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
+                               phase, deadline, profile)
+                except RuntimeError:
+                    if linux_palette:
+                        report_palette_child_failure(log, profile, phase)
+                    raise
                 receipt = read_receipt(ready, child.pid, phase)
 
                 def own_window():
