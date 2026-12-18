@@ -881,6 +881,19 @@ impl Host {
                     Ok(!split)
                 }
             }
+            Change::Reload(view) => {
+                // Reload targets the selection, not an arbitrary view or the
+                // web keyboard focus. Keep the current history entry.
+                if self.views().selected() != Some(view.slot)
+                    || self
+                        .visible_binding(view.slot)
+                        .is_none_or(|binding| binding.surface.view != view)
+                {
+                    return Ok(false);
+                }
+                self.views().engine().reload();
+                Ok(true)
+            }
             // Applied means the resize was requested, not that it painted.
             Change::Resize(previous, viewport) => self.resize(previous, viewport),
             Change::Close(_) | Change::Select(_) => Ok(false),
