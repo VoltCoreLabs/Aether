@@ -11,7 +11,7 @@ use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVE
 use std::{
     io::{self, Write},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 fn main() {
@@ -348,6 +348,7 @@ mod display_event_tests {
 #[cfg(test)]
 mod control_reader_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn only_a_terminal_control_result_consumes_the_reader() {
