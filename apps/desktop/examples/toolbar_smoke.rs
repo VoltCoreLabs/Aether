@@ -1191,6 +1191,7 @@ async fn check_sidebar(
     let mut before_resize = None;
     let mut expected_viewport = None;
     let mut pointer_end = None;
+    let mut rail_visual = None;
     let mut capture = std::env::var_os("AETHER_SIDEBAR_WIDTH_CAPTURE_DIR").map(|_| {
         startup::capture::WindowCapture::sidebar_width_from_hosted_ci()
             .expect("private hosted sidebar width capture")
@@ -1439,6 +1440,47 @@ async fn check_sidebar(
                     {
                         return None;
                     }
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    rail_visual = Some(sidebar_rail::VisualCheck::collapse(
+                        &entity,
+                        window,
+                        cx,
+                        side,
+                        retained.expect("owned AE01 route"),
+                    ));
+                    stage = "rail-capture";
+                }
+                "rail-capture"
+                    if history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start, "rail may not navigate the owned page");
+                    let (toggle_y, page_width) = rail_visual
+                        .as_ref()
+                        .expect("owned rail")
+                        .collapsed(&entity, window, cx);
+                    if !capture
+                        .as_mut()
+                        .expect("private hosted rail capture")
+                        .sidebar_rail_checkpoint(side, window, toggle_y, page_width)
+                        .expect("same-window rail capture acknowledgement")
+                    {
+                        return None;
+                    }
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    history_press(window, cx, "enter", None);
+                    stage = "rail-restored";
+                }
+                "rail-restored"
+                    if history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start, "expansion may not navigate the owned page");
+                    rail_visual
+                        .as_ref()
+                        .expect("owned rail")
+                        .restored(&entity, window, cx);
+                    println!(
+                        "Aether: stock {side:?} 56px rail capture and expanded width restored"
+                    );
                     return Some(true);
                 }
                 _ => {}

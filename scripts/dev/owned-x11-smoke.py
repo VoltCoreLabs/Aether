@@ -787,7 +787,26 @@ def check_sidebar_drag_pair(scratch, pid, side):
         raise RuntimeError("sidebar pointer receipt does not show the expected moved grip")
 
 
+def sidebar_rail_receipt(path, pid, phase):
+    if phase not in ("left-rail", "right-rail") or path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected an owned sidebar rail receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-rail-v1 ([1-9][0-9]{0,9}) (left-rail|right-rail) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 56 ([0-9]{1,2}) ([0-9]{1,3}) "
+                         rb"([0-9]{1,4}) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("sidebar rail receipt does not match the owned phase")
+    w, h, rail, row, page = map(int, match.groups()[2:7])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and 42 <= rail <= 84 and 20 <= row < h // 2)
+            or not (320 <= page <= 1700 and (page + 56) * rail <= (w + 12) * 56)):
+        raise RuntimeError("sidebar rail geometry does not match the owned client")
+    return w, h, rail, row, page, bytes.fromhex(match[8].decode("ascii"))
+
+
 def sidebar_input_receipt(path, pid, phase):
+    if phase in ("left-rail", "right-rail"):
+        return sidebar_rail_receipt(path, pid, phase)
     if phase in ("left-dragged", "right-dragged"):
         return sidebar_drag_receipt(path, pid, phase)
     return sidebar_width_receipt(path, pid, phase)
@@ -807,13 +826,38 @@ def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
         raise RuntimeError("focused resized sidebar grip is not visible in the owned X11 frame")
 
 
+def sidebar_input_x11_pixels(png, receipt, phase, timeout):
+    if phase not in ("left-rail", "right-rail"):
+        return sidebar_width_x11_pixels(png, receipt, phase, timeout)
+    w, h, rail, row, _page, accent = receipt
+    width, height, pixels = window_pixels(png, timeout)
+    if (width, height) != (w, h):
+        raise RuntimeError("sidebar rail PNG extent does not match the owned client")
+
+    def pixel(inward, y):
+        x = inward if phase == "left-rail" else w - 1 - inward
+        i = (y * w + x) * 3
+        return pixels[i:i + 3]
+
+    def stroke(around):
+        return any(all(all(abs(a - b) <= 12 for a, b in zip(pixel(x, y), accent))
+                       for y in range(row - 3, row + 4)) for x in range(around - 2, around + 3))
+
+    edge = all(all(4 <= gutter - panel <= 10
+                   for panel, gutter in zip(pixel(rail - 3, y)[:2], pixel(rail + 1, y)[:2]))
+               for y in range(h // 2 - 3, h // 2 + 4))
+    center, half_toggle = rail // 2, (2 * rail + 3) // 7
+    if not (edge and stroke(center - half_toggle) and stroke(center + half_toggle - 1)):
+        raise RuntimeError("owned sidebar rail edge or focused toggle is not visible")
+
+
 def chrome_profile(name):
     if name in ("sidebar-width-left", "sidebar-width-right"):
         side = name.rsplit("-", 1)[1]
-        phases = ((side + "-resized", STAGES[0][1]), (side + "-dragged", STAGES[0][1]))
+        phases = tuple((side + "-" + phase, STAGES[0][1]) for phase in ("resized", "dragged", "rail"))
         proof = f"Aether: stock {side.title()} sidebar arrow resize and restored width passed"
         return (f"--{side}-sidebar-preview", phases, proof, "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
-                "--sidebar-width", sidebar_input_receipt, sidebar_width_x11_pixels)
+                "--sidebar-width", sidebar_input_receipt, sidebar_input_x11_pixels)
     if name == "appearance":
         stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
         proof = "Aether: owned Appearance selected and Escape-restored focus captured"
@@ -1091,6 +1135,12 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
         raise RuntimeError(f"missing native {profile} success marker")
     if private:
         print(proof)
+    if profile in ("sidebar-width-left", "sidebar-width-right"):
+        side = profile.rsplit("-", 1)[1].title()
+        rail_proof = f"Aether: stock {side} 56px rail capture and expanded width restored"
+        if text.splitlines().count(rail_proof) != 1:
+            raise RuntimeError("missing owned sidebar rail restoration marker")
+        print(rail_proof)
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
@@ -1230,8 +1280,14 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
             check_sidebar_drag_pair(scratch, owners[profile]["pid"], profile.rsplit("-", 1)[1])
             for phase, entry in phases.items():
                 receipt = scratch / (phase + ".ready")
-                sidebar_input_receipt(receipt, owners[profile]["pid"], phase)
+                coordinates = sidebar_input_receipt(receipt, owners[profile]["pid"], phase)
                 files.append(receipt)
+                if phase in ("left-rail", "right-rail"):
+                    entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=56,
+                                 page_width_px=coordinates[4], focus="rail-toggle", input="gpui-keyboard",
+                                 restored_width_px=420, restored_focus="splitter", profile=profile,
+                                 **owners[profile])
+                    continue
                 dragged = phase in ("left-dragged", "right-dragged")
                 width = 420 if dragged else 264
                 entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=width,
@@ -1264,6 +1320,7 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     elif sidebar_width:
         print("Aether: captured both focused resized sidebars in their owned native windows")
         print("Aether: captured both pointer-dragged sidebars in their same owned native windows")
+        print("Aether: captured both focused 56px rails and verified expanded restoration")
     elif appearance:
         print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:

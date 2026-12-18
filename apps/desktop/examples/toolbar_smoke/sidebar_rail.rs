@@ -1,6 +1,7 @@
 //! Check the real stock sidebar in the already-owned native preview.
 use super::{
-    App, Control, PreviewSide, StartPage, StreamRoute, Window, history_press, px, sidebar,
+    App, Control, PreviewSide, StartPage, StreamRoute, TabId, Window, WindowId, history_press, px,
+    sidebar,
 };
 use gpui::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
@@ -135,4 +136,76 @@ pub(super) fn check(
     println!(
         "Aether: stock {side:?} sidebar 56px rail, Ctrl+B ownership and focus restoration passed"
     );
+}
+
+/// The hosted visual phase operates on the original drag window. Each check
+/// validates actual GPUI layout/focus and the still-current ordinary live tab.
+pub(super) struct VisualCheck {
+    side: PreviewSide,
+    owner: u64,
+    browser_window: WindowId,
+    tab: TabId,
+    route: StreamRoute,
+}
+
+impl VisualCheck {
+    pub(super) fn collapse(
+        entity: &Entity<StartPage>,
+        window: &mut Window,
+        cx: &mut App,
+        side: PreviewSide,
+        route: StreamRoute,
+    ) -> Self {
+        let page = entity.read(cx);
+        let probe = Self {
+            side,
+            owner: window.window_handle().window_id().as_u64(),
+            browser_window: page.window_id,
+            tab: page.tab,
+            route,
+        };
+        probe.assert_owner(page, window);
+        assert_width(entity, window, cx, side, sidebar::MAX_WIDTH);
+        assert!(page.sidebar_resize_focus.is_focused(window));
+        assert!(press(window, cx, "ctrl-b", false));
+        assert!(release(window, cx, "b"));
+        probe
+    }
+
+    pub(super) fn collapsed(
+        &self,
+        entity: &Entity<StartPage>,
+        window: &Window,
+        cx: &App,
+    ) -> (f32, u16) {
+        let page = entity.read(cx);
+        self.assert_owner(page, window);
+        assert_width(entity, window, cx, self.side, sidebar::RAIL_WIDTH);
+        assert!(page.sidebar_toggle_focus.is_focused(window));
+        assert!(!page.sidebar_resize_focus.is_focused(window));
+        let bounds = page.bounds.get();
+        // Relative to the actual content row: 8 px padding followed by the
+        // center of the real 32 px toggle, not a fake capture-only indicator.
+        let toggle_y = f32::from(bounds.origin.y) - page.viewport.inset + 24.;
+        (toggle_y, f32::from(bounds.size.width).floor() as u16)
+    }
+
+    pub(super) fn restored(&self, entity: &Entity<StartPage>, window: &Window, cx: &App) {
+        let page = entity.read(cx);
+        self.assert_owner(page, window);
+        assert_width(entity, window, cx, self.side, sidebar::MAX_WIDTH);
+        assert!(page.sidebar_resize_focus.is_focused(window));
+        assert!(!page.sidebar_toggle_focus.is_focused(window));
+    }
+
+    fn assert_owner(&self, page: &StartPage, window: &Window) {
+        assert!(
+            window.window_handle().window_id().as_u64() == self.owner
+                && page.window_id == self.browser_window
+                && page.tab == self.tab
+                && self.route.current(&page.registry, self.tab)
+                && sidebar::single_preview_tab(&page.browser, self.browser_window, self.tab)
+                    == Some(self.tab)
+        );
+    }
 }
