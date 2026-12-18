@@ -26,8 +26,16 @@ impl BrowserState {
             .iter()
             .filter_map(|(&id, workspace)| (workspace.profile_id() == profile_id).then_some(id))
             .collect();
-        self.folders
-            .retain(|_, folder| !owned.contains(&folder.workspace_id()));
+        let retired_folders = &mut self.retired_folders;
+        self.folders.retain(|&id, folder| {
+            if owned.contains(&folder.workspace_id()) {
+                // Do not keep the folder or any of its metadata beyond the ID.
+                retired_folders.insert(id);
+                false
+            } else {
+                true
+            }
+        });
         self.folder_order
             .retain(|(workspace, _), _| !owned.contains(workspace));
         for id in owned {

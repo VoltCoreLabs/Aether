@@ -151,7 +151,7 @@ impl BrowserState {
         name: String,
     ) -> Result<(), BrowserError> {
         self.check_workspace(profile_id, workspace_id)?;
-        if self.folders.contains_key(&id) {
+        if self.folders.contains_key(&id) || self.retired_folders.contains(&id) {
             return Err(BrowserError::DuplicateFolderId);
         }
         // A newly allocated ID cannot be an ancestor of an existing parent.
@@ -172,6 +172,38 @@ impl BrowserState {
             .entry((workspace_id, parent))
             .or_default()
             .push(id);
+        Ok(())
+    }
+
+    pub(super) fn remove_empty_folder(
+        &mut self,
+        id: FolderId,
+        profile_id: ProfileId,
+        workspace_id: WorkspaceId,
+    ) -> Result<(), BrowserError> {
+        self.check_workspace(profile_id, workspace_id)?;
+        let parent = self.folder_in(id, workspace_id)?.parent;
+        // Tabs currently belong to windows, not folders. If membership is
+        // added, associated open or retained tabs must also prevent removal.
+        if !self.folder_children(workspace_id, Some(id)).is_empty() {
+            return Err(BrowserError::FolderNotEmpty);
+        }
+        let key = (workspace_id, parent);
+        let siblings = self
+            .folder_order
+            .get_mut(&key)
+            .ok_or(BrowserError::FolderNotFound)?;
+        let index = siblings
+            .iter()
+            .position(|&item| item == id)
+            .ok_or(BrowserError::FolderNotFound)?;
+
+        siblings.remove(index);
+        if siblings.is_empty() {
+            self.folder_order.remove(&key);
+        }
+        self.folders.remove(&id);
+        self.retired_folders.insert(id);
         Ok(())
     }
 
