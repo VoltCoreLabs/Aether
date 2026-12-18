@@ -754,6 +754,41 @@ def sidebar_width_receipt(path, pid, phase):
     return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
 
 
+def sidebar_drag_receipt(path, pid, phase):
+    if phase not in ("left-dragged", "right-dragged") or path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected an owned sidebar pointer receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-drag-v1 ([1-9][0-9]{0,9}) (left-dragged|right-dragged) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 420 ([0-9]{1,4}) ([4-7]) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("sidebar pointer receipt does not match the owned phase")
+    w, h, x, radius = map(int, match.groups()[2:6])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and radius < x < w - radius)
+            or not (x < w // 2 if phase == "left-dragged" else x > w // 2)):
+        raise RuntimeError("dragged sidebar grip is outside the expected owned pane")
+    return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
+
+
+def check_sidebar_drag_pair(scratch, pid, side):
+    before = sidebar_width_receipt(scratch / (side + "-resized.ready"), pid, side + "-resized")
+    after = sidebar_drag_receipt(scratch / (side + "-dragged.ready"), pid, side + "-dragged")
+    if before[:2] != after[:2]:
+        raise RuntimeError("sidebar pointer proof changed the owned client extent")
+    edge_before = before[2] if side == "left" else before[0] - before[2]
+    edge_after = after[2] if side == "left" else after[0] - after[2]
+    # The grips are 4 logical px in from 264 and 420. Infer the scale from
+    # the keyboard receipt and compare movement in the same owned window.
+    if abs(260 * edge_after - 416 * edge_before) > 3 * 260:
+        raise RuntimeError("sidebar pointer receipt does not show the expected moved grip")
+
+
+def sidebar_input_receipt(path, pid, phase):
+    if phase in ("left-dragged", "right-dragged"):
+        return sidebar_drag_receipt(path, pid, phase)
+    return sidebar_width_receipt(path, pid, phase)
+
+
 def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
     w, h, center, radius, accent = receipt
     width, height, pixels = window_pixels(png, timeout)
@@ -771,10 +806,10 @@ def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
 def chrome_profile(name):
     if name in ("sidebar-width-left", "sidebar-width-right"):
         side = name.rsplit("-", 1)[1]
-        phases = ((side + "-resized", STAGES[0][1]),)
+        phases = ((side + "-resized", STAGES[0][1]), (side + "-dragged", STAGES[0][1]))
         proof = f"Aether: stock {side.title()} sidebar arrow resize and restored width passed"
         return (f"--{side}-sidebar-preview", phases, proof, "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
-                "--sidebar-width", sidebar_width_receipt, sidebar_width_x11_pixels)
+                "--sidebar-width", sidebar_input_receipt, sidebar_width_x11_pixels)
     if name == "appearance":
         stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
         proof = "Aether: owned Appearance selected and Escape-restored focus captured"
@@ -1034,12 +1069,17 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
                 entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), expanded=opened,
                              density="standard", focus="selected-standard" if opened else "trigger")
         if sidebar_width:
+            check_sidebar_drag_pair(scratch, owners[profile]["pid"], profile.rsplit("-", 1)[1])
             for phase, entry in phases.items():
                 receipt = scratch / (phase + ".ready")
-                sidebar_width_receipt(receipt, owners[profile]["pid"], phase)
+                sidebar_input_receipt(receipt, owners[profile]["pid"], phase)
                 files.append(receipt)
-                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=264,
+                dragged = phase in ("left-dragged", "right-dragged")
+                width = 420 if dragged else 264
+                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=width,
                              focus="splitter", profile=profile, **owners[profile])
+                if dragged:
+                    entry.update(input="gpui-pointer", focus_method="tab-after-drag")
     if sidebar_width and len({owner["pid"] for owner in owners.values()}) != 2:
         raise RuntimeError("each resized sidebar side needs its own process")
     if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
@@ -1065,6 +1105,7 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
         print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
     elif sidebar_width:
         print("Aether: captured both focused resized sidebars in their owned native windows")
+        print("Aether: captured both pointer-dragged sidebars in their same owned native windows")
     elif appearance:
         print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:
