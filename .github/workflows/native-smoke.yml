@@ -1131,6 +1131,24 @@ jobs:
                                        dict(owned_pid=pid, owned_hwnd_hex=hwnd), "x86_64-pc-windows-msvc",
                                        helper.png_extent(png))
                   print("Aether: captured the full owned AE02 final split window (Windows WGC)")
+
+          # In addition to the unchanged demo gates, verify the literal stock binary.
+          records_name = "aether-stock-local-ae02-desktop.jsonl"
+          with (temp / records_name).open("x", encoding="utf-8") as stock_records:
+              subprocess.run(["cargo", "build", "--locked", "-p", "aether", "--features", "native-ui",
+                              "--bin", "aether", "--message-format=json-render-diagnostics"],
+                             stdout=stock_records, check=True)
+          desktop = product(records(records_name), "aether", "bin", "native-ui", "apps/desktop/Cargo.toml")
+          runner = root / "scripts/dev/stock_ae02_preview_proof.py"
+          if desktop != root / f"target/debug/aether{suffix}" or runner.resolve(strict=True) != runner:
+              raise SystemExit("Expected the literal stock preview executable and checked proof runner")
+          with tempfile.TemporaryDirectory(prefix="aether-stock-preview-bundle-", dir=temp) as stage:
+              feature_host = stage_windows(host, Path(stage), host_data) if windows else host
+              command = [sys.executable, "-B", "-u", str(runner), str(desktop), str(feature_host),
+                         digest(desktop), digest(host)]
+              if windows:
+                  command.extend(["--wgc", str(capturer)])
+              subprocess.run(command, timeout=80, check=True)
           PY
       - name: Upload the owned AE02 final split capture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

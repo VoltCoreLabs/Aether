@@ -1,0 +1,326 @@
+"""Hosted proof for the actual stock aether local split, never the AE02 demo."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+W, H = 320, 180
+PHASES = ("stock-before", "stock-after")
+ACK = b"captured\n"
+U64_MAX = (1 << 64) - 1
+
+
+def existing_helpers():
+    path = Path(__file__).with_name("owned-x11-smoke.py")
+    spec = importlib.util.spec_from_file_location("aether_owned_stock_helpers", path)
+    if not spec or spec.loader is None:
+        raise RuntimeError("missing checked existing capture helpers")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@dataclass(frozen=True)
+class Receipt:
+    session: int
+    viewport: tuple[int, int]
+    panes: tuple[tuple[int, int], tuple[int, int]]
+    sequence: tuple[int, int]
+    chrome: bytes
+
+    @classmethod
+    def parse(cls, raw, pid, phase):
+        # Exact version, owned PID/phase and positional bounds; no arbitrary text.
+        n = rb"([1-9][0-9]{0,19})"
+        if phase not in PHASES or len(raw) > 160:
+            raise RuntimeError("invalid stock AE02 receipt")
+        parts = re.fullmatch(
+            rb"stock-ae02-v1 " + b" ".join(
+                (n, n, re.escape(phase.encode("ascii")), n, n, n, n, n, n, n, n, rb"([0-9a-f]{6})")
+            ) + rb"\n",
+            raw,
+        )
+        if parts is None:
+            raise RuntimeError("invalid stock AE02 receipt")
+        owner, session, w, h, ax, ay, sa, bx, by, sb = map(int, parts.groups()[:-1])
+        if (owner != pid or not 0 < session <= U64_MAX or sa > U64_MAX or sb > U64_MAX
+                or not 900 <= w <= 1010 or not 580 <= h <= 720
+                or not (8 <= ax < ax + W < bx and 8 <= ay == by)
+                or bx + W + 8 > w or by + H + 8 > h):
+            raise RuntimeError("unowned or out-of-viewport stock AE02 receipt")
+        return cls(session, (w, h), ((ax, ay), (bx, by)), (sa, sb), bytes.fromhex(parts[11].decode()))
+
+    def follows(self, preceding):
+        return (self.session == preceding.session and self.viewport == preceding.viewport
+                and self.panes == preceding.panes and self.chrome == preceding.chrome
+                and self.sequence[0] > preceding.sequence[0]
+                and self.sequence[1] >= preceding.sequence[1])
+
+
+def bounded_file(path, maximum):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected a regular stock proof file")
+    with path.open("rb") as stream:
+        raw = stream.read(maximum + 1)
+    if not raw or len(raw) > maximum:
+        raise RuntimeError("invalid bounded stock proof file")
+    return raw
+
+
+def near(rgb, color):
+    return all(abs(a - b) <= 6 for a, b in zip(rgb, color, strict=True))
+
+
+def start_link(pixel):
+    for y in range(H // 2, H - 12):
+        span = 0
+        for x in range(40, W // 2):
+            span = span + 1 if near(pixel(x, y), (105, 74, 176)) else 0
+            if span == 40:
+                return True
+    return False
+
+
+def expected_page(pixel, about):
+    if not all(near(pixel(x, 7), (243, 243, 247)) for x in (7, W - 8)):
+        return False
+    tint = sum(near(pixel(x, y), (232, 225, 250)) for x in range(36, 106) for y in range(28, 80))
+    if about:
+        return tint >= 24
+    return (tint < 24
+            and sum(near(pixel(x, y), (255, 255, 255)) for x in range(36, 284) for y in range(28, 142)) >= 200
+            and sum(near(pixel(x, y), (37, 36, 44)) for x in range(38, 278) for y in range(30, 144)) >= 8)
+
+
+def x11_b_crop(width, height, rgb, receipt, phase):
+    if (width, height) != receipt.viewport or len(rgb) != width * height * 3:
+        return None
+
+    def pixel(x, y):
+        at = (y * width + x) * 3
+        return rgb[at:at + 3]
+
+    if not all(near(pixel(x, y), receipt.chrome) for x in (6, width - 7) for y in (6, height - 7)):
+        return None
+    (ax, ay), (bx, by) = receipt.panes
+    a = lambda x, y: pixel(ax + x, ay + y)
+    if not (start_link(a) if phase == PHASES[0] else expected_page(a, True)):
+        return None
+    if not expected_page(lambda x, y: pixel(bx + x, by + y), False):
+        return None
+    return b"".join(
+        rgb[(y * width + bx + 8) * 3:(y * width + bx + W - 8) * 3]
+        for y in range(by + 8, by + H - 8)
+    )
+
+
+def receipt_when_ready(directory, phase, pid):
+    path = directory / (phase + ".ready")
+    if not path.exists() and not path.is_symlink():
+        return None
+    return Receipt.parse(bounded_file(path, 160), pid, phase)
+
+
+def publish_ack(directory, phase):
+    pending = directory / (phase + ".ack.pending")
+    target = directory / (phase + ".ack")
+    if target.exists() or target.is_symlink():
+        raise RuntimeError("repeated stock capture acknowledgement")
+    with pending.open("xb") as file:
+        file.write(ACK)
+    pending.replace(target)
+
+
+def observe(helper, work, app, host, wgc, output, provenance):
+    windows = wgc is not None
+    proof = work / "proof"
+    proof.mkdir(mode=0o700)
+    env = dict(os.environ, AETHER_STOCK_AE02_PROOF_DIR=str(proof), AETHER_THEME="light",
+               AETHER_GPU="0", LIBGL_ALWAYS_SOFTWARE="1")
+    for key in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_AE02_CAPTURE_DIR",
+                "AETHER_VIEWPORT", "AETHER_TOOLBAR_DENSITY", "AETHER_FRAME_TRACE"):
+        env.pop(key, None)
+    report = work / "stock.log"
+    crops, captures = [], []
+    first = None
+    with report.open("xb") as log:
+        child = sp.Popen([str(app), "--local-split-preview", str(host)], env=env,
+                         stdout=log, stderr=sp.STDOUT)
+        deadline = time.monotonic() + 75
+
+        def budget(cap=3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("owned stock AE02 deadline")
+            return min(cap, remaining)
+
+        def own_window():
+            return (helper.toolbar_windows_handle(child, budget) if windows
+                    else helper.owned_window(child.pid, "Aether", budget))
+
+        try:
+            window = helper.wait_owned(child, own_window, "stock window", time.monotonic() + 15,
+                                       "stock AE02")
+            if not windows:
+                sp.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=budget(5))
+                focused = sp.check_output(["xdotool", "getwindowfocus", "-f"], timeout=budget()).strip()
+                if focused != window.encode("ascii") or own_window() != window:
+                    raise RuntimeError("could not focus the exact own stock XID")
+            for phase in PHASES:
+                receipt = helper.wait_owned(
+                    child, lambda: receipt_when_ready(proof, phase, child.pid), phase, deadline,
+                    "stock AE02",
+                )
+                if first is not None and not receipt.follows(first):
+                    raise RuntimeError("stock AE02 after receipt changed session, layout or sequences")
+                first = receipt if first is None else first
+                if child.poll() is not None or own_window() != window:
+                    raise RuntimeError("stock AE02 window ownership changed before capture")
+                png = proof / (phase + ".png")
+                if windows:
+                    sp.run([str(wgc), "--stock-local-split", str(child.pid), window, phase], env=env,
+                           timeout=budget(11), check=True)
+                    raw_crop = bounded_file(png.with_suffix(".bgra"), (W - 16) * (H - 16) * 4)
+                    if len(raw_crop) != (W - 16) * (H - 16) * 4:
+                        raise RuntimeError("incomplete verified WGC B crop")
+                else:
+                    capture_deadline = min(deadline, time.monotonic() + 11)
+
+                    def sample():
+                        if own_window() != window:
+                            raise RuntimeError("stock XID changed before PNG")
+                        sp.run(["import", "-quiet", "-window", window, str(png)], check=True,
+                               timeout=budget())
+                        return x11_b_crop(*helper.window_pixels(png, budget()), receipt, phase)
+
+                    raw_crop = helper.wait_owned(child, sample, phase + " current pane pixels",
+                                                 capture_deadline, "stock AE02")
+                if child.poll() is not None or own_window() != window or png.is_symlink():
+                    raise RuntimeError("stock AE02 window ownership changed during capture")
+                width, height = helper.png_extent(png)
+                crops.append(raw_crop)
+                captures.append(dict(phase=phase, sha256=helper.digest(png), width=width, height=height,
+                                     a_sequence=receipt.sequence[0], b_sequence=receipt.sequence[1]))
+                if len(crops) == 2 and crops[0] != crops[1]:
+                    raise RuntimeError("A /about changed the observed B WebContent crop")
+                publish_ack(proof, phase)
+            if child.wait(timeout=budget(12)):
+                raise RuntimeError("owned stock AE02 process did not exit successfully")
+        finally:
+            helper.stop_owned(child)
+    marker = f"Aether stock AE02 Reaped pid={child.pid} session={first.session}".encode()
+    if bounded_file(report, 131072).splitlines().count(marker) != 1:
+        raise RuntimeError("owned stock AE02 did not prove a successful Reaped result")
+    # Publish files only after both captures and the successful owned exit.
+    output.mkdir(mode=0o700)
+    for phase in PHASES:
+        shutil.copyfile(proof / (phase + ".png"), output / (phase + ".png"))
+    result = dict(provenance, desktop_pid=child.pid, session=first.session,
+                  window_kind="HWND" if windows else "XID", window=window,
+                  scale=1, a_routes=["/", "/about"], b_route="/",
+                  b_crop_byte_equal=True, owned_host_reaped=True, captures=captures)
+    (output / "evidence.json").write_text(json.dumps(result, indent=2) + "\n", encoding="ascii")
+    print("Aether: stock AE02 owned window pixels and successful Reaped verified", flush=True)
+    print("Aether stock AE02 evidence: " + json.dumps(result, separators=(",", ":")), flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("host", type=Path)
+    parser.add_argument("app_sha256")
+    parser.add_argument("host_sha256")
+    parser.add_argument("--wgc", type=Path)
+    parser.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    helper = existing_helpers()
+    windows = sys.platform == "win32"
+    if sys.platform not in ("win32", "linux") or (args.wgc is not None) != windows or windows and args.inside:
+        raise RuntimeError("stock AE02 proof requires the specific hosted Windows or Linux observer")
+    helper.require_toolbar_host("Windows" if windows else "Linux")
+    runner = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    root = Path.cwd().resolve()
+    suffix = ".exe" if windows else ""
+    product = helper.exact_product(root / f"target/debug/aether{suffix}")
+    host = helper.exact_product(args.host)
+    if args.app != product or host.name != f"aether-engine-host{suffix}":
+        raise RuntimeError("expected the literal stock binary and exact feature host")
+    if windows:
+        if not host.is_relative_to(runner) or args.wgc != helper.exact_product(
+                root / "target/debug/examples/owned_windows_sidebar_capture.exe"):
+            raise RuntimeError("expected the staged owned Windows host and verified WGC product")
+    elif host != root / "apps/engine-host/target/debug/aether-engine-host":
+        raise RuntimeError("expected the verified Linux feature host")
+    for expected, path in ((args.app_sha256, product), (args.host_sha256, host)):
+        if not re.fullmatch(r"[0-9a-f]{64}", expected) or helper.digest(path) != expected:
+            raise RuntimeError("stock proof products differ from their checked digests")
+    checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
+    pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
+    helper.verify_toolbar_checkout(pr_head, checkout)
+    provenance = dict(checkout_sha=checkout, pr_head_sha=pr_head, desktop_sha256=args.app_sha256,
+                      host_sha256=args.host_sha256, run_id=os.environ["GITHUB_RUN_ID"],
+                      run_attempt=os.environ["GITHUB_RUN_ATTEMPT"], job=os.environ["GITHUB_JOB"])
+    if windows:
+        provenance["wgc_sha256"] = helper.digest(args.wgc)
+        for name in ("libEGL.dll", "libGLESv2.dll"):
+            dll = host.with_name(name)
+            if dll.resolve(strict=True) != dll or not dll.is_file() or not dll.stat().st_size:
+                raise RuntimeError("stock proof ANGLE DLL is missing from its owned stage")
+            provenance[name + "_sha256"] = helper.digest(dll)
+    output = runner / "aether-stock-local-ae02-proof"
+    if output.exists() or output.is_symlink():
+        raise RuntimeError("stock AE02 proof requires a new output directory")
+    if args.inside:
+        inside = args.inside.resolve(strict=True)
+        if inside != args.inside or inside.parent != runner:
+            raise RuntimeError("stock AE02 Linux scratch directory is not private")
+        helper.private_display(inside)
+        observe(helper, inside, product, host, None, output, provenance)
+        return
+    with tempfile.TemporaryDirectory(prefix="aether-stock-ae02-proof-", dir=runner) as path:
+        directory = Path(path).resolve()
+        if windows:
+            observe(helper, directory, product, host, args.wgc, output, provenance)
+            return
+        for name in ("home", "runtime", "cache", "config", "data"):
+            (directory / name).mkdir(mode=0o700)
+        authority = directory / "authority"
+        authority.touch(mode=0o600)
+        token = secrets.token_hex(16)
+        (directory / "owner-token").write_text(token, encoding="ascii")
+        env = {
+            "PATH": "/usr/bin:/bin", "HOME": str(directory / "home"), "LC_ALL": "C.UTF-8",
+            "XDG_RUNTIME_DIR": str(directory / "runtime"), "XDG_CACHE_HOME": str(directory / "cache"),
+            "XDG_CONFIG_HOME": str(directory / "config"), "XDG_DATA_HOME": str(directory / "data"),
+            "XDG_SESSION_TYPE": "x11", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={directory}/no-session",
+            "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={directory}/no-system",
+            "GPUI_X11_SCALE_FACTOR": "1", "AETHER_OWN_X11_TOKEN": token,
+        }
+        for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
+                    "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "AETHER_PR_HEAD_SHA"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        sp.run(["timeout", "--kill-after=4s", "78s", "xvfb-run", "-a", "-f", str(authority),
+                "-s", "-screen 0 1280x800x24 -nolisten tcp",
+                sys.executable, "-B", str(Path(__file__).resolve()), str(product), str(host),
+                args.app_sha256, args.host_sha256, "--inside", str(directory)], env=env, check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, RuntimeError, sp.SubprocessError) as error:
+        print(f"Aether stock AE02 visual proof NOT verified: {error}", file=sys.stderr)
+        sys.exit(1)

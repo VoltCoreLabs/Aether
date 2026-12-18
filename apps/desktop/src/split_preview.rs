@@ -1,4 +1,8 @@
 //! The stock content child for the explicit, fixed 1x local AE02 preview.
+#[cfg(debug_assertions)]
+mod hosted_proof;
+#[cfg(debug_assertions)]
+mod proof_frame;
 #[path = "engine_session/split_launch.rs"]
 mod split_launch;
 #[path = "engine_session/split_session.rs"]
@@ -39,6 +43,8 @@ static SESSION_IDS: AtomicU64 = AtomicU64::new(1);
 struct Lifetime {
     closing: Cell<bool>,
     failed: Cell<bool>,
+    #[cfg(debug_assertions)]
+    proof_complete: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -62,6 +68,8 @@ impl Stop {
 pub(super) struct Owner {
     pub(super) stop: Stop,
     joined: JoinHandle<Shutdown>,
+    #[cfg(debug_assertions)]
+    proof_session: Option<SessionId>,
 }
 
 impl Owner {
@@ -74,6 +82,17 @@ impl Owner {
         if self.stop.life.failed.get() {
             return Err(io::Error::other("the local AE02 preview failed"));
         }
+        #[cfg(debug_assertions)]
+        if let Some(session) = self.proof_session {
+            if !self.stop.life.proof_complete.get() {
+                return Err(io::Error::other("owned stock AE02 proof did not finish"));
+            }
+            println!(
+                "Aether stock AE02 Reaped pid={} session={}",
+                std::process::id(),
+                session.get()
+            );
+        }
         Ok(())
     }
 }
@@ -82,9 +101,13 @@ pub(super) struct Launch {
     session: SessionId,
     stop: Stop,
     notices: async_channel::Receiver<Notice>,
+    #[cfg(debug_assertions)]
+    proof: Option<hosted_proof::Proof>,
 }
 
 pub(super) fn launch(path: &Path) -> io::Result<(Launch, Owner)> {
+    #[cfg(debug_assertions)]
+    let proof = hosted_proof::Proof::from_environment()?;
     let session = SESSION_IDS
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .ok()
@@ -104,8 +127,15 @@ pub(super) fn launch(path: &Path) -> io::Result<(Launch, Owner)> {
             session,
             stop: stop.clone(),
             notices,
+            #[cfg(debug_assertions)]
+            proof: proof.clone(),
         },
-        Owner { stop, joined },
+        Owner {
+            stop,
+            joined,
+            #[cfg(debug_assertions)]
+            proof_session: proof.map(|_| session),
+        },
     ))
 }
 
@@ -299,7 +329,13 @@ impl Preview {
             session,
             stop,
             notices,
+            #[cfg(debug_assertions)]
+            proof,
         } = launch;
+        #[cfg(debug_assertions)]
+        if let Some(proof) = proof {
+            proof.schedule(cx.weak_entity(), window);
+        }
         let focus = SLOTS.map(|_| cx.focus_handle().tab_stop(true));
         cx.observe_window_activation(window, Self::sync_focus)
             .detach();
@@ -434,6 +470,7 @@ impl Preview {
         slot: Slot,
         value: Point<Pixels>,
         kind: u8,
+        amount: f32,
         window: &Window,
     ) -> Option<RoutedInput> {
         if self.stop.client.is_stopping()
@@ -445,7 +482,8 @@ impl Preview {
             return None;
         }
         let (x, y) = self.point(slot, value)?;
-        self.routes.input(slot, Control::Pointer(kind, x, y, 0.))
+        self.routes
+            .input(slot, Control::Pointer(kind, x, y, amount))
     }
 
     fn down(
@@ -466,12 +504,30 @@ impl Preview {
         {
             return;
         }
-        if let Some(input) = self.pointer(slot, event.position, b'D', window) {
+        if let Some(input) = self.pointer(slot, event.position, b'D', 0., window) {
             self.armed = Some((slot, input.focus));
         } else {
             // A click that changes focus is never replayed after confirmation.
             window.focus(&self.focus[index(slot)], cx);
             self.sync_focus(window, cx);
+        }
+    }
+
+    fn scroll(
+        &mut self,
+        slot: Slot,
+        event: &gpui::ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
+        if event.modifiers == Modifiers::default()
+            && dy.is_finite()
+            && dy != 0.
+            && let Some(input) = self.pointer(slot, event.position, b'W', dy, window)
+        {
+            let result = self.stop.client.send(Command::Input(input));
+            self.handle(result, cx);
         }
     }
 
@@ -486,9 +542,9 @@ impl Preview {
             return;
         }
         let (Some(movement), Some(down), Some(up)) = (
-            self.pointer(slot, mouse.down.position, b'M', window),
-            self.pointer(slot, mouse.down.position, b'D', window),
-            self.pointer(slot, mouse.up.position, b'U', window),
+            self.pointer(slot, mouse.down.position, b'M', 0., window),
+            self.pointer(slot, mouse.down.position, b'D', 0., window),
+            self.pointer(slot, mouse.up.position, b'U', 0., window),
         ) else {
             return;
         };
@@ -556,6 +612,9 @@ impl Render for Preview {
                         )
                         .on_click(cx.listener(move |this, event, window, cx| {
                             this.click(slot, event, window, cx);
+                        }))
+                        .on_scroll(cx.listener(move |this, event, window, cx| {
+                            this.scroll(slot, event, window, cx);
                         }))
                         .child(
                             div()
