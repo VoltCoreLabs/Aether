@@ -34,7 +34,7 @@ fn main() {
             }
             return;
         }
-        let preview = match aether::sidebar::PreviewSide::from_args(args.into_iter()) {
+        let preview = match aether::sidebar::PreviewSide::from_args(args) {
             Ok(preview) => preview,
             Err(_) => {
                 eprintln!("Выберите либо --left-sidebar-preview, либо --right-sidebar-preview.");
