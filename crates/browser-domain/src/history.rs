@@ -96,6 +96,19 @@ impl HistoryProjection {
         Ok(true)
     }
 
+    /// Clear all retained visits for this same live regular profile opening.
+    ///
+    /// The count does not include already deleted visits. Their IDs and IDs
+    /// cleared here remain in the original budget for this projection's
+    /// lifetime, so later confirmations cannot bring the visits back.
+    pub fn clear_visits(&mut self, state: &BrowserState) -> Result<usize, HistoryError> {
+        self.check_opening(state)?;
+        let cleared = self.entries.len();
+        self.deleted
+            .extend(self.entries.drain(..).map(|visit| visit.id));
+        Ok(cleared)
+    }
+
     /// Project a trusted confirmation from a currently owned window. No
     /// model or registry changes occur. A rejected visit leaves the history
     /// unchanged, including when a producer reuses an ID for a different visit.
