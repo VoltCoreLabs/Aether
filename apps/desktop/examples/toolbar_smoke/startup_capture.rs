@@ -1,0 +1,172 @@
+//! Hosted CI handoff for two real owned startup-window captures.
+use super::Window;
+use crate::density::ToolbarMetrics;
+use aether::theme::Theme;
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Phase {
+    Held,
+    Ready,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Geometry {
+    width: u32,
+    height: u32,
+    centers: [u32; 3],
+    row: u32,
+    radius: u32,
+}
+
+pub(super) struct WindowCapture {
+    directory: PathBuf,
+    geometry: Option<Geometry>,
+    pending: Option<Phase>,
+}
+
+impl WindowCapture {
+    pub(super) fn from_hosted_ci() -> io::Result<Self> {
+        let invalid =
+            || io::Error::other("toolbar capture requires a fresh owned hosted CI directory");
+        let os = if cfg!(windows) { "Windows" } else { "Linux" };
+        if !cfg!(any(windows, target_os = "linux"))
+            || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || env::var("RUNNER_OS").as_deref() != Ok(os)
+            || env::var("AETHER_THEME").as_deref() != Ok("light")
+        {
+            return Err(invalid());
+        }
+        let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or_else(invalid)?).canonicalize()?;
+        let directory =
+            PathBuf::from(env::var_os("AETHER_STARTUP_CAPTURE_DIR").ok_or_else(invalid)?)
+                .canonicalize()?;
+        if directory == temp
+            || !directory.starts_with(&temp)
+            || fs::read_dir(&directory)?.next().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            directory,
+            geometry: None,
+            pending: None,
+        })
+    }
+
+    pub(super) fn checkpoint(
+        &mut self,
+        phase: Phase,
+        window: &mut Window,
+        metrics: ToolbarMetrics,
+    ) -> io::Result<bool> {
+        if !window.is_visible() {
+            return Ok(false);
+        }
+        let scale = window.scale_factor();
+        let view = window.viewport_size();
+        let (w, h) = (
+            f32::from(view.width) * scale,
+            f32::from(view.height) * scale,
+        );
+        if !(0.75..=1.5).contains(&scale)
+            || !(320. ..=1250.).contains(&w)
+            || !(240. ..=750.).contains(&h)
+        {
+            return Err(io::Error::other(
+                "toolbar capture viewport outside owned bounds",
+            ));
+        }
+        let px = |value: f32| (value * scale).round() as u32;
+        let geometry = Geometry {
+            width: w.round() as u32,
+            height: h.round() as u32,
+            centers: [0., 1., 2.]
+                .map(|column| px(8. + metrics.button / 2. + column * (metrics.button + 4.))),
+            row: px(metrics.height / 2.),
+            radius: px(metrics.icon / 2. + 1.),
+        };
+        if self.geometry.is_some_and(|previous| previous != geometry)
+            || self.pending.is_some_and(|pending| pending != phase)
+        {
+            return Err(io::Error::other(
+                "toolbar capture phase or viewport changed",
+            ));
+        }
+        let name = phase.name();
+        let ack = self.directory.join(format!("{name}.ack"));
+        match fs::symlink_metadata(&ack) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && metadata.len() == 9
+                    && self.pending == Some(phase)
+                    && fs::read(ack)? == b"captured\n" =>
+            {
+                self.pending = None;
+                return Ok(true);
+            }
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "invalid owned toolbar capture acknowledgement",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if self.pending.is_none() {
+            let marker = self.directory.join(format!("{name}.ready"));
+            let Geometry {
+                width,
+                height,
+                centers: [back, forward, reload],
+                row,
+                radius,
+            } = geometry;
+            let colors = Theme::Light.palette(false);
+            let receipt = format!(
+                "toolbar-v1 {} {name} {width} {height} {back} {forward} {reload} {row} {radius} {:06x} {:06x}\n",
+                std::process::id(),
+                colors.secondary,
+                colors.text,
+            );
+            // Publish only after two native frame callbacks, as in history capture.
+            // The observer must still verify pixels; this isn't a GPU present fence.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let pending = marker.with_extension("pending");
+                    if fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&pending)
+                        .and_then(|mut file| file.write_all(receipt.as_bytes()))
+                        .and_then(|()| fs::rename(pending, marker))
+                        .is_err()
+                    {
+                        eprintln!(
+                            "Aether startup toolbar could not publish its owned capture receipt"
+                        );
+                    }
+                });
+                window.refresh();
+            });
+            self.geometry = Some(geometry);
+            self.pending = Some(phase);
+            window.refresh();
+        }
+        Ok(false)
+    }
+}

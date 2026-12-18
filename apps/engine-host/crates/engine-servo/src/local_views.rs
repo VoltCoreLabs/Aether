@@ -229,29 +229,23 @@ impl LocalViewPair {
 
     /// Take at most one current frame for the stable slot, without selecting it.
     /// Each view has one coalescing ready flag; the pair never queues pixel data.
-    /// As with Engine::take_frame, hidden or unready views return None.
+    /// A hidden or unready view yields None; a failed ready read is an error.
     pub fn take_slot_frame(&mut self, slot: Slot) -> Result<Option<SlotFrame>, &'static str> {
         self.sync_peer_visibility();
         let ((width, height), pixels) = if slot == self.selected {
-            (self.engine.size, self.engine.take_frame())
+            (self.engine.size, self.engine.try_take_frame()?)
         } else {
             let peer = &self.parked;
-            if peer.probe.hidden.get() || peer.probe.frame.get() != FrameState::Ready {
-                return Ok(None);
-            }
-            let pixels = peer.context.make_current().map(|_| {
-                peer.probe.frame.set(FrameState::Consumed);
-                super::read_view_frame(&peer.view, peer.context.as_ref(), peer.size)
-            });
-            // Restore the selected surface even if peer activation failed.
-            self.engine
-                .context
-                .make_current()
-                .map_err(|_| "restore selected local surface")?;
-            (
-                peer.size,
-                pixels.map_err(|_| "activate split peer surface")?,
-            )
+            let frame = &peer.probe.frame;
+            let visible = (!peer.probe.hidden.get()).then_some(&peer.view);
+            let pixels = super::read_ready_frame(visible, frame, |view| {
+                read_peer_in_context(
+                    || peer.context.make_current(),
+                    || super::read_view_frame(view, peer.context.as_ref(), peer.size, frame),
+                    || self.engine.context.make_current(),
+                )
+            })?;
+            (peer.size, pixels)
         };
         Ok(pixels.map(|rgba| SlotFrame {
             slot,
@@ -430,6 +424,17 @@ impl LocalViewPair {
     }
 }
 
+fn read_peer_in_context<T, E>(
+    activate: impl FnOnce() -> Result<(), E>,
+    read: impl FnOnce() -> Option<T>,
+    restore: impl FnOnce() -> Result<(), E>,
+) -> Result<Option<T>, &'static str> {
+    let pixels = activate().map(|()| read());
+    // Restore even if activation failed or the pixel read returned no image.
+    restore().map_err(|_| "restore selected local surface")?;
+    pixels.map_err(|_| "activate split peer surface")
+}
+
 fn activate_surface_with_rollback<E>(
     activate: impl FnOnce() -> Result<(), E>,
     restore: impl FnOnce() -> Result<(), E>,
@@ -445,8 +450,60 @@ fn activate_surface_with_rollback<E>(
 
 #[cfg(test)]
 mod tests {
-    use super::activate_surface_with_rollback;
+    use super::{activate_surface_with_rollback, read_peer_in_context};
     use std::cell::RefCell;
+
+    fn peer_read(
+        activated: bool,
+        pixels: Option<[u8; 4]>,
+        restored: bool,
+    ) -> (Result<Option<[u8; 4]>, &'static str>, Vec<&'static str>) {
+        let calls = RefCell::new(Vec::new());
+        let result = read_peer_in_context(
+            || {
+                calls.borrow_mut().push("activate");
+                activated.then_some(()).ok_or(())
+            },
+            || {
+                calls.borrow_mut().push("read");
+                pixels
+            },
+            || {
+                calls.borrow_mut().push("restore");
+                restored.then_some(()).ok_or(())
+            },
+        );
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn restores_selected_surface_after_either_readback_outcome() {
+        let pixels = Some([1, 2, 3, 255]);
+        for captured in [pixels, None] {
+            assert_eq!(
+                peer_read(true, captured, true),
+                (Ok(captured), vec!["activate", "read", "restore"])
+            );
+        }
+    }
+
+    #[test]
+    fn peer_readback_does_not_hide_context_errors() {
+        assert_eq!(
+            peer_read(false, None, true),
+            (
+                Err("activate split peer surface"),
+                vec!["activate", "restore"]
+            )
+        );
+        assert_eq!(
+            peer_read(true, None, false),
+            (
+                Err("restore selected local surface"),
+                vec!["activate", "read", "restore"]
+            )
+        );
+    }
 
     fn attempt(activate: bool, restore: bool) -> (Result<(), &'static str>, Vec<&'static str>) {
         let calls = RefCell::new(Vec::new());
