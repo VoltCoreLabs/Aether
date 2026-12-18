@@ -1122,6 +1122,48 @@ fn click_sidebar_probe(
     row
 }
 
+fn check_sidebar_width_keys(
+    page: &gpui::Entity<StartPage>,
+    window: &mut Window,
+    cx: &mut App,
+    side: PreviewSide,
+) {
+    let (grow, shrink, modified) = match side {
+        PreviewSide::Left => ("right", "left", "ctrl-right"),
+        PreviewSide::Right => ("left", "right", "ctrl-left"),
+    };
+    let assert_width = |expected, window: &Window, cx: &App| {
+        let (placed, panel) = page
+            .read(cx)
+            .sidebar_layout(window)
+            .expect("expanded sidebar");
+        assert_eq!(placed, side);
+        assert_eq!(panel.current, expected);
+    };
+    let initial = sidebar::DEFAULT_WIDTH;
+    let changed = initial + sidebar::WIDTH_STEP;
+    history_press(window, cx, "ctrl-l", None);
+    assert!(page.read(cx).address_focus.is_focused(window));
+    history_press(window, cx, grow, None);
+    assert_width(initial, window, cx);
+
+    let grip = page.read(cx).sidebar_resize_focus.clone();
+    assert!(
+        (0..16).any(|_| {
+            history_press(window, cx, "tab", None);
+            grip.is_focused(window)
+        }),
+        "Tab must reach the owned sidebar splitter"
+    );
+    history_press(window, cx, modified, None);
+    assert_width(initial, window, cx);
+    for (key, expected) in [(grow, changed), (shrink, initial), (grow, changed)] {
+        history_press(window, cx, key, None);
+        assert_width(expected, window, cx);
+        assert!(grip.is_focused(window));
+    }
+}
+
 async fn check_sidebar(
     handle: gpui::AnyWindowHandle,
     cx: &mut gpui::AsyncApp,
@@ -1132,6 +1174,7 @@ async fn check_sidebar(
     let mut retained: Option<StreamRoute> = None;
     let mut row_focus: Option<FocusHandle> = None;
     let mut before_resize = None;
+    let mut expected_viewport = None;
     let mut hit = None;
     while Instant::now() < deadline {
         cx.background_executor()
@@ -1158,7 +1201,7 @@ async fn check_sidebar(
                 "start" if start && history_capture_viewport(page, scale, None).is_some() => {
                     let (placed, panel) = page.sidebar_layout(window).expect("expanded sidebar");
                     assert_eq!(placed, side);
-                    assert_eq!(panel, sidebar::DEFAULT_WIDTH);
+                    assert_eq!(panel.current, sidebar::DEFAULT_WIDTH);
                     assert_eq!(row, Some(page.tab));
                     assert_eq!(
                         page.history,
@@ -1169,7 +1212,7 @@ async fn check_sidebar(
                         "ordinary stock AE01 history opt-in"
                     );
                     let width = f32::from(window.viewport_size().width);
-                    let panel = f32::from(panel);
+                    let panel = f32::from(panel.current);
                     let (panel_x, page_x) = match side {
                         PreviewSide::Left => (0., panel),
                         PreviewSide::Right => (width - panel, 0.),
@@ -1262,11 +1305,44 @@ async fn check_sidebar(
                         click_sidebar_probe(window, cx, hit.expect("restored row hit point"))
                             .expect("restored row is clickable");
                     assert!(clicked != address && clicked != web && web.is_focused(window));
+                    expected_viewport = Some(window.viewport_size());
+                    check_sidebar_width_keys(&entity, window, cx, side);
+                    stage = "keyboard-width";
+                }
+                "keyboard-width"
+                    if history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start && page.sidebar_resize_focus.is_focused(window));
+                    let (_, panel) = page.sidebar_layout(window).expect("adjusted sidebar");
+                    assert_eq!(panel.current, sidebar::DEFAULT_WIDTH + sidebar::WIDTH_STEP);
+                    let width = f32::from(window.viewport_size().width);
+                    let pane = f32::from(panel.current);
+                    let (page_x, grip_x) = match side {
+                        PreviewSide::Left => (pane, pane - 4.),
+                        PreviewSide::Right => (0., width - pane + 4.),
+                    };
+                    assert!((f32::from(bounds.origin.x) - (page_x + inset)).abs() <= 1.);
+                    assert!(
+                        (f32::from(bounds.size.width) - (width - pane - 2. * inset)).abs() <= 1.
+                    );
+                    assert!(bounds.size.width >= px(f32::from(sidebar::MIN_PAGE_WIDTH)));
+                    assert!(
+                        page.viewport
+                            .pointer(
+                                bounds,
+                                gpui::point(px(grip_x), bounds.origin.y + px(32.)),
+                                scale
+                            )
+                            .is_none(),
+                        "the splitter never overlaps WebContent input"
+                    );
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
                     window.resize(size(px(480.), px(480.)));
                     stage = "narrow";
                 }
                 "narrow"
                     if window.viewport_size().width <= px(500.)
+                        && page.address_focus.is_focused(window)
                         && history_capture_viewport(page, scale, before_resize).is_some() =>
                 {
                     assert!(start && !page.closed);
@@ -1279,6 +1355,22 @@ async fn check_sidebar(
                     let width = f32::from(window.viewport_size().width);
                     assert!((f32::from(bounds.origin.x) - inset).abs() <= 1.);
                     assert!((f32::from(bounds.size.width) - (width - 2. * inset)).abs() <= 1.);
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    window.resize(expected_viewport.expect("original expanded viewport"));
+                    stage = "wide-return";
+                }
+                "wide-return"
+                    if window.viewport_size().width > px(500.)
+                        && history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start && page.address_focus.is_focused(window));
+                    assert!(!page.sidebar_resize_focus.is_focused(window));
+                    let (placed, panel) = page.sidebar_layout(window).expect("restored sidebar");
+                    assert_eq!(placed, side);
+                    assert_eq!(panel.current, sidebar::DEFAULT_WIDTH + sidebar::WIDTH_STEP);
+                    println!(
+                        "Aether: stock {side:?} sidebar arrow resize and restored width passed"
+                    );
                     return Some(true);
                 }
                 _ => {}
