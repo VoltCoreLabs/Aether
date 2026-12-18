@@ -922,9 +922,12 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if report.stat().st_size > 65536:
         raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
-    print(text, end="")
+    if profile != "appearance":
+        print(text, end="")
     if text.splitlines().count(proof) != 1:
         raise RuntimeError(f"missing native {profile} success marker")
+    if profile == "appearance":
+        print(proof)
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
