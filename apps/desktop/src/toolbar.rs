@@ -20,6 +20,7 @@ pub(super) struct ShortcutContext {
     binding: Option<Binding>,
     has_frame: bool,
     web_focused: bool,
+    ae01_controls: bool,
     history: HistoryAvailability,
 }
 
@@ -33,6 +34,7 @@ impl ShortcutContext {
                 .filter(|_| page.input.is_some()),
             has_frame: page.frame.is_some(),
             web_focused: page.focus.is_focused(window),
+            ae01_controls: page.engine_host.is_some(),
             history: page.history,
         }
     }
@@ -44,7 +46,7 @@ impl ShortcutContext {
 
 impl Action {
     fn shortcuts(self, context: ShortcutContext) -> Option<&'static str> {
-        if !cfg!(any(target_os = "windows", target_os = "linux")) {
+        if !context.ae01_controls || !cfg!(any(target_os = "windows", target_os = "linux")) {
             return None;
         }
         let ready = context.navigation_state() == NavigationState::Ready;
@@ -105,6 +107,9 @@ impl Action {
     }
 
     fn disabled_hint(self, context: ShortcutContext) -> Option<&'static str> {
+        if !context.ae01_controls {
+            return Some("Недоступно в локальном разделении");
+        }
         self.unavailable(
             context.navigation_state(),
             self.history_allows(context.history),
@@ -330,6 +335,7 @@ mod tests {
             binding: Some(active_binding()),
             has_frame: true,
             web_focused: true,
+            ae01_controls: true,
             history: HistoryAvailability::Unknown,
         };
         let address = ShortcutContext {
@@ -365,6 +371,20 @@ mod tests {
             }),
             None
         );
+        let preview = ShortcutContext {
+            ae01_controls: false,
+            ..open
+        };
+        for action in [
+            Action::Back,
+            Action::Forward,
+            Action::Reload,
+            Action::Close,
+            Action::Restore,
+        ] {
+            assert!(action.shortcuts(preview).is_none());
+            assert!(action.disabled_hint(preview).is_some());
+        }
         for state in [closed, loading, offline] {
             for action in [Action::Back, Action::Forward, Action::Reload] {
                 assert_eq!(action.shortcuts(state), None);
@@ -400,6 +420,7 @@ mod tests {
             binding: Some(active_binding()),
             has_frame: true,
             web_focused: true,
+            ae01_controls: true,
             history: HistoryAvailability::Snapshot {
                 back: false,
                 forward: true,
