@@ -4,10 +4,13 @@
 use super::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
 use super::split::Split;
 use super::{
-    BrowserError, BrowserEvent, BrowserState, Profile, ProfileId, ProfileMode, TabId, WindowId,
-    WorkspaceId,
+    BrowserError, BrowserEvent, BrowserState, FolderId, Profile, ProfileId, ProfileMode, TabId,
+    WindowId, WorkspaceId,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 mod bound;
 mod folder_layout;
@@ -63,8 +66,9 @@ pub struct ProfileLayout {
     workspace_ids: Vec<WorkspaceId>,
     // Only the full snapshot owns this metadata. WindowLayout remains a
     // windows-only input and cannot supply a pair from a different profile.
-    splits: std::collections::BTreeMap<WindowId, Split>,
+    splits: BTreeMap<WindowId, Split>,
     folders: WorkspaceFolders,
+    tab_folders: BTreeMap<WindowId, BTreeMap<TabId, FolderId>>,
 }
 
 /// Tab IDs and selection, without page data or view handles.
@@ -131,7 +135,8 @@ impl BrowserState {
     /// On error, the entire state (including the tab ID allocator) is unchanged.
     /// Strip and activation order are restored independently for open tabs.
     /// Recently closed IDs stay closed. No engine views are created.
-    /// Existing folders and workspace order are unchanged; no pane pairs are inferred.
+    /// Existing folders and workspace order are unchanged; no pane pairs or
+    /// tab folder associations are inferred.
     /// For a full [`ProfileLayout`]
     /// use [`Self::restore_profile_snapshot`] instead.
     pub fn restore_profile_layout(
@@ -149,7 +154,8 @@ impl BrowserState {
     /// unchanged if identical; a different existing tree is rejected. Workspaces
     /// without captured folders are left alone.
     /// Configured splits (including hidden pairs) are restored with their tabs
-    /// without changing activation history or loading another view.
+    /// without changing activation history or loading another view. Explicit
+    /// folder placement for open and recently closed tabs is preserved.
     pub fn restore_profile_snapshot(
         &mut self,
         profile_id: ProfileId,
@@ -239,6 +245,7 @@ impl BrowserState {
         }
         if let Some(snapshot) = snapshot {
             snapshot.folders.restore_into(&mut next, profile_id)?;
+            snapshot.restore_tab_folders_into(&mut next)?;
         }
         *self = next;
         Ok(())
@@ -266,9 +273,17 @@ impl BrowserState {
             .iter()
             .filter_map(|window| Some((window.id, self.window(window.id)?.split()?)))
             .collect();
+        let tab_folders = windows
+            .iter()
+            .filter_map(|layout| {
+                let window = self.window(layout.id)?;
+                (!window.tab_folders.is_empty()).then(|| (layout.id, window.tab_folders.clone()))
+            })
+            .collect();
         Ok(ProfileLayout {
             profile_id,
             splits,
+            tab_folders,
             workspace_ids: profile.workspace_ids().to_vec(),
             folders: WorkspaceFolders::capture(self, profile.workspace_ids())?,
             windows,
@@ -277,6 +292,37 @@ impl BrowserState {
 }
 
 impl ProfileLayout {
+    // Apply only to the staged restore, after windows and folders both exist.
+    fn restore_tab_folders_into(&self, next: &mut BrowserState) -> Result<(), RestoreLayoutError> {
+        for (&window_id, associations) in &self.tab_folders {
+            let window = next
+                .window(window_id)
+                .ok_or(RestoreLayoutError::Domain(BrowserError::WindowNotFound))?;
+            if window.profile_id() != self.profile_id {
+                return Err(RestoreLayoutError::ProfileMismatch);
+            }
+            let tabs: HashSet<_> = window
+                .tabs()
+                .iter()
+                .chain(window.recently_closed())
+                .copied()
+                .collect();
+            for (&tab_id, &folder_id) in associations {
+                if !tabs.contains(&tab_id) {
+                    return Err(RestoreLayoutError::Domain(BrowserError::TabNotInWindow));
+                }
+                next.folder_in(folder_id, window.workspace_id())
+                    .map_err(RestoreLayoutError::Domain)?;
+            }
+            next.windows
+                .get_mut(&window_id)
+                .ok_or(RestoreLayoutError::Domain(BrowserError::WindowNotFound))?
+                .tab_folders
+                .clone_from(associations);
+        }
+        Ok(())
+    }
+
     pub fn profile_id(&self) -> ProfileId {
         self.profile_id
     }
