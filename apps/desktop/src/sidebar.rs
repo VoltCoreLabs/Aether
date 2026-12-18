@@ -117,6 +117,124 @@ impl SidebarWidth {
     }
 }
 
+/// A left-button gesture owned by the stock grip, not by WebContent.
+#[derive(Default)]
+pub struct SidebarGrab(GrabState);
+
+#[derive(Default)]
+enum GrabState {
+    #[default]
+    Idle,
+    Resizing {
+        side: PreviewSide,
+        x: f32,
+        start: u16,
+        width: f32,
+        inset: f32,
+    },
+    // Resize became invalid; keep the press out of WebContent until button-up.
+    Cancelled,
+    // A move reported no buttons. Let hover/scroll resume, but still absorb
+    // a late release until a genuinely new left press supersedes this one.
+    ReleasedOutside,
+}
+
+impl SidebarGrab {
+    pub fn begin(
+        &mut self,
+        size: SidebarWidth,
+        side: PreviewSide,
+        x: f32,
+        width: f32,
+        inset: f32,
+    ) -> bool {
+        let Some(layout) = size.layout(width, inset).filter(|_| x.is_finite()) else {
+            return false;
+        };
+        self.0 = GrabState::Resizing {
+            side,
+            x,
+            start: layout.current,
+            width,
+            inset,
+        };
+        true
+    }
+
+    pub fn move_to(
+        &mut self,
+        size: &mut SidebarWidth,
+        side: PreviewSide,
+        x: f32,
+        width: f32,
+        inset: f32,
+    ) -> bool {
+        let GrabState::Resizing {
+            side: captured_side,
+            x: captured_x,
+            start,
+            width: captured_width,
+            inset: captured_inset,
+        } = self.0
+        else {
+            return false;
+        };
+        if side != captured_side
+            || width != captured_width
+            || inset != captured_inset
+            || !x.is_finite()
+        {
+            return self.cancel_motion();
+        }
+        let Some(layout) = size.layout(width, inset) else {
+            return self.cancel_motion();
+        };
+        let dx = f64::from(x) - f64::from(captured_x);
+        let delta = match side {
+            PreviewSide::Left => dx,
+            PreviewSide::Right => -dx,
+        };
+        let next = (f64::from(start) + delta)
+            .round()
+            .clamp(f64::from(MIN_WIDTH), f64::from(layout.maximum)) as u16;
+        if next == layout.current {
+            return false;
+        }
+        size.0 = next;
+        true
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.0, GrabState::Resizing { .. })
+    }
+
+    pub fn blocks_pointer(&self) -> bool {
+        self.is_resizing() || matches!(self.0, GrabState::Cancelled)
+    }
+
+    pub fn cancel_motion(&mut self) -> bool {
+        if self.is_resizing() {
+            self.0 = GrabState::Cancelled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn observe_no_buttons(&mut self) -> bool {
+        if self.blocks_pointer() {
+            self.0 = GrabState::ReleasedOutside;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish(&mut self) -> bool {
+        !matches!(std::mem::take(&mut self.0), GrabState::Idle)
+    }
+}
+
 /// Below the existing expanded minimum, leave the whole width to the page
 /// instead of overlaying it or opening a new compact mode.
 pub fn preview_width(window_width: f32, page_inset: f32) -> Option<u16> {
@@ -258,6 +376,66 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_resize_tracks_the_grab_offset_and_mirrors_both_sides() {
+        for (side, direction) in [(PreviewSide::Left, 1.), (PreviewSide::Right, -1.)] {
+            let mut width = SidebarWidth::default();
+            let mut grab = SidebarGrab::default();
+            assert!(!grab.blocks_pointer());
+            assert!(!grab.move_to(&mut width, side, 240., 900., 8.));
+            assert!(grab.begin(width, side, 300., 900., 8.));
+            assert!(!grab.move_to(&mut width, side, 300., 900., 8.));
+            assert!(grab.move_to(&mut width, side, 300. + direction * 35., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, 291);
+            assert!(grab.move_to(&mut width, side, 300. + direction * 1000., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, MAX_WIDTH);
+            assert!(grab.move_to(&mut width, side, 300. - direction * 1000., 900., 8.));
+            assert_eq!(width.layout(900., 8.).unwrap().current, MIN_WIDTH);
+            assert!(grab.finish());
+            assert!(!grab.finish());
+            assert!(!grab.move_to(&mut width, side, 300., 900., 8.));
+        }
+    }
+
+    #[test]
+    fn drag_at_a_temporary_limit_keeps_the_wide_preference_and_page_budget() {
+        let side = PreviewSide::Left;
+        let mut width = SidebarWidth(MAX_WIDTH);
+        let mut grab = SidebarGrab::default();
+        assert!(!grab.begin(width, side, 200., 500., 8.));
+        assert!(!grab.begin(width, side, f32::NAN, 560., 8.));
+        assert!(grab.begin(width, side, 200., 560., 8.));
+        assert!(!grab.move_to(&mut width, side, 245., 560., 8.));
+        let narrow = width.layout(560., 8.).unwrap().current;
+        assert_eq!(560 - narrow - 16, MIN_PAGE_WIDTH);
+        assert_eq!(width.layout(900., 8.).unwrap().current, MAX_WIDTH);
+        assert!(grab.move_to(&mut width, side, 192., 560., 8.));
+        assert_eq!(width.layout(900., 8.).unwrap().current, narrow - 8);
+    }
+
+    #[test]
+    fn a_stale_drag_never_restarts_and_a_late_release_stays_owned() {
+        let side = PreviewSide::Right;
+        let mut width = SidebarWidth::default();
+        let mut grab = SidebarGrab::default();
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, side, 620., 850., 8.));
+        assert!(!grab.is_resizing() && grab.blocks_pointer());
+        assert!(!grab.move_to(&mut width, side, 620., 900., 8.));
+        assert_eq!(width.layout(900., 8.).unwrap().current, DEFAULT_WIDTH);
+        assert!(grab.observe_no_buttons());
+        assert!(!grab.blocks_pointer());
+        assert!(grab.finish());
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, PreviewSide::Left, 620., 900., 8.));
+        assert!(!grab.is_resizing());
+        assert!(grab.finish());
+        assert!(grab.begin(width, side, 640., 900., 8.));
+        assert!(grab.move_to(&mut width, side, f32::NAN, 900., 8.));
+        assert!(grab.blocks_pointer());
+        assert_eq!(width.layout(900., 8.).unwrap().current, DEFAULT_WIDTH);
+    }
     use browser_domain::{BrowserCommand, ProfileId, WorkspaceId};
 
     fn single_window() -> (BrowserState, WindowId, TabId) {

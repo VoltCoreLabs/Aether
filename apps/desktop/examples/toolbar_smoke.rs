@@ -2,6 +2,8 @@
 //! This example shares the binary's private UI rather than exporting test hooks.
 include!("../src/window.rs");
 
+#[path = "toolbar_smoke/sidebar_pointer.rs"]
+mod sidebar_pointer;
 #[path = "toolbar_smoke/startup.rs"]
 mod startup;
 
@@ -692,6 +694,8 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
 
 #[path = "toolbar_smoke/palette_history.rs"]
 mod palette_history;
+#[path = "toolbar_smoke/restore_history.rs"]
+mod restore_history;
 
 // Real stock-only UI coverage: traverse actual focus stops and use the same
 // address field, history shortcuts and retained-tab actions as the browser.
@@ -1054,6 +1058,12 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                     "alt-right"
                 }
                 9 if page.address == about.as_str() && page.history == stock(true, false) => {
+                    restore_history::check(
+                        &entity,
+                        window,
+                        cx,
+                        retained.expect("live stock stream"),
+                    );
                     entity.update(cx, |page, cx| {
                         // Closing the test command pipe uses normal EOF and
                         // waits for the real stop receipt before success.
@@ -1178,6 +1188,7 @@ async fn check_sidebar(
     let mut row_focus: Option<FocusHandle> = None;
     let mut before_resize = None;
     let mut expected_viewport = None;
+    let mut pointer_end = None;
     let mut capture = std::env::var_os("AETHER_SIDEBAR_WIDTH_CAPTURE_DIR").map(|_| {
         startup::capture::WindowCapture::sidebar_width_from_hosted_ci()
             .expect("private hosted sidebar width capture")
@@ -1385,6 +1396,40 @@ async fn check_sidebar(
                     println!(
                         "Aether: stock {side:?} sidebar arrow resize and restored width passed"
                     );
+                    if capture.is_none() {
+                        return Some(true);
+                    }
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    pointer_end = Some(sidebar_pointer::begin(&entity, window, cx, side));
+                    stage = "pointer-frame";
+                }
+                "pointer-frame"
+                    if history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start, "drag may not navigate the owned page");
+                    sidebar_pointer::finish(&entity, window, cx, pointer_end.expect("drag point"));
+                    stage = "pointer-capture";
+                }
+                "pointer-capture" => {
+                    let (placed, panel) = page
+                        .sidebar_layout(window)
+                        .expect("pointer-resized sidebar");
+                    assert_eq!(placed, side);
+                    assert!(start && panel.current == sidebar::MAX_WIDTH);
+                    assert!(page.sidebar_resize_focus.is_focused(window));
+                    if !capture
+                        .as_mut()
+                        .expect("private hosted pointer capture")
+                        .sidebar_drag_checkpoint(
+                            side,
+                            window,
+                            panel.current,
+                            sidebar_pointer::grip_x(side, panel.current, window),
+                        )
+                        .expect("same-window pointer capture acknowledgement")
+                    {
+                        return None;
+                    }
                     return Some(true);
                 }
                 _ => {}

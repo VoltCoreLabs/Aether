@@ -852,18 +852,7 @@ mod toolbar_evidence {
     impl SidebarWidthReceipt {
         pub(super) fn parse(text: &str, pid: u32, phase: &str) -> Option<Self> {
             let fields: Vec<_> = text.strip_suffix('\n')?.split(' ').collect();
-            let [
-                "sidebar-width-v1",
-                owner,
-                stage,
-                w,
-                h,
-                "264",
-                x,
-                radius,
-                accent,
-            ] = fields.as_slice()
-            else {
+            let [schema, owner, stage, w, h, width, x, radius, accent] = fields.as_slice() else {
                 return None;
             };
             let (w, h, x, radius): (usize, usize, usize, usize) = (
@@ -879,9 +868,11 @@ mod toolbar_evidence {
                 || !(4..=7).contains(&radius)
                 || x <= radius
                 || x.checked_add(radius)? >= w
-                || !match phase {
-                    "left-resized" => x < w / 2,
-                    "right-resized" => x > w / 2,
+                || !match (phase, *schema, *width) {
+                    ("left-resized", "sidebar-width-v1", "264")
+                    | ("left-dragged", "sidebar-drag-v1", "420") => x < w / 2,
+                    ("right-resized", "sidebar-width-v1", "264")
+                    | ("right-dragged", "sidebar-drag-v1", "420") => x > w / 2,
                     _ => false,
                 }
                 || accent.len() != 6
@@ -993,6 +984,25 @@ mod toolbar_evidence {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn pointer_receipts_require_the_exact_owned_side_schema_and_width() {
+            let record = "sidebar-drag-v1 17 left-dragged 960 640 420 416 5 694ab0\n";
+            assert!(SidebarWidthReceipt::parse(record, 17, "left-dragged").is_some());
+            assert!(SidebarWidthReceipt::parse(record, 18, "left-dragged").is_none());
+            assert!(SidebarWidthReceipt::parse(record, 17, "left-resized").is_none());
+            for stale in [
+                record.replace("420", "264"),
+                record.replace("416", "544"),
+                record.replace("sidebar-drag-v1", "sidebar-width-v1"),
+            ] {
+                assert!(SidebarWidthReceipt::parse(&stale, 17, "left-dragged").is_none());
+            }
+            let right = record
+                .replace("left-dragged", "right-dragged")
+                .replace("416", "544");
+            assert!(SidebarWidthReceipt::parse(&right, 17, "right-dragged").is_some());
+        }
 
         #[test]
         fn sidebar_width_requires_the_owned_side_and_the_resized_grip() {
@@ -1403,7 +1413,10 @@ mod wgc {
             }
             [mode, pid, hwnd, phase]
                 if mode == "--sidebar-width"
-                    && matches!(phase.as_str(), "left-resized" | "right-resized") =>
+                    && matches!(
+                        phase.as_str(),
+                        "left-resized" | "right-resized" | "left-dragged" | "right-dragged"
+                    ) =>
             {
                 (
                     pid,
