@@ -22,6 +22,12 @@ pub(super) struct RestoreContext {
     pub(super) route: StreamRoute,
 }
 
+// Installed only by the owned toolbar example. This passively observes an
+// activation after the existing Restore action has successfully run.
+type RestoreIconCallback = dyn Fn(&gpui::ClickEvent, &Window, &App);
+pub(super) struct RestoreIconProbe(pub(super) std::rc::Rc<RestoreIconCallback>);
+impl gpui::Global for RestoreIconProbe {}
+
 #[derive(Clone, Copy)]
 pub(super) struct ShortcutContext {
     closed: bool,
@@ -218,7 +224,7 @@ impl Action {
             .active(|style| style.bg(rgb(colors.active)))
             .focus_visible(|style| style.border_color(rgb(colors.accent)))
             .tooltip(move |_, cx| cx.new(|_| Hint(self.label(), colors)).into())
-            .on_click(cx.listener(move |page, _, window, cx| {
+            .on_click(cx.listener(move |page, event, window, cx| {
                 let current = ShortcutContext::for_page(page, window);
                 // Old toolbar elements must not dispatch into a new binding, even if it is ready.
                 if !self.permits_click(
@@ -251,6 +257,9 @@ impl Action {
                         }
                         page.restore_tab(cx);
                         if !page.closed && page.frame.is_some() {
+                            if let Some(probe) = cx.try_global::<RestoreIconProbe>() {
+                                (probe.0)(event, window, cx);
+                            }
                             window.focus(&page.focus, cx);
                         }
                     }
