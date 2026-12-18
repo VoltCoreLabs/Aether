@@ -301,9 +301,10 @@ def sidebar_body(png, timeout, side):
 
 
 def capture_sidebar(directory, app, smoke, env, side):
-    flag = f"--{side}-sidebar-preview"
-    sp.run([str(smoke), flag], env=env, check=True, timeout=30)
-    child = sp.Popen([str(app), flag], env=env)
+    fixture_flag = f"--{side}-sidebar-preview"
+    sp.run([str(smoke), fixture_flag], env=env, check=True, timeout=30)
+    app_args = [] if side == "left" else [fixture_flag]
+    child = sp.Popen([str(app), *app_args], env=env)
     try:
         deadline = time.monotonic() + 18
         png = directory / f"{side}-sidebar-start.png"
@@ -348,7 +349,8 @@ def capture_sidebar(directory, app, smoke, env, side):
         if child.poll() is not None or owned_window(child.pid, "Aether", budget) != locked_window:
             raise RuntimeError("owned mapped sidebar window changed before publication")
         width, height = png_extent(png)
-        return png, dict(command=f"aether {flag}", owned_pid=child.pid, owned_xid=locked_window,
+        return png, dict(command=" ".join(["aether", *app_args]), argv=app_args,
+                         owned_pid=child.pid, owned_xid=locked_window,
                          width=width, height=height, images={png.name: digest(png)})
     finally:
         stop_owned(child)

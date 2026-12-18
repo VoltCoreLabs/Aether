@@ -1504,8 +1504,25 @@ fn main() {
     if startup::try_run() {
         return;
     }
-    let sidebar_preview = PreviewSide::from_args(std::env::args_os().skip(1))
-        .expect("choose exactly one side for a stock sidebar probe");
+    let mut args = std::env::args_os().skip(1).peekable();
+    // A bare example still exercises the generic toolbar, not the sidebar.
+    let sidebar_preview = if args.peek().is_none() {
+        None
+    } else {
+        match PreviewSide::from_args(args)
+            .expect("choose exactly one side for a stock sidebar probe")
+        {
+            Some(PreviewSide::Left) => {
+                // This fixture's left-mode argument only selects the test. It
+                // exercises the side chosen by the real launcher's empty argv.
+                let stock = PreviewSide::from_args(std::iter::empty::<&std::ffi::OsStr>())
+                    .expect("the stock launch takes no side arguments");
+                assert_eq!(stock, Some(PreviewSide::Left));
+                stock
+            }
+            explicit => explicit,
+        }
+    };
     let sidebar_active = sidebar_preview.is_some();
     let history_controls = std::env::args_os()
         .skip(1)
