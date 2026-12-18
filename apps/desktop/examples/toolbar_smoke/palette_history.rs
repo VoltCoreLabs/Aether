@@ -193,6 +193,54 @@ impl UnknownProbeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnknownCheckpoint {
+    Open,
+    Search,
+    Capture,
+    CaptureStarted,
+    Enter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnknownPrerequisite {
+    Ready,
+    WaitingLoad,
+    Invalid,
+}
+
+impl UnknownCheckpoint {
+    fn prerequisite(
+        self,
+        state: UnknownProbeState,
+        palette_open: bool,
+        zoom_default: bool,
+    ) -> UnknownPrerequisite {
+        let expects_palette = self != Self::Open;
+        let capturing = matches!(self, Self::Capture | Self::CaptureStarted);
+        if state.surface != ContentSurface::Live
+            || !state.frame_present
+            || !state.input_present
+            || !state.route_current
+            || !state.about_match
+            || !state.history_unknown
+            || palette_open != expects_palette
+            || (expects_palette && state.focus != "palette")
+            || (capturing && !zoom_default)
+        {
+            return UnknownPrerequisite::Invalid;
+        }
+        if state.loading {
+            return if self == Self::CaptureStarted {
+                UnknownPrerequisite::Invalid
+            } else {
+                UnknownPrerequisite::WaitingLoad
+            };
+        }
+        UnknownPrerequisite::Ready
+    }
+}
+
 struct Probe {
     mode: Mode,
     stage: Stage,
@@ -203,6 +251,8 @@ struct Probe {
     before: Option<(String, HistoryAvailability)>,
     unknown_first_about: Option<UnknownProbeState>,
     unknown_before_enter: Option<UnknownProbeState>,
+    unknown_wait_logged: Option<UnknownCheckpoint>,
+    unknown_capture_started: bool,
     capture: Option<WindowCapture>,
 }
 
@@ -279,6 +329,36 @@ impl Probe {
         }
     }
 
+    fn unknown_is_ready(
+        &mut self,
+        checkpoint: UnknownCheckpoint,
+        page: &StartPage,
+        window: &Window,
+    ) -> bool {
+        let state = self.unknown_state(page, window);
+        let palette_open = page.command_palette.is_open();
+        let zoom_default = page.requested_zoom == 100;
+        let reason = match checkpoint.prerequisite(state, palette_open, zoom_default) {
+            UnknownPrerequisite::Ready => return true,
+            UnknownPrerequisite::WaitingLoad if self.unknown_wait_logged == Some(checkpoint) => {
+                return false;
+            }
+            UnknownPrerequisite::WaitingLoad => "waiting-load",
+            UnknownPrerequisite::Invalid => "invalid",
+        };
+        eprintln!(
+            "Aether palette Unknown prerequisite checkpoint={checkpoint:?} result={reason} {} \
+             palette_open={palette_open} zoom_default={zoom_default}",
+            UnknownProbeState::summary(Some(state)),
+        );
+        assert_ne!(
+            reason, "invalid",
+            "invalid stock Unknown palette prerequisite"
+        );
+        self.unknown_wait_logged = Some(checkpoint);
+        false
+    }
+
     fn advance(&mut self, entity: Entity<StartPage>, window: &mut Window, cx: &mut App) -> bool {
         let page = entity.read(cx);
         if !matches!(self.stage, Stage::Reaping)
@@ -338,6 +418,11 @@ impl Probe {
             }
             Stage::Open(attempt) => {
                 assert!(!page.command_palette.is_open());
+                if matches!(attempt, Attempt::Unknown(_))
+                    && !self.unknown_is_ready(UnknownCheckpoint::Open, page, window)
+                {
+                    return false;
+                }
                 self.previous_focus =
                     Some(window.focused(cx).expect("focus before opening palette"));
                 self.before = Some((page.address.clone(), page.history));
@@ -345,6 +430,22 @@ impl Probe {
                 self.stage = Stage::Search(attempt);
             }
             Stage::Search(attempt) => {
+                if matches!(attempt, Attempt::Unknown(_)) {
+                    let checkpoint = if self.capture.is_some()
+                        && matches!(attempt, Attempt::Unknown(Direction::Back))
+                    {
+                        if self.unknown_capture_started {
+                            UnknownCheckpoint::CaptureStarted
+                        } else {
+                            UnknownCheckpoint::Capture
+                        }
+                    } else {
+                        UnknownCheckpoint::Search
+                    };
+                    if !self.unknown_is_ready(checkpoint, page, window) {
+                        return false;
+                    }
+                }
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
                 if let (Some(capture), Attempt::Unknown(Direction::Back)) =
                     (&mut self.capture, attempt)
@@ -355,6 +456,9 @@ impl Probe {
                         live(page, &self.about, HistoryAvailability::Unknown)
                             && page.requested_zoom == 100
                     );
+                    // Once the receipt can be scheduled, a new load is a
+                    // hard failure, not another wait or an acceptable PNG.
+                    self.unknown_capture_started = true;
                     if !capture
                         .palette_checkpoint(Phase::Unknown, window, page.toolbar_density.metrics())
                         .expect("Unknown palette capture")
@@ -366,6 +470,14 @@ impl Probe {
                 self.stage = Stage::Enter(attempt);
             }
             Stage::Enter(attempt) => {
+                // URL and LOAD are separate AE01 events. Defer this Enter
+                // until the same live About route is actually idle; never
+                // retry a dispatched Enter or extend the probe deadline.
+                if matches!(attempt, Attempt::Unknown(_))
+                    && !self.unknown_is_ready(UnknownCheckpoint::Enter, page, window)
+                {
+                    return false;
+                }
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
                 if let (Some(capture), Attempt::Reported(direction)) = (&mut self.capture, attempt)
                 {
@@ -514,6 +626,8 @@ async fn check(
         before: None,
         unknown_first_about: None,
         unknown_before_enter: None,
+        unknown_wait_logged: None,
+        unknown_capture_started: false,
         capture,
     };
     while Instant::now() < deadline {
@@ -538,7 +652,135 @@ async fn check(
 
 #[cfg(test)]
 mod unknown_probe_state_tests {
-    use super::{ContentSurface, UnknownProbeState};
+    use super::{ContentSurface, UnknownCheckpoint, UnknownPrerequisite, UnknownProbeState};
+
+    fn about() -> UnknownProbeState {
+        UnknownProbeState {
+            surface: ContentSurface::Live,
+            frame_present: true,
+            input_present: true,
+            loading: false,
+            about_match: true,
+            history_unknown: true,
+            route_current: true,
+            focus: "palette",
+        }
+    }
+
+    #[test]
+    fn waits_on_the_same_about_load_without_opening_capturing_or_entering_early() {
+        let mut state = about();
+        state.focus = "address";
+        assert_eq!(
+            UnknownCheckpoint::Open.prerequisite(state, false, true),
+            UnknownPrerequisite::Ready,
+        );
+        // A separate LOAD may arrive after the confirmed About URL and the
+        // earlier idle snapshot, before any palette input is accepted.
+        state.loading = true;
+        assert_eq!(
+            UnknownCheckpoint::Open.prerequisite(state, false, true),
+            UnknownPrerequisite::WaitingLoad,
+        );
+        state.focus = "palette";
+        for phase in [
+            UnknownCheckpoint::Search,
+            UnknownCheckpoint::Capture,
+            UnknownCheckpoint::Enter,
+        ] {
+            assert_eq!(
+                phase.prerequisite(state, true, true),
+                UnknownPrerequisite::WaitingLoad,
+            );
+        }
+        state.loading = false;
+        for phase in [
+            UnknownCheckpoint::Search,
+            UnknownCheckpoint::Capture,
+            UnknownCheckpoint::Enter,
+        ] {
+            assert_eq!(
+                phase.prerequisite(state, true, true),
+                UnknownPrerequisite::Ready,
+            );
+        }
+    }
+
+    #[test]
+    fn non_loading_invariants_fail_fast_even_while_loading() {
+        let state = UnknownProbeState {
+            loading: true,
+            ..about()
+        };
+        for broken in [
+            UnknownProbeState {
+                route_current: false,
+                ..state
+            },
+            UnknownProbeState {
+                about_match: false,
+                ..state
+            },
+            UnknownProbeState {
+                history_unknown: false,
+                ..state
+            },
+            UnknownProbeState {
+                frame_present: false,
+                ..state
+            },
+            UnknownProbeState {
+                input_present: false,
+                ..state
+            },
+            UnknownProbeState {
+                surface: ContentSurface::Unavailable,
+                ..state
+            },
+            UnknownProbeState {
+                focus: "address",
+                ..state
+            },
+        ] {
+            assert_eq!(
+                UnknownCheckpoint::Enter.prerequisite(broken, true, true),
+                UnknownPrerequisite::Invalid,
+            );
+        }
+        assert_eq!(
+            UnknownCheckpoint::Search.prerequisite(state, false, true),
+            UnknownPrerequisite::Invalid,
+        );
+    }
+
+    #[test]
+    fn never_publishes_an_unsettled_or_nondefault_zoom_capture() {
+        let loading = UnknownProbeState {
+            loading: true,
+            ..about()
+        };
+        assert_eq!(
+            UnknownCheckpoint::CaptureStarted.prerequisite(loading, true, true),
+            UnknownPrerequisite::Invalid,
+        );
+        for phase in [
+            UnknownCheckpoint::Capture,
+            UnknownCheckpoint::CaptureStarted,
+        ] {
+            assert_eq!(
+                phase.prerequisite(loading, true, false),
+                UnknownPrerequisite::Invalid,
+            );
+            assert_eq!(
+                phase.prerequisite(about(), true, false),
+                UnknownPrerequisite::Invalid,
+            );
+            assert_eq!(
+                phase.prerequisite(about(), true, true),
+                UnknownPrerequisite::Ready,
+            );
+        }
+    }
 
     #[test]
     fn unknown_state_summary_only_contains_categories_and_booleans() {

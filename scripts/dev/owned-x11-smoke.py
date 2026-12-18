@@ -761,6 +761,7 @@ def report_palette_child_failure(log, profile, phase):
         if offset:
             tail = tail.partition(b"\n")[2]
         fatal, source, probe_stage = "not-observed", "-", "-"
+        unknown_state = None
         for line in tail.split(b"\n")[:-1]:
             line = line.removesuffix(b"\r")
             deadline = re.fullmatch(
@@ -771,6 +772,19 @@ def report_palette_child_failure(log, profile, phase):
             )
             if deadline:
                 probe_stage = deadline[1].decode("ascii")
+            if profile == "palette-unknown":
+                state = re.fullmatch(
+                    rb"Aether palette Unknown prerequisite "
+                    rb"(checkpoint=(?:Open|Search|Capture|CaptureStarted|Enter) result=(?:waiting-load|invalid) "
+                    rb"surface=(?:Closed|AwaitingFrame|Live|Unavailable) frame_present=(?:true|false) "
+                    rb"input_present=(?:true|false) loading=(?:true|false) about_match=(?:true|false) "
+                    rb"history_unknown=(?:true|false) route_current=(?:true|false) "
+                    rb"focus=(?:address|palette|web|other-or-none) palette_open=(?:true|false) "
+                    rb"zoom_default=(?:true|false))",
+                    line,
+                )
+                if state:
+                    unknown_state = state[1].decode("ascii")
             panic = re.fullmatch(rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at (.{1,512}):", line)
             if panic:
                 fatal = "rust-panic"
@@ -785,6 +799,9 @@ def report_palette_child_failure(log, profile, phase):
                     source = (filename + b":" + location[3]).decode("ascii")
         print(f"Aether: owned palette child profile={profile} stage={phase} "
               f"fatal={fatal} source={source} probe_stage={probe_stage}", file=sys.stderr, flush=True)
+        if unknown_state is not None:
+            print(f"Aether: owned Linux palette Unknown prerequisite {unknown_state}",
+                  file=sys.stderr, flush=True)
     except (OSError, ValueError):
         # Diagnostics must not replace the original readiness failure.
         return
