@@ -15,7 +15,8 @@ use render_bridge::split::{
     SessionId, SizeGeneration, Slot, Surface, View, Viewport,
 };
 use reveal_readback::{
-    Binding, Readback, Reply, RevealMark, RevealStep, blocks_frame, reveal_after_visibility_change,
+    Binding, Readback, Reply, RevealMark, RevealStep, blocks_frame, retain_reveal_on_close,
+    reveal_after_visibility_change,
 };
 use std::io::{self, BufReader, Read, Write};
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -757,6 +758,7 @@ impl Host {
     }
 
     fn close(&mut self, view: View) -> io::Result<()> {
+        let before = SLOTS.map(|slot| self.visible_binding(slot));
         self.clear_focus();
         let existing = self.views.take().expect("owned Servo");
         self.views = Some(match existing {
@@ -781,7 +783,11 @@ impl Host {
         // Do not free its old lease: the peer can still own the pixels.
         self.bound[index(view.slot)] = None;
         self.split = false;
-        self.reveal = [None, None];
+        for (slot, before) in SLOTS.into_iter().zip(before) {
+            let i = index(slot);
+            self.reveal[i] =
+                retain_reveal_on_close(self.reveal[i], before, self.visible_binding(slot));
+        }
         Ok(())
     }
 
