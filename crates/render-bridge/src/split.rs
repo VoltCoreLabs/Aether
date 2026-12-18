@@ -237,12 +237,23 @@ pub enum HistoryDirection {
     Forward,
 }
 
+/// A compiled-in page at this host's own local origin. The wire carries
+/// no URL, authority, path, query, or fragment supplied by the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuiltinPage {
+    Start,
+    About,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Change(RequestId, Change),
     /// Dispatch history for the selected binding. Shares the Change request
     /// order; Applied is not a completed navigation or a painted frame.
     History(RequestId, View, HistoryDirection),
+    /// Navigate the selected binding on a matching host. Applied means
+    /// dispatched, not committed or painted; use that view's Page events.
+    Navigate(RequestId, View, BuiltinPage),
     SetFocus(Focus),
     Input(RoutedInput),
     FrameAck(FrameTag),
@@ -417,6 +428,15 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
             });
             b'h'
         }
+        Command::Navigate(request, view, page) => {
+            push_id(&mut body, request.get());
+            push_view(&mut body, *view);
+            body.push(match page {
+                BuiltinPage::Start => 0,
+                BuiltinPage::About => 1,
+            });
+            b'n'
+        }
         Command::SetFocus(focus) => {
             push_focus(&mut body, *focus);
             b'g'
@@ -470,6 +490,16 @@ pub fn read_command(
                 _ => return Err(invalid("invalid AE02 history direction")),
             };
             Command::History(request, view, direction)
+        }
+        b'n' => {
+            let request = body.request()?;
+            let view = body.view()?;
+            let page = match body.take::<1>()?[0] {
+                0 => BuiltinPage::Start,
+                1 => BuiltinPage::About,
+                _ => return Err(invalid("invalid AE02 built-in page")),
+            };
+            Command::Navigate(request, view, page)
         }
         b'g' => Command::SetFocus(body.focus()?),
         b'i' => Command::Input(RoutedInput {

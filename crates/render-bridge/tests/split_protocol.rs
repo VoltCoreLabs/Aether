@@ -167,6 +167,38 @@ fn history_requests_round_trip_for_exact_views() {
 }
 
 #[test]
+fn builtin_navigation_has_only_a_closed_page_discriminant_and_exact_view() {
+    let sid = id(7);
+    for (page, slot, kind) in [
+        (split::BuiltinPage::Start, Slot::A, 0),
+        (split::BuiltinPage::About, Slot::B, 1),
+    ] {
+        let request = message(
+            sid,
+            Command::Navigate(RequestId::new(32).unwrap(), view(slot, 9), page),
+        );
+        let mut wire = Vec::new();
+        split::write_command(&mut wire, &request).unwrap();
+        assert_eq!(&wire[..5], b"n\x12\0\0\0");
+        assert_eq!(wire.last(), Some(&kind));
+        let mut stream = &wire[..];
+        assert_eq!(
+            split::read_command(&mut stream, sid).unwrap(),
+            Some(request)
+        );
+        assert!(stream.is_empty());
+
+        // An unknown page or extra body byte is never interpreted as a route.
+        let mut unknown = wire.clone();
+        *unknown.last_mut().unwrap() = 2;
+        assert!(split::read_command(&mut &unknown[..], sid).is_err());
+        wire[1] += 1;
+        wire.push(0);
+        assert!(split::read_command(&mut &wire[..], sid).is_err());
+    }
+}
+
+#[test]
 fn host_events_and_packed_rgba_share_the_opt_in_stream() {
     let sid = id(7);
     let extent = Extent::new(2, 1).unwrap();
