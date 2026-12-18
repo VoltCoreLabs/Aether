@@ -10,7 +10,7 @@ use render_bridge::control::Control;
 use std::time::Duration;
 
 #[path = "motion.rs"]
-mod motion;
+pub(super) mod motion;
 #[path = "toolbar_navigation.rs"]
 mod navigation;
 

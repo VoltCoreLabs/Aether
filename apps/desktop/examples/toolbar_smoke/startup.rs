@@ -105,6 +105,32 @@ fn expected_startup_motion(
         .map(|enabled| forced || !enabled)
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MotionProof {
+    Awaiting,
+    MustSkip,
+    Registered,
+    Quitting,
+    Revoked,
+    NotObserved,
+    Invalid,
+}
+
+#[cfg(windows)]
+impl MotionProof {
+    fn advance(self, event: toolbar::motion::Lifecycle) -> Self {
+        use toolbar::motion::Lifecycle;
+        match (self, event) {
+            (Self::Awaiting, Lifecycle::Registered) => Self::Registered,
+            (Self::Registered, Lifecycle::Quitting) => Self::Quitting,
+            (Self::Quitting, Lifecycle::Revoked) => Self::Revoked,
+            (Self::Awaiting | Self::MustSkip, Lifecycle::NotObserved) => Self::NotObserved,
+            _ => Self::Invalid,
+        }
+    }
+}
+
 fn is_fixture_launch(args: impl Iterator<Item = OsString>) -> bool {
     args.eq(["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG])
 }
@@ -150,6 +176,10 @@ pub(super) fn try_run() -> bool {
     };
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
+    #[cfg(windows)]
+    let motion_proof = Rc::new(Cell::new(MotionProof::Awaiting));
+    #[cfg(windows)]
+    let owned_motion = motion_proof.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
         // Observe only the ordinary hosted Windows proof, not the capture
@@ -160,9 +190,17 @@ pub(super) fn try_run() -> bool {
                 || std::env::var_os("AETHER_REDUCE_MOTION").as_deref() == Some(OsStr::new("1"));
             (forced, windows_animation_sample())
         });
+        #[cfg(not(windows))]
         toolbar::initialize_motion(cx);
         #[cfg(windows)]
         if let Some((forced, before)) = motion_sample {
+            if forced {
+                owned_motion.set(MotionProof::MustSkip);
+            }
+            let observe = move |event| owned_motion.set(owned_motion.get().advance(event));
+            toolbar::motion::initialize_observing(cx, observe.clone());
+            // The same real App must not create a second registration.
+            toolbar::motion::initialize_observing(cx, observe);
             match expected_startup_motion(forced, before, windows_animation_sample()) {
                 Some(expected) => {
                     assert!(
@@ -175,6 +213,8 @@ pub(super) fn try_run() -> bool {
                     "Aether: Windows native startup motion preference not observed (WinRT changed or unavailable)"
                 ),
             }
+        } else {
+            toolbar::initialize_motion(cx);
         }
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -203,6 +243,18 @@ pub(super) fn try_run() -> bool {
         .detach();
     });
     assert!(passed.get(), "native first-frame toolbar smoke failed");
+    #[cfg(windows)]
+    if windows_ci && !capture_ci {
+        match motion_proof.get() {
+            MotionProof::Revoked => {
+                println!("Aether: Windows owned motion register, quit and revoke passed")
+            }
+            MotionProof::NotObserved => {
+                println!("Aether: Windows owned motion lifecycle not observed")
+            }
+            _ => panic!("Windows owned motion subscription lifecycle was not completed once"),
+        }
+    }
     println!("{PASSED}");
     true
 }
@@ -600,4 +652,33 @@ mod fixture_args_tests {
             "--unknown"
         ]));
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn motion_proof_requires_one_real_registration_quit_and_successful_revocation() {
+    use toolbar::motion::Lifecycle;
+    let registered = MotionProof::Awaiting.advance(Lifecycle::Registered);
+    let quitting = registered.advance(Lifecycle::Quitting);
+    assert_eq!(quitting.advance(Lifecycle::Revoked), MotionProof::Revoked);
+    assert_eq!(registered.advance(Lifecycle::Revoked), MotionProof::Invalid);
+    assert_eq!(
+        registered.advance(Lifecycle::Registered),
+        MotionProof::Invalid
+    );
+    assert_eq!(quitting.advance(Lifecycle::Failed), MotionProof::Invalid);
+    assert_eq!(
+        MotionProof::MustSkip.advance(Lifecycle::Registered),
+        MotionProof::Invalid,
+    );
+    assert_eq!(
+        MotionProof::MustSkip.advance(Lifecycle::NotObserved),
+        MotionProof::NotObserved,
+    );
+    assert_eq!(
+        MotionProof::Awaiting
+            .advance(Lifecycle::NotObserved)
+            .advance(Lifecycle::Registered),
+        MotionProof::Invalid,
+    );
 }

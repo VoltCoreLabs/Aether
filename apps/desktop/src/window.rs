@@ -13,7 +13,8 @@ mod toolbar;
 mod viewport;
 use aether::omnibox::{self, EditKey, Editor, Intent};
 use aether::sidebar::{
-    self, PreviewSide, ResizeArrow, SidebarGrab, SidebarWidth, SidebarWidthLayout, TabRowStyle,
+    self, PreviewSide, RailKey, ResizeArrow, SidebarGrab, SidebarPresentation, SidebarWidth,
+    SidebarWidthLayout, TabRowStyle,
 };
 use aether::theme::{Palette, Theme};
 use browser_domain::registry::{Binding, EngineEpoch, Registry, RegistryError, ViewId};
@@ -95,6 +96,9 @@ struct StartPage {
     sidebar_width: SidebarWidth,
     sidebar_grab: SidebarGrab,
     sidebar_resize_focus: FocusHandle,
+    sidebar_toggle_focus: FocusHandle,
+    sidebar_tab_focus: FocusHandle,
+    sidebar_restore_splitter: bool,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
     loading: bool,
@@ -358,8 +362,11 @@ impl Render for StartPage {
         let viewport = self
             .viewport
             .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
-        let sidebar = self.sidebar_layout(window);
-        if sidebar.is_none() || !self.sidebar_interactive() || !window.is_window_active() {
+        let sidebar = self.sidebar_presentation(window);
+        if self.sidebar_layout(window).is_none()
+            || !self.sidebar_interactive()
+            || !window.is_window_active()
+        {
             self.sidebar_grab.cancel_motion();
         }
         let colors = self.theme.palette(matches!(
@@ -707,20 +714,14 @@ impl Render for StartPage {
                 },
             )
         };
-        if self.sidebar_resize_focus.is_focused(window)
-            && !self.command_palette.is_open()
-            && (sidebar.is_none() || !self.sidebar_interactive())
-        {
+        if self.sidebar_focus_retired(window) {
             // A narrow window or disconnected page can unmount the focused
             // grip. Don't leave its retired handle in the Tab cycle.
             let page = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 if let Some(page) = page.upgrade() {
                     let page = page.read(cx);
-                    if page.sidebar_resize_focus.is_focused(window)
-                        && !page.command_palette.is_open()
-                        && (page.sidebar_layout(window).is_none() || !page.sidebar_interactive())
-                    {
+                    if page.sidebar_focus_retired(window) {
                         let address = page.address_focus.clone();
                         window.focus(&address, cx);
                     }
@@ -747,13 +748,20 @@ impl Render for StartPage {
         };
         chrome
             .when(self.sidebar_preview.is_some(), |root| {
-                root.capture_any_mouse_down(cx.listener(Self::sidebar_new_press))
+                root.capture_key_down(cx.listener(Self::sidebar_rail_key_down))
+                    .capture_key_up(cx.listener(Self::sidebar_rail_key_up))
+                    .capture_any_mouse_down(cx.listener(Self::sidebar_new_press))
                     .capture_any_mouse_up(cx.listener(Self::sidebar_release))
                     .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::sidebar_release))
                     .on_mouse_move(cx.listener(Self::sidebar_move))
                     .when(self.sidebar_grab.is_resizing(), |root| {
                         root.cursor(gpui::CursorStyle::ResizeColumn)
                     })
+            })
+            .when(self.appearance.expanded, |root| {
+                root.capture_key_down(
+                    cx.listener(appearance::ToolbarAppearance::dismiss_outside_key),
+                )
             })
             .when(self.command_palette.is_open(), |root| {
                 root.child(command_palette::CommandPalette::overlay(
@@ -825,6 +833,101 @@ impl StartPage {
         let side = self.sidebar_preview?;
         let (width, inset) = self.sidebar_window_budget(window);
         Some((side, self.sidebar_width.layout(width, inset)?))
+    }
+
+    fn sidebar_presentation(&self, window: &Window) -> Option<(PreviewSide, SidebarPresentation)> {
+        let side = self.sidebar_preview?;
+        let (width, inset) = self.sidebar_window_budget(window);
+        Some((side, self.sidebar_width.presentation(width, inset)?))
+    }
+
+    fn sidebar_focus_retired(&self, window: &Window) -> bool {
+        if self.command_palette.is_open() {
+            return false;
+        }
+        let presentation = self.sidebar_presentation(window);
+        (self.sidebar_resize_focus.is_focused(window)
+            && (self.sidebar_layout(window).is_none() || !self.sidebar_interactive()))
+            || (self.sidebar_toggle_focus.is_focused(window)
+                && !presentation.is_some_and(|(_, mode)| mode.can_toggle()))
+            || (self.sidebar_tab_focus.is_focused(window)
+                && (presentation.is_none() || !self.sidebar_interactive()))
+    }
+
+    fn can_toggle_sidebar_rail(&self, window: &Window) -> bool {
+        !self.command_palette.is_open()
+            && !self.sidebar_grab.blocks_pointer()
+            && self
+                .sidebar_presentation(window)
+                .is_some_and(|(_, mode)| mode.can_toggle())
+    }
+
+    fn toggle_sidebar_rail(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_toggle_sidebar_rail(window) {
+            return;
+        }
+        let (width, inset) = self.sidebar_window_budget(window);
+        let collapsing = self.sidebar_layout(window).is_some();
+        if !self.sidebar_width.toggle(width, inset) {
+            return;
+        }
+        if collapsing {
+            self.sidebar_restore_splitter = self.sidebar_resize_focus.is_focused(window);
+            if self.sidebar_restore_splitter {
+                window.focus(&self.sidebar_toggle_focus, cx);
+            }
+        } else {
+            if self.sidebar_restore_splitter
+                && self.sidebar_toggle_focus.is_focused(window)
+                && keyboard
+                && self.sidebar_interactive()
+            {
+                window.focus(&self.sidebar_resize_focus, cx);
+            }
+            self.sidebar_restore_splitter = false;
+        }
+        cx.notify();
+    }
+
+    fn sidebar_rail_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(any(windows, target_os = "linux")) {
+            return;
+        }
+        let key = &event.keystroke;
+        let can_toggle = self.can_toggle_sidebar_rail(window);
+        let action = self.sidebar_width.rail_key_down(
+            key.key.eq_ignore_ascii_case("b"),
+            key.modifiers == gpui::Modifiers::control() && !event.prefer_character_input,
+            event.is_held,
+            can_toggle,
+        );
+        if action != RailKey::Pass {
+            window.prevent_default();
+            cx.stop_propagation();
+            if action == RailKey::Toggle {
+                self.toggle_sidebar_rail(true, window, cx);
+            }
+        }
+    }
+
+    fn sidebar_rail_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sidebar_width
+            .rail_key_up(event.keystroke.key.eq_ignore_ascii_case("b"))
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
     }
 
     fn sidebar_interactive(&self) -> bool {
@@ -1000,22 +1103,41 @@ impl StartPage {
     fn sidebar_panel(
         &self,
         side: PreviewSide,
-        widths: SidebarWidthLayout,
+        presentation: SidebarPresentation,
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
         let interactive = self.sidebar_interactive();
-        sidebar::column(widths.current, colors)
+        let rail = presentation.is_rail();
+        let toggle =
+            sidebar::rail_toggle(presentation, colors).when(presentation.can_toggle(), |button| {
+                button
+                    .track_focus(&self.sidebar_toggle_focus)
+                    .on_click(cx.listener(|page, event: &gpui::ClickEvent, window, cx| {
+                        page.toggle_sidebar_rail(event.is_keyboard(), window, cx);
+                    }))
+            });
+        sidebar::column(presentation.width(), colors)
             .id(match side {
                 PreviewSide::Left => "left-sidebar-preview",
                 PreviewSide::Right => "right-sidebar-preview",
             })
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Вкладки"),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(rail, |header| header.justify_center())
+                    .child(toggle)
+                    .when(!rail, |header| {
+                        header.child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child("Вкладки"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1026,25 +1148,31 @@ impl StartPage {
                     .flex()
                     .flex_col()
                     .when_some(active, |panel, tab| {
+                        let title = sidebar::confirmed_tab_title(&self.page_title);
+                        let mark = rail.then(|| sidebar::rail_tab_mark(&title));
                         panel.child(
                             sidebar::tab_row(
                                 "stock-preview-tab",
-                                sidebar::confirmed_tab_title(&self.page_title).into(),
+                                title.into(),
                                 TabRowStyle {
                                     selected: true,
                                     interactive,
-                                    show_title: true,
+                                    show_title: !rail,
                                     height: sidebar::STANDARD_ROW_HEIGHT,
                                     icon: None,
                                 },
                                 colors,
                             )
+                            .when_some(mark, |row, mark| {
+                                row.justify_center()
+                                    .child(div().min_w_0().truncate().child(mark))
+                            })
                             .when(interactive, |row| {
                                 // GPUI routes Enter and Space on a focused
                                 // clickable row through this same listener.
-                                row.focusable().tab_stop(true).on_click(cx.listener(
-                                    move |page, _, window, cx| {
-                                        if page.sidebar_layout(window).is_some()
+                                row.track_focus(&self.sidebar_tab_focus)
+                                    .on_click(cx.listener(move |page, _, window, cx| {
+                                        if page.sidebar_presentation(window).is_some()
                                             && sidebar::single_preview_tab(
                                                 &page.browser,
                                                 page.window_id,
@@ -1055,12 +1183,11 @@ impl StartPage {
                                         {
                                             window.focus(&page.focus, cx);
                                         }
-                                    },
-                                ))
+                                    }))
                             }),
                         )
                     })
-                    .when(active.is_none(), |panel| {
+                    .when(active.is_none() && !rail, |panel| {
                         panel.child(
                             div()
                                 .text_size(px(13.))
@@ -1069,9 +1196,13 @@ impl StartPage {
                         )
                     }),
             )
-            .when(interactive, |panel| {
-                panel.child(self.sidebar_splitter(side, widths, colors, cx))
-            })
+            .when_some(
+                match presentation {
+                    SidebarPresentation::Expanded(widths) if interactive => Some(widths),
+                    _ => None,
+                },
+                |panel, widths| panel.child(self.sidebar_splitter(side, widths, colors, cx)),
+            )
     }
 
     fn address_value(&self) -> &str {
@@ -1548,6 +1679,9 @@ impl StartPage {
             sidebar_width: SidebarWidth::default(),
             sidebar_grab: SidebarGrab::default(),
             sidebar_resize_focus: cx.focus_handle().tab_stop(true),
+            sidebar_toggle_focus: cx.focus_handle().tab_stop(true),
+            sidebar_tab_focus: cx.focus_handle().tab_stop(true),
+            sidebar_restore_splitter: false,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
             loading: false,
