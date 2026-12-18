@@ -692,6 +692,8 @@ async fn check_command_palette(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asy
 
 #[path = "toolbar_smoke/palette_history.rs"]
 mod palette_history;
+#[path = "toolbar_smoke/restore_history.rs"]
+mod restore_history;
 
 // Real stock-only UI coverage: traverse actual focus stops and use the same
 // address field, history shortcuts and retained-tab actions as the browser.
@@ -1054,6 +1056,12 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                     "alt-right"
                 }
                 9 if page.address == about.as_str() && page.history == stock(true, false) => {
+                    restore_history::check(
+                        &entity,
+                        window,
+                        cx,
+                        retained.expect("live stock stream"),
+                    );
                     entity.update(cx, |page, cx| {
                         // Closing the test command pipe uses normal EOF and
                         // waits for the real stop receipt before success.

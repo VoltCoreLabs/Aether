@@ -104,6 +104,7 @@ struct StartPage {
     registry: Registry,
     window_id: WindowId,
     closed: bool,
+    restore_offer: Option<retained_tab::RestoreOffer>,
     use_inter: bool,
     theme: Theme,
     engine_host: EngineLaunch,
@@ -514,14 +515,17 @@ impl Render for StartPage {
                             cx,
                         ))
                     })
-                    .child(
-                        if self.closed {
-                            Action::Restore
-                        } else {
-                            Action::Close
-                        }
-                        .button(shortcuts, toolbar, colors, cx),
-                    )
+                    .child(if self.closed {
+                        Action::Restore.button_with_restore(
+                            shortcuts,
+                            toolbar,
+                            colors,
+                            self.restore_button_context(),
+                            cx,
+                        )
+                    } else {
+                        Action::Close.button(shortcuts, toolbar, colors, cx)
+                    })
                     .child(self.appearance.button(toolbar, colors, cx))
                     .child(self.command_palette.button(colors, toolbar, cx)),
             )
@@ -1193,6 +1197,7 @@ impl StartPage {
         }) {
             Ok(_) => {
                 self.closed = true;
+                self.restore_offer = Some(retained_tab::RestoreOffer::default());
                 self.title_changed = true;
                 self.status = retained_tab::TAB_CLOSED_STATUS.into();
                 self.send(Control::Hide);
@@ -1212,10 +1217,34 @@ impl StartPage {
             retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
         if result.is_ok() {
             self.closed = false;
+            self.restore_offer = None;
             self.title_changed = true;
         }
         retained_tab::restore_status(&mut self.status, result);
         cx.notify();
+    }
+
+    fn can_offer_restore(&self) -> bool {
+        retained_tab::can_offer_restore(
+            &self.browser,
+            self.window_id,
+            self.tab,
+            self.closed,
+            self.input.is_some() && self.registry.for_tab(self.tab).is_some(),
+        )
+    }
+
+    fn restore_button_context(&self) -> Option<toolbar::RestoreContext> {
+        if !self.can_offer_restore() {
+            return None;
+        }
+        Some(toolbar::RestoreContext {
+            occurrence: self.restore_offer.clone()?,
+            route: StreamRoute {
+                binding: self.registry.for_tab(self.tab)?,
+                epoch: self.registry.engine_epoch(),
+            },
+        })
     }
 
     fn content_surface(&self) -> ContentSurface {
@@ -1415,6 +1444,7 @@ impl StartPage {
             registry,
             window_id,
             closed: false,
+            restore_offer: None,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
             engine_host: engine_host.into(),
