@@ -200,6 +200,7 @@ enum UnknownCheckpoint {
     Capture,
     CaptureStarted,
     Enter,
+    EnterAfterCapture,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,6 +211,14 @@ enum UnknownPrerequisite {
 }
 
 impl UnknownCheckpoint {
+    fn enter(direction: Direction, capture_started: bool) -> Self {
+        if matches!(direction, Direction::Back) && capture_started {
+            Self::EnterAfterCapture
+        } else {
+            Self::Enter
+        }
+    }
+
     fn prerequisite(
         self,
         state: UnknownProbeState,
@@ -231,7 +240,7 @@ impl UnknownCheckpoint {
             return UnknownPrerequisite::Invalid;
         }
         if state.loading {
-            return if self == Self::CaptureStarted {
+            return if matches!(self, Self::CaptureStarted | Self::EnterAfterCapture) {
                 UnknownPrerequisite::Invalid
             } else {
                 UnknownPrerequisite::WaitingLoad
@@ -470,13 +479,15 @@ impl Probe {
                 self.stage = Stage::Enter(attempt);
             }
             Stage::Enter(attempt) => {
-                // URL and LOAD are separate AE01 events. Defer this Enter
-                // until the same live About route is actually idle; never
-                // retry a dispatched Enter or extend the probe deadline.
-                if matches!(attempt, Attempt::Unknown(_))
-                    && !self.unknown_is_ready(UnknownCheckpoint::Enter, page, window)
-                {
-                    return false;
+                if let Attempt::Unknown(direction) = attempt {
+                    // This Back reaches Enter only after the capture ACK.
+                    // A late LOAD then invalidates this captured attempt;
+                    // a separate noncaptured probe may still await idle.
+                    let checkpoint =
+                        UnknownCheckpoint::enter(direction, self.unknown_capture_started);
+                    if !self.unknown_is_ready(checkpoint, page, window) {
+                        return false;
+                    }
                 }
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
                 if let (Some(capture), Attempt::Reported(direction)) = (&mut self.capture, attempt)
@@ -652,7 +663,9 @@ async fn check(
 
 #[cfg(test)]
 mod unknown_probe_state_tests {
-    use super::{ContentSurface, UnknownCheckpoint, UnknownPrerequisite, UnknownProbeState};
+    use super::{
+        ContentSurface, Direction, UnknownCheckpoint, UnknownPrerequisite, UnknownProbeState,
+    };
 
     fn about() -> UnknownProbeState {
         UnknownProbeState {
@@ -751,6 +764,34 @@ mod unknown_probe_state_tests {
             UnknownCheckpoint::Search.prerequisite(state, false, true),
             UnknownPrerequisite::Invalid,
         );
+    }
+
+    #[test]
+    fn late_load_after_capture_ack_rejects_enter_only_for_that_back_attempt() {
+        let captured = UnknownCheckpoint::enter(Direction::Back, true);
+        assert_eq!(captured, UnknownCheckpoint::EnterAfterCapture);
+        assert_eq!(
+            captured.prerequisite(about(), true, true),
+            UnknownPrerequisite::Ready,
+        );
+        let late_load = UnknownProbeState {
+            loading: true,
+            ..about()
+        };
+        assert_eq!(
+            captured.prerequisite(late_load, true, true),
+            UnknownPrerequisite::Invalid,
+        );
+        for uncaptured in [
+            UnknownCheckpoint::enter(Direction::Back, false),
+            UnknownCheckpoint::enter(Direction::Forward, true),
+        ] {
+            assert_eq!(uncaptured, UnknownCheckpoint::Enter);
+            assert_eq!(
+                uncaptured.prerequisite(late_load, true, true),
+                UnknownPrerequisite::WaitingLoad,
+            );
+        }
     }
 
     #[test]
