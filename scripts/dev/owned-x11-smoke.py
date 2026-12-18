@@ -14,6 +14,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import traceback
 
 STAGES = (("start-00", "Aether"), ("about-10", "Aether · О проекте — Aether"))
 MAX_IMAGE = 8 * 1024 * 1024
@@ -658,76 +659,206 @@ def verify_toolbar_checkout(pr_head, checkout):
         raise RuntimeError("owned toolbar checkout does not contain the stated PR head")
 
 
-def run_toolbar(directory, output, pr_head, checkout, windows=False):
-    require_toolbar_host("Windows" if windows else "Linux")
-    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-    directory = directory.resolve(strict=True)
-    if (directory == temp or not directory.is_relative_to(temp)
-            or output != temp / "aether-owned-toolbar-startup"
-            or output.exists() or output.is_symlink()):
-        raise RuntimeError("owned toolbar capture requires new paths below runner temp")
-    run_id, attempt, job = (os.environ[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
-    if not (re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt)
-            and re.fullmatch(r"[A-Za-z0-9_-]+", job)
-            and re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head)
-            and re.fullmatch(r"[a-f0-9]{40}", checkout)):
-        raise RuntimeError("invalid owned toolbar checkout provenance")
-    verify_toolbar_checkout(pr_head, checkout)
-    if not windows:
-        private_display(directory)
-    scratch = directory / "toolbar"
+def palette_receipt(path, pid, phase):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected a regular palette readiness receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(
+        rb"palette-v1 ([1-9][0-9]{0,9}) (known-back|known-forward|unknown) "
+        rb"([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,3}) ([0-9]{1,3}) "
+        rb"([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,2}) "
+        rb"([0-9a-f]{6}) ([0-9a-f]{6}) ([0-9a-f]{6}) ([0-9a-f]{6})\n",
+        raw,
+    )
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("palette readiness receipt mismatches the owned stage")
+    w, h, center, search, first, third, label, radius = map(int, match.groups()[2:10])
+    if not (320 <= w <= 1250 and 240 <= h <= 750 and 4 <= radius <= 20 and abs(center - w // 2) <= 1
+            and 32 <= search <= 120 and first > search + radius and third > first + radius
+            and third < h - radius and 12 <= label <= w // 3 and label + 8 * radius < w):
+        raise RuntimeError("palette readiness receipt has invalid viewport landmarks")
+    colors = tuple(bytes.fromhex(value.decode("ascii")) for value in match.groups()[10:14])
+    return w, h, center, search, first, third, label, radius, colors
+
+
+def palette_x11_pixels(png, receipt, phase, timeout):
+    width, height, center, search, first, third, label, radius, colors = receipt
+    actual_w, actual_h, pixels = window_pixels(png, timeout)
+    if (actual_w, actual_h) != (width, height):
+        raise RuntimeError("owned X11 palette client size does not match the full PNG")
+    accent, active, surface, text = colors
+
+    def matches(x, y, rgb, tolerance):
+        offset = (y * width + x) * 3
+        return all(abs(left - right) <= tolerance
+                   for left, right in zip(pixels[offset:offset + 3], rgb))
+
+    if not (any(matches(center, y, accent, 15) for y in range(search - 2, search + 3))
+            and matches(center, first, active, 10)):
+        raise RuntimeError("owned palette PNG did not show a focused query and selected command")
+    if phase == "unknown" and not (matches(center, third, surface, 10)
+            and any(matches(x, y, text, 24) for y in range(third - radius, third + radius + 1)
+                    for x in range(label, label + 8 * radius))):
+        raise RuntimeError("owned Unknown palette PNG did not show the unfiltered command list")
+
+
+def chrome_profile(name):
+    if name == "startup":
+        return ("--startup-toolbar-capture-ci", _TOOLBAR_PHASES, _TOOLBAR_PROOF,
+                "AETHER_STARTUP_CAPTURE_DIR", "--toolbar-startup", toolbar_receipt, toolbar_x11_pixels)
+    if name == "palette-known":
+        stages = (("known-back", STAGES[1][1]), ("known-forward", STAGES[0][1]))
+        flag = "--palette-history-controls-capture-ci"
+        proof = "Aether: stock palette Back/Forward, restored focus and EOF passed"
+    elif name == "palette-unknown":
+        stages = (("unknown", STAGES[1][1]),)
+        flag = "--palette-history-unknown-capture-ci"
+        proof = "Aether: stock palette left Unknown history unavailable"
+    else:
+        raise RuntimeError("unsupported owned chrome capture profile")
+    return (flag, stages, proof, "AETHER_PALETTE_CAPTURE_DIR", "--palette-history",
+            palette_receipt, palette_x11_pixels)
+
+
+def report_palette_failure(profile, error):
+    if getattr(error, "_aether_palette_reported", False):
+        return
+    stage = "preflight-or-cleanup"
+    sites = []
+    basename = Path(__file__).name
+    for frame, line in traceback.walk_tb(error.__traceback__):
+        if frame.f_code.co_filename != __file__:
+            continue
+        sites.append(f"{basename}:{line}")
+        if frame.f_code.co_name == "capture_owned_chrome":
+            checkpoint = frame.f_locals.get("stage")
+            if checkpoint in ("prepare", "launch", "known-back", "known-forward", "unknown", "reap", "proof"):
+                stage = checkpoint
+
+    def numeric(key):
+        value = getattr(error, key, None)
+        return str(value) if type(value) is int else "-"
+
+    source = ",".join(sites[-4:]) or "-"
+    try:
+        print(f"Aether: owned palette failure profile={profile} stage={stage} "
+              f"error={type(error).__name__} errno={numeric('errno')} winerror={numeric('winerror')} "
+              f"source={source}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # A closed reporting stream cannot replace the original capture fault.
+        return
+    error._aether_palette_reported = True
+
+
+def report_palette_child_failure(log, profile, phase):
+    """Log only allowlisted breadcrumbs from the owned Linux palette probe."""
+    try:
+        limit = 8192
+        offset = max(0, os.fstat(log.fileno()).st_size - limit)
+        # Read the same private file without seeking the child's output fd.
+        tail = os.pread(log.fileno(), limit, offset)
+        if offset:
+            tail = tail.partition(b"\n")[2]
+        fatal, source, probe_stage = "not-observed", "-", "-"
+        unknown_state = None
+        for line in tail.split(b"\n")[:-1]:
+            line = line.removesuffix(b"\r")
+            deadline = re.fullmatch(
+                rb"Native palette history probe deadline: "
+                rb"(Startup|AddressFocus|AddressDraft|FirstAbout|Retire|Reaping|"
+                rb"(?:Open|Search|Enter|Observe|Dismissed)\((?:Reported|Unknown|Eof)\((?:Back|Forward)\)\))",
+                line,
+            )
+            if deadline:
+                probe_stage = deadline[1].decode("ascii")
+            if profile == "palette-unknown":
+                state = re.fullmatch(
+                    rb"Aether palette Unknown prerequisite "
+                    rb"(checkpoint=(?:Open|Search|Capture|CaptureStarted|Enter) result=(?:waiting-load|invalid) "
+                    rb"surface=(?:Closed|AwaitingFrame|Live|Unavailable) frame_present=(?:true|false) "
+                    rb"input_present=(?:true|false) loading=(?:true|false) about_match=(?:true|false) "
+                    rb"history_unknown=(?:true|false) route_current=(?:true|false) "
+                    rb"focus=(?:address|palette|web|other-or-none) palette_open=(?:true|false) "
+                    rb"zoom_default=(?:true|false))",
+                    line,
+                )
+                if state:
+                    unknown_state = state[1].decode("ascii")
+            panic = re.fullmatch(rb"thread '[^'\r\n]{1,64}'(?: \([0-9]{1,10}\))? panicked at (.{1,512}):", line)
+            if panic:
+                fatal = "rust-panic"
+                location = re.fullmatch(
+                    rb"(?:.{1,384}[/\\])?apps[/\\]desktop[/\\]examples[/\\]"
+                    rb"(?:toolbar_smoke[/\\](palette_history\.rs)|(toolbar_smoke\.rs))"
+                    rb":([1-9][0-9]{0,5}):[1-9][0-9]{0,5}",
+                    panic[1],
+                )
+                if location and source == "-":
+                    filename = location[1] or location[2]
+                    source = (filename + b":" + location[3]).decode("ascii")
+        print(f"Aether: owned palette child profile={profile} stage={phase} "
+              f"fatal={fatal} source={source} probe_stage={probe_stage}", file=sys.stderr, flush=True)
+        if unknown_state is not None:
+            print(f"Aether: owned Linux palette Unknown prerequisite {unknown_state}",
+                  file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Diagnostics must not replace the original readiness failure.
+        return
+
+
+def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
+    stage = "prepare"
+    flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
+    scratch = directory / profile
     scratch.mkdir(mode=0o700)
-    root = Path.cwd().resolve()
-    examples = root / "target/debug/examples"
-    smoke = exact_product(examples / ("toolbar_smoke.exe" if windows else "toolbar_smoke"))
-    wgc = exact_product(examples / "owned_windows_sidebar_capture.exe") if windows else None
-    figures = {smoke: digest(smoke)}
-    if wgc:
-        figures[wgc] = digest(wgc)
-    env = dict(os.environ, AETHER_STARTUP_CAPTURE_DIR=str(scratch), AETHER_THEME="light",
-               AETHER_TOOLBAR_DENSITY="standard")
-    for name in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_OWN_WINDOW_CAPTURE_DIR",
-                 "AETHER_VIEWPORT"):
-        env.pop(name, None)
-    report = directory / "startup.log"
+    env = dict(base_env, **{variable: str(scratch)})
+    report = directory / (profile + ".log")
     phases, locked_window = {}, None
     deadline = time.monotonic() + 22
 
     def budget(maximum=3):
         remain = deadline - time.monotonic()
         if remain <= 0:
-            raise RuntimeError("owned toolbar capture expired within its original deadline")
+            raise RuntimeError("owned chrome capture expired within its original deadline")
         return min(maximum, remain)
 
-    with report.open("xb") as log:
-        child = sp.Popen([str(smoke), "--startup-toolbar-capture-ci"], env=env, stdout=log,
-                         stderr=sp.STDOUT)
+    stage = "launch"
+    linux_palette = sys.platform == "linux" and wgc is None and profile in ("palette-known", "palette-unknown")
+    with report.open("x+b" if linux_palette else "xb") as log:
+        child = sp.Popen([str(smoke), flag], env=env, stdout=log, stderr=sp.STDOUT)
         try:
-            for phase, title in _TOOLBAR_PHASES:
+            for phase, title in stages:
+                stage = phase
                 ready, png, ack = (scratch / (phase + ext) for ext in (".ready", ".png", ".ack"))
-                wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
-                           phase, deadline, "startup toolbar")
-                receipt = toolbar_receipt(ready, child.pid, phase)
+                try:
+                    wait_owned(child, lambda: ready if ready.exists() or ready.is_symlink() else None,
+                               phase, deadline, profile)
+                except RuntimeError:
+                    if linux_palette:
+                        report_palette_child_failure(log, profile, phase)
+                    raise
+                receipt = read_receipt(ready, child.pid, phase)
 
                 def own_window():
-                    return (toolbar_windows_handle(child, budget) if windows
+                    return (toolbar_windows_handle(child, budget) if wgc
                             else owned_window(child.pid, title, budget))
 
-                window = wait_owned(child, own_window, f"{phase} own window", deadline, "startup toolbar")
+                window = wait_owned(child, own_window, f"{phase} own window", deadline, profile)
                 if locked_window is None:
                     locked_window = window
                 if window != locked_window:
-                    raise RuntimeError("owned toolbar window changed between held and ready")
-                if windows:
-                    sp.run([str(wgc), "--toolbar-startup", str(child.pid), window, phase],
+                    raise RuntimeError("owned chrome window changed between capture phases")
+                if wgc:
+                    sp.run([str(wgc), wgc_mode, str(child.pid), window, phase],
                            env=env, check=True, timeout=budget(8))
                 else:
                     sp.run(["import", "-quiet", "-window", window, str(png)], check=True, timeout=budget(4))
-                    toolbar_x11_pixels(png, receipt, phase, budget(4))
+                    check_x11(png, receipt, phase, budget(4))
                 if child.poll() is not None or own_window() != locked_window:
-                    raise RuntimeError("owned toolbar window changed while capturing")
+                    raise RuntimeError("owned chrome window changed while capturing")
                 if png.is_symlink():
-                    raise RuntimeError("invalid owned toolbar PNG path")
+                    raise RuntimeError("invalid owned chrome PNG path")
                 width, height = png_extent(png)
                 phases[phase] = dict(name=png.name, sha256=digest(png), width=width, height=height,
                                      view_width=receipt[0], view_height=receipt[1])
@@ -735,39 +866,111 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False):
                 with pending.open("xb") as signal:
                     signal.write(b"captured\n")
                 pending.rename(ack)
+            stage = "reap"
             if child.wait(timeout=budget(22)):
-                raise RuntimeError("native toolbar focus/FIFO/EOF did not pass after capture")
+                raise RuntimeError(f"native {profile} input/focus/EOF did not pass after capture")
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            # Record the first fault before the child or temporary-dir cleanup
+            # can replace it with a second exception.
+            if profile in ("palette-known", "palette-unknown"):
+                report_palette_failure(profile, error)
+            raise
         finally:
             stop_owned(child)
+    stage = "proof"
     if report.stat().st_size > 65536:
-        raise RuntimeError("unexpected verbose toolbar test output")
+        raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
     print(text, end="")
-    if text.splitlines().count(_TOOLBAR_PROOF) != 1 or any(digest(path) != value for path, value in figures.items()):
-        raise RuntimeError("missing focus/FIFO/EOF result or changed owned capture executable")
-    if (phases["held"]["sha256"] == phases["ready"]["sha256"]
-            or (phases["held"]["width"], phases["held"]["height"]) != (phases["ready"]["width"], phases["ready"]["height"])):
-        raise RuntimeError("owned toolbar phases did not produce distinct images of the same extent")
+    if text.splitlines().count(proof) != 1:
+        raise RuntimeError(f"missing native {profile} success marker")
+    if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
+        raise RuntimeError("owned chrome window extent changed between capture phases")
+    return scratch, phases, dict(pid=child.pid, window=locked_window)
+
+
+def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=False):
+    require_toolbar_host("Windows" if windows else "Linux")
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    directory = directory.resolve(strict=True)
+    leaf = "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup"
+    if (directory == temp or not directory.is_relative_to(temp)
+            or output != temp / leaf or output.exists() or output.is_symlink()):
+        raise RuntimeError("owned chrome capture requires new paths below runner temp")
+    run_id, attempt, job = (os.environ[key] for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))
+    if not (re.fullmatch(r"[1-9][0-9]*", run_id) and re.fullmatch(r"[1-9][0-9]*", attempt)
+            and re.fullmatch(r"[A-Za-z0-9_-]+", job)
+            and re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head)
+            and re.fullmatch(r"[a-f0-9]{40}", checkout)):
+        raise RuntimeError("invalid owned chrome checkout provenance")
+    verify_toolbar_checkout(pr_head, checkout)
+    if not windows:
+        private_display(directory)
+    root = Path.cwd().resolve()
+    examples = root / "target/debug/examples"
+    smoke = exact_product(examples / ("toolbar_smoke.exe" if windows else "toolbar_smoke"))
+    wgc = exact_product(examples / "owned_windows_sidebar_capture.exe") if windows else None
+    figures = {smoke: digest(smoke)}
+    if wgc:
+        figures[wgc] = digest(wgc)
+    host = None
+    if palette:
+        host = exact_product(root / "apps/engine-host/target/debug" /
+                             ("aether-engine-host.exe" if windows else "aether-engine-host"))
+        figures[host] = digest(host)
+    env = dict(os.environ, AETHER_THEME="light", AETHER_TOOLBAR_DENSITY="standard")
+    for name in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_OWN_WINDOW_CAPTURE_DIR",
+                 "AETHER_VIEWPORT", "AETHER_STARTUP_CAPTURE_DIR", "AETHER_PALETTE_CAPTURE_DIR"):
+        env.pop(name, None)
+    evidence, owners, files = {}, {}, []
+    for profile in ("palette-known", "palette-unknown") if palette else ("startup",):
+        try:
+            scratch, phases, owners[profile] = capture_owned_chrome(directory, smoke, wgc, env, profile)
+        except (OSError, RuntimeError, sp.SubprocessError) as error:
+            if palette:
+                report_palette_failure(profile, error)
+            raise
+        evidence.update(phases)
+        files.extend(scratch / entry["name"] for entry in phases.values())
+        if palette:
+            history = {"known-back": "10", "known-forward": "01", "unknown": "unknown"}
+            for phase, entry in phases.items():
+                entry.update(profile=profile, history=history[phase], **owners[profile])
+    if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
+        raise RuntimeError("Unknown palette evidence must use its own process")
+    if len({item["sha256"] for item in evidence.values()}) != len(evidence):
+        raise RuntimeError("owned chrome captures did not show distinct phases")
+    if any(digest(path) != value for path, value in figures.items()):
+        raise RuntimeError("owned capture executable changed")
     record = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture="WGC" if windows else "private Xvfb/X11",
-                  run_id=run_id, run_attempt=attempt, job=job, pid=child.pid,
-                  window=locked_window, example_sha256=figures[smoke],
-                  capture_sha256=figures[wgc] if wgc else None, phases=phases)
+                  run_id=run_id, run_attempt=attempt, job=job, example_sha256=figures[smoke],
+                  capture_sha256=figures[wgc] if wgc else None, phases=evidence)
+    if palette:
+        record.update(host_sha256=figures[host], processes=owners, accessibility="not established by PNG")
+    else:
+        record.update(**owners["startup"])
     output.mkdir(mode=0o700)
-    for item in phases.values():
-        shutil.copyfile(scratch / item["name"], output / item["name"])
+    for path in files:
+        shutil.copyfile(path, output / path.name)
     (output / "evidence.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    print("Aether: captured held and ready startup toolbar in one owned native window")
+    if palette:
+        print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
+    else:
+        print("Aether: captured held and ready startup toolbar in one owned native window")
 
 
 def main(argv):
+    palette = argv == ["--palette-history-preview"]
     toolbar = argv == ["--startup-toolbar"]
-    if argv == ["--startup-toolbar-windows"]:
+    if argv in (["--startup-toolbar-windows"], ["--palette-history-preview-windows"]):
+        palette = argv == ["--palette-history-preview-windows"]
         require_toolbar_host("Windows")
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
         pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
-        with tempfile.TemporaryDirectory(prefix="aether-startup-toolbar-", dir=runner_temp) as temp:
-            run_toolbar(Path(temp), runner_temp / "aether-owned-toolbar-startup", pr_head, checkout, windows=True)
+        leaf = "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup"
+        with tempfile.TemporaryDirectory(prefix=leaf + "-", dir=runner_temp) as temp:
+            run_toolbar(Path(temp), runner_temp / leaf, pr_head, checkout, windows=True, palette=palette)
         return
     sidebar = argv == ["--sidebar-preview"]
     fixture = argv == ["--split-preview-fixture"]
@@ -776,20 +979,24 @@ def main(argv):
              "--startup-toolbar-inside": run_toolbar}
     if len(argv) == 5:
         mode, directory, output, pr_head, checkout = argv
+        if mode == "--palette-history-inside":
+            run_toolbar(Path(directory), Path(output), pr_head, checkout, palette=True)
+            return
         if mode == "--split-fixture-inside":
             run_split(Path(directory), Path(output), pr_head, checkout, fixture=True)
             return
         if mode in modes:
             modes[mode](Path(directory), Path(output), pr_head, checkout)
             return
-    if ((argv and not (sidebar or split or toolbar)) or os.environ.get("GITHUB_ACTIONS") != "true"
+    if ((argv and not (sidebar or split or toolbar or palette)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
-    if toolbar:
+    if toolbar or palette:
         require_toolbar_host("Linux")
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     output = (Path.cwd().resolve() / "target/servo-evidence/sidebar-preview"
-              if sidebar else runner_temp / ("aether-owned-toolbar-startup" if toolbar else
+              if sidebar else runner_temp / ("aether-owned-palette-history" if palette else
+                                             "aether-owned-toolbar-startup" if toolbar else
                                              "aether-owned-ae02-split" if split else "aether-history-screens"))
     if output.exists() or output.is_symlink():
         raise RuntimeError("capture destination must not already exist")
@@ -797,7 +1004,8 @@ def main(argv):
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     if not re.fullmatch(r"[a-f0-9]{40}", checkout) or not re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head):
         raise RuntimeError("invalid stock window checkout provenance")
-    profile = "startup-toolbar" if toolbar else "sidebar" if sidebar else "split" if split else "history"
+    profile = ("palette-history" if palette else "startup-toolbar" if toolbar
+               else "sidebar" if sidebar else "split" if split else "history")
     with tempfile.TemporaryDirectory(prefix=f"aether-stock-{profile}-", dir=runner_temp) as temp:
         directory = Path(temp)
         for name in ("home", "runtime", "cache", "config", "data"):
@@ -819,18 +1027,18 @@ def main(argv):
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                          "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
                 env[name] = os.environ[name]
-        if toolbar:
+        if toolbar or palette:
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ENVIRONMENT", "RUNNER_TEMP",
                          "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
                 env[name] = os.environ[name]
             env["GPUI_X11_SCALE_FACTOR"] = "1"
         inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside",
-                 "startup-toolbar": "--startup-toolbar-inside"}[profile]
+                 "startup-toolbar": "--startup-toolbar-inside", "palette-history": "--palette-history-inside"}[profile]
         if fixture:
             inner = "--split-fixture-inside"
             env["AETHER_AE02_STOCK_HOST_SHA256"] = os.environ["AETHER_AE02_STOCK_HOST_SHA256"]
         # The added stock smoke has its own deadline; the capture keeps its original limits.
-        limit = "26s" if toolbar else "136s" if fixture else "78s" if split else "65s"
+        limit = "49s" if palette else "26s" if toolbar else "136s" if fixture else "78s" if split else "65s"
         sp.run(["timeout", "--kill-after=4s", limit, "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
                 inner,
@@ -842,9 +1050,12 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except (OSError, RuntimeError, KeyError, sp.SubprocessError) as error:
         # Never publish an unverified image; this step must not look green.
-        profile = ("startup toolbar" if any(arg.startswith("--startup-toolbar") for arg in sys.argv[1:2]) else
+        profile = ("palette history" if any(arg.startswith("--palette-history") for arg in sys.argv[1:2]) else
+                   "startup toolbar" if any(arg.startswith("--startup-toolbar") for arg in sys.argv[1:2]) else
                    "split" if any(arg.startswith("--split-") for arg in sys.argv[1:2]) else
                    "sidebar" if any(arg.startswith("--sidebar-") for arg in sys.argv[1:2]) else "history")
+        if profile == "palette history":
+            report_palette_failure("palette-run", error)
         print(f"Aether: owned {profile} screenshots NOT RUN or not verified ({type(error).__name__})",
               file=sys.stderr)
         if isinstance(error, RuntimeError):
