@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod profile_catalog;
+mod sidebar_tabs;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU64,
