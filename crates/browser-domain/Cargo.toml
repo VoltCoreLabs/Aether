@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+url = "=2.5.9"
+
 [lints]
 workspace = true
