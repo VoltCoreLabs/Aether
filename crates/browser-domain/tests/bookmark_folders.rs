@@ -169,3 +169,137 @@ fn folder_ids_are_local_to_a_regular_profiles_specific_opening() {
     );
     assert_eq!(second.children(&model, None).unwrap(), [folder(7)]);
 }
+
+#[test]
+fn moving_a_subtree_between_parents_preserves_ids_order_and_search() {
+    let model = state();
+    let mut tree = fixture(&model, profile(1));
+    let old = Some(folder(7));
+    let destination = Some(folder(3));
+    let moving = folder(4);
+    tree.create(&model, folder(8), destination, "Pantry".into())
+        .unwrap();
+    assert_eq!(
+        tree.find_by_name(&model, "Pantry").unwrap(),
+        [moving, folder(8)]
+    );
+
+    tree.move_to_parent(&model, moving, old, destination)
+        .unwrap();
+    assert_eq!(tree.children(&model, old).unwrap(), [folder(2)]);
+    assert_eq!(
+        tree.children(&model, destination).unwrap(),
+        [folder(8), moving]
+    );
+    assert_eq!(tree.folder(&model, moving).unwrap().parent(), destination);
+    assert_eq!(
+        tree.find_by_name(&model, "Pantry").unwrap(),
+        [folder(8), moving]
+    );
+
+    tree.move_to_parent(&model, moving, destination, None)
+        .unwrap();
+    assert_eq!(tree.children(&model, destination).unwrap(), [folder(8)]);
+    assert_eq!(
+        tree.children(&model, None).unwrap(),
+        [folder(7), folder(3), moving]
+    );
+    assert_eq!(tree.folder(&model, moving).unwrap().parent(), None);
+
+    tree.move_to_parent(&model, moving, None, old).unwrap();
+    tree.move_to_parent(&model, folder(2), old, old).unwrap();
+    assert_eq!(tree.children(&model, None).unwrap(), [folder(7), folder(3)]);
+    assert_eq!(tree.children(&model, old).unwrap(), [folder(2), moving]);
+    assert_eq!(tree.children(&model, Some(moving)).unwrap(), [folder(1)]);
+    assert_eq!(
+        tree.folder(&model, folder(1)).unwrap().parent(),
+        Some(moving)
+    );
+    assert_eq!(tree.folder(&model, moving).unwrap().name(), "Pantry");
+    assert_eq!(
+        tree.find_by_name(&model, "Pantry").unwrap(),
+        [moving, folder(8)]
+    );
+}
+
+#[test]
+fn an_invalid_parent_move_is_atomic_even_when_stale_input_looks_like_a_noop() {
+    use BookmarkFolderError::*;
+    let model = state();
+    let mut tree = fixture(&model, profile(1));
+    let snapshot = |tree: &BookmarkFolders| {
+        let roots = tree.children(&model, None).unwrap().to_vec();
+        let nodes = [7, 3, 4, 2, 1].map(|n| {
+            let id = folder(n);
+            let node = tree.folder(&model, id).unwrap();
+            (
+                node.parent(),
+                node.name().to_owned(),
+                tree.children(&model, Some(id)).unwrap().to_vec(),
+            )
+        });
+        (roots, nodes)
+    };
+    let before = snapshot(&tree);
+    for (n, expected_parent, new_parent, error) in [
+        (4, Some(3), Some(3), DifferentParent),
+        (4, Some(3), Some(99), DifferentParent),
+        (7, None, Some(7), Cycle),
+        (7, None, Some(1), Cycle),
+        (4, Some(7), Some(99), FolderNotFound),
+        (99, None, None, FolderNotFound),
+    ] {
+        assert_eq!(
+            tree.move_to_parent(
+                &model,
+                folder(n),
+                expected_parent.map(folder),
+                new_parent.map(folder)
+            ),
+            Err(error)
+        );
+        assert_eq!(snapshot(&tree), before);
+    }
+}
+
+#[test]
+fn moving_a_folder_requires_the_original_regular_opening() {
+    use BookmarkFolderError::*;
+    let model = state();
+    let independent = state();
+    let mut private = BrowserState::default();
+    private
+        .dispatch(CreatePrivateProfile {
+            id: profile(1),
+            name: "Same".into(),
+        })
+        .unwrap();
+    let missing = BrowserState::default();
+    let mut tree = fixture(&model, profile(1));
+    let mut other = BookmarkFolders::new(&model, profile(2)).unwrap();
+    other
+        .create(&model, folder(4), None, "Other profile".into())
+        .unwrap();
+    let moving = folder(4);
+    let from = Some(folder(7));
+    let to = Some(folder(3));
+
+    for (candidate, error) in [
+        (&independent, DifferentOpening),
+        (&private, PrivateProfile),
+        (&missing, ProfileNotFound),
+    ] {
+        assert_eq!(tree.move_to_parent(candidate, moving, from, to), Err(error));
+        assert_eq!(tree.folder(&model, moving).unwrap().parent(), from);
+        assert_eq!(tree.children(&model, from).unwrap(), [moving, folder(2)]);
+        assert!(tree.children(&model, to).unwrap().is_empty());
+    }
+    tree.move_to_parent(&model.clone(), moving, from, to)
+        .unwrap();
+    assert_eq!(tree.folder(&model, moving).unwrap().parent(), to);
+    assert_eq!(other.children(&model, None).unwrap(), [moving]);
+    assert_eq!(
+        other.folder(&model, moving).unwrap().name(),
+        "Other profile"
+    );
+}

@@ -35,6 +35,7 @@ pub enum BookmarkFolderError {
     EmptyName,
     FolderNotFound,
     DifferentParent,
+    Cycle,
 }
 
 /// Ordered folders for one live regular profile. Folder IDs are local to
@@ -162,6 +163,72 @@ impl BookmarkFolders {
         let from = position(id)?;
         let to = before.map(position).transpose()?.unwrap_or(order.len());
         move_before(self.children_mut(parent)?, from, to);
+        Ok(())
+    }
+
+    /// Move a folder and its descendants to the end of another sibling list.
+    /// None selects the root list. A stale expected parent is rejected even
+    /// when the requested parent equals it; a verified same-parent move is a
+    /// no-op. Use reorder to change the position within the same list.
+    pub fn move_to_parent(
+        &mut self,
+        state: &BrowserState,
+        id: BookmarkFolderId,
+        expected_parent: Option<BookmarkFolderId>,
+        new_parent: Option<BookmarkFolderId>,
+    ) -> Result<(), BookmarkFolderError> {
+        if self.folder(state, id)?.parent != expected_parent {
+            return Err(BookmarkFolderError::DifferentParent);
+        }
+        let from = self
+            .children(state, expected_parent)?
+            .iter()
+            .position(|&sibling| sibling == id)
+            .ok_or(BookmarkFolderError::FolderNotFound)?;
+        if expected_parent == new_parent {
+            return Ok(());
+        }
+
+        let mut ancestor = new_parent;
+        while let Some(parent) = ancestor {
+            if parent == id {
+                return Err(BookmarkFolderError::Cycle);
+            }
+            ancestor = self
+                .folders
+                .get(&parent)
+                .ok_or(BookmarkFolderError::FolderNotFound)?
+                .parent;
+        }
+
+        // All three nodes are distinct in a valid tree. Borrow both lists and
+        // the moved node before changing any of them.
+        let (old_order, new_order, moved) = match (expected_parent, new_parent) {
+            (Some(old), Some(new)) => {
+                let [Some(old), Some(new), Some(moved)] =
+                    self.folders.get_disjoint_mut([&old, &new, &id])
+                else {
+                    return Err(BookmarkFolderError::FolderNotFound);
+                };
+                (&mut old.children, &mut new.children, moved)
+            }
+            (None, Some(new)) => {
+                let [Some(new), Some(moved)] = self.folders.get_disjoint_mut([&new, &id]) else {
+                    return Err(BookmarkFolderError::FolderNotFound);
+                };
+                (&mut self.roots, &mut new.children, moved)
+            }
+            (Some(old), None) => {
+                let [Some(old), Some(moved)] = self.folders.get_disjoint_mut([&old, &id]) else {
+                    return Err(BookmarkFolderError::FolderNotFound);
+                };
+                (&mut old.children, &mut self.roots, moved)
+            }
+            (None, None) => return Ok(()),
+        };
+        old_order.remove(from);
+        new_order.push(id);
+        moved.parent = new_parent;
         Ok(())
     }
 
