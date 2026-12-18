@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -663,7 +664,10 @@ def palette_receipt(path, pid, phase):
     if path.is_symlink() or not path.is_file():
         raise RuntimeError("expected a regular palette readiness receipt")
     with path.open("rb") as stream:
-        raw = stream.read(161)
+        return palette_receipt_bytes(stream.read(161), pid, phase)
+
+
+def palette_receipt_bytes(raw, pid, phase):
     match = re.fullmatch(
         rb"palette-v1 ([1-9][0-9]{0,9}) (known-back|known-forward|unknown) "
         rb"([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,3}) ([0-9]{1,3}) "
@@ -848,6 +852,75 @@ def report_palette_child_failure(log, profile, phase):
         return
 
 
+_KNOWN_BACK_STAGES = (
+    "process-entry", "owned-window", "live-about-known-history",
+    "palette-search-focused", "before-checkpoint", "receipt-committed",
+)
+_KNOWN_BACK_MARKERS = {
+    ("Aether owned Known Back marker: " + stage).encode("ascii"): stage
+    for stage in _KNOWN_BACK_STAGES
+}
+
+
+def known_back_last_stage(tail):
+    stage = "not-observed"
+    for line in tail.split(b"\n")[:-1]:
+        stage = _KNOWN_BACK_MARKERS.get(line.removesuffix(b"\r"), stage)
+    return stage
+
+
+def read_known_back_file(path, limit, writer=None):
+    # Read only an owned regular file without changing the child writer's position.
+    expected = path.lstat()
+    if not stat.S_ISREG(expected.st_mode) or not expected.st_ino:
+        raise ValueError("not an owned known-back file")
+    if writer is not None and not os.path.samestat(expected, os.fstat(writer.fileno())):
+        raise ValueError("known-back child log identity changed")
+    with path.open("rb") as reader:
+        actual = os.fstat(reader.fileno())
+        current = path.lstat()
+        if (not stat.S_ISREG(actual.st_mode) or not stat.S_ISREG(current.st_mode)
+                or not os.path.samestat(actual, expected) or not os.path.samestat(current, expected)):
+            raise ValueError("known-back observation identity changed")
+        offset = max(0, actual.st_size - limit) if writer is not None else 0
+        reader.seek(offset)
+        data = reader.read(limit)
+    return data.partition(b"\n")[2] if offset else data
+
+
+def report_windows_known_back_failure(child, writer, report, ready, wgc_attempted):
+    numeric, marker, receipt = "-", "not-observed", "not-observed"
+    try:
+        status = child.poll()
+        if type(status) is int:
+            numeric = str(status)
+    except (OSError, ValueError):
+        pass
+    try:
+        marker = known_back_last_stage(read_known_back_file(report, 8192, writer=writer))
+    except (OSError, ValueError):
+        pass
+    try:
+        palette_receipt_bytes(read_known_back_file(ready, 161), child.pid, "known-back")
+        receipt = "valid"
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RuntimeError):
+        receipt = "invalid"
+    try:
+        print(f"Aether: owned Windows Known Back child_exit={numeric} last_marker={marker} "
+              f"receipt={receipt} wgc_attempted={'yes' if wgc_attempted else 'no'}",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Never replace the original failure or change its exit.
+        pass
+
+
+def remove_known_back_markers_from_success(text):
+    allowed = {entry.decode("ascii") for entry in _KNOWN_BACK_MARKERS}
+    return "".join(line for line in text.splitlines(keepends=True) if line.rstrip("\r\n") not in allowed)
+
+
 def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     stage = "prepare"
     flag, stages, proof, variable, wgc_mode, read_receipt, check_x11 = chrome_profile(profile)
@@ -866,6 +939,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
 
     stage = "launch"
     linux_palette = sys.platform == "linux" and wgc is None and profile in ("palette-known", "palette-unknown")
+    windows_known = sys.platform == "win32" and wgc is not None and profile == "palette-known"
+    wgc_attempted = False
     with report.open("x+b" if linux_palette else "xb") as log:
         child = sp.Popen([str(smoke), flag], env=env, stdout=log, stderr=sp.STDOUT)
         try:
@@ -891,8 +966,11 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 if window != locked_window:
                     raise RuntimeError("owned chrome window changed between capture phases")
                 if wgc:
+                    worker_budget = budget(8)
+                    if windows_known and phase == "known-back":
+                        wgc_attempted = True
                     sp.run([str(wgc), wgc_mode, str(child.pid), window, phase],
-                           env=env, check=True, timeout=budget(8))
+                           env=env, check=True, timeout=worker_budget)
                 else:
                     sp.run(["import", "-quiet", "-window", window, str(png)], check=True, timeout=budget(4))
                     check_x11(png, receipt, phase, budget(4))
@@ -915,6 +993,10 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
             # can replace it with a second exception.
             if profile in ("palette-known", "palette-unknown"):
                 report_palette_failure(profile, error)
+            if windows_known and stage == "known-back":
+                report_windows_known_back_failure(
+                    child, log, report, scratch / "known-back.ready", wgc_attempted
+                )
             raise
         finally:
             stop_owned(child)
@@ -922,6 +1004,7 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if report.stat().st_size > 65536:
         raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
+    text = remove_known_back_markers_from_success(text) if windows_known else text
     if profile != "appearance":
         print(text, end="")
     if text.splitlines().count(proof) != 1:

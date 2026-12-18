@@ -8,6 +8,34 @@ use std::{
     path::PathBuf,
 };
 
+pub(crate) enum KnownBackMark {
+    ProcessEntry,
+    OwnedWindow,
+    LiveAboutKnownHistory,
+    PaletteSearchFocused,
+    BeforeCheckpoint,
+    ReceiptCommitted,
+}
+
+impl KnownBackMark {
+    pub(crate) fn emit(self) {
+        if !cfg!(windows) {
+            return;
+        }
+        let marker = match self {
+            Self::ProcessEntry => "process-entry",
+            Self::OwnedWindow => "owned-window",
+            Self::LiveAboutKnownHistory => "live-about-known-history",
+            Self::PaletteSearchFocused => "palette-search-focused",
+            Self::BeforeCheckpoint => "before-checkpoint",
+            Self::ReceiptCommitted => "receipt-committed",
+        };
+        let mut log = io::stderr().lock();
+        let _ = writeln!(log, "Aether owned Known Back marker: {marker}");
+        let _ = log.flush();
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Phase {
     Held,
@@ -266,6 +294,8 @@ impl WindowCapture {
                         eprintln!(
                             "Aether startup toolbar could not publish its owned capture receipt"
                         );
+                    } else if phase == Phase::KnownBack {
+                        KnownBackMark::ReceiptCommitted.emit();
                     }
                 });
                 window.refresh();
