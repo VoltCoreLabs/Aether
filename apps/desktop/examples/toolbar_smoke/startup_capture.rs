@@ -2,7 +2,7 @@
 use super::Window;
 use crate::density::ToolbarMetrics;
 use aether::{
-    sidebar::{DEFAULT_WIDTH, MAX_WIDTH, PreviewSide, WIDTH_STEP},
+    sidebar::{DEFAULT_WIDTH, MAX_WIDTH, MIN_PAGE_WIDTH, PreviewSide, RAIL_WIDTH, WIDTH_STEP},
     theme::Theme,
 };
 use std::{
@@ -50,6 +50,7 @@ pub(crate) enum Phase {
     AppearanceRestored,
     SidebarWidth(PreviewSide),
     SidebarDrag(PreviewSide),
+    SidebarRail(PreviewSide),
 }
 
 impl Phase {
@@ -66,6 +67,8 @@ impl Phase {
             Self::SidebarWidth(PreviewSide::Right) => "right-resized",
             Self::SidebarDrag(PreviewSide::Left) => "left-dragged",
             Self::SidebarDrag(PreviewSide::Right) => "right-dragged",
+            Self::SidebarRail(PreviewSide::Left) => "left-rail",
+            Self::SidebarRail(PreviewSide::Right) => "right-rail",
         }
     }
 }
@@ -86,6 +89,11 @@ enum CaptureGeometry {
     Appearance([u32; 2]),
     SidebarWidth(SidebarGeometry),
     SidebarDrag(SidebarGeometry),
+    SidebarRail {
+        frame: SidebarGeometry,
+        row: u32,
+        page_width: u16,
+    },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -125,9 +133,98 @@ fn sidebar_drag_geometry(
     }
 }
 
+fn sidebar_rail_geometry(
+    previous: Option<CaptureGeometry>,
+    pending: Option<Phase>,
+    frame: SidebarGeometry,
+    row: u32,
+    page_width: u16,
+) -> Option<CaptureGeometry> {
+    let next = CaptureGeometry::SidebarRail {
+        frame,
+        row,
+        page_width,
+    };
+    match (previous, pending) {
+        // Drag geometry only stays here with no pending phase after its ACK.
+        (Some(CaptureGeometry::SidebarDrag(before)), None)
+            if before.owner == frame.owner
+                && before.side == frame.side
+                && before.extent == frame.extent
+                && before.scale_bits == frame.scale_bits
+                && before.radius == frame.radius =>
+        {
+            Some(next)
+        }
+        (Some(before), Some(Phase::SidebarRail(side))) if side == frame.side && before == next => {
+            Some(next)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod sidebar_geometry_tests {
     use super::*;
+
+    #[test]
+    fn rail_only_follows_the_owned_acknowledged_drag_and_pins_geometry() {
+        let frame = SidebarGeometry {
+            owner: 7,
+            side: PreviewSide::Left,
+            extent: [960, 640],
+            scale_bits: 1_f32.to_bits(),
+            x: 56,
+            radius: 5,
+        };
+        let drag = SidebarGeometry { x: 416, ..frame };
+        let previous = Some(CaptureGeometry::SidebarDrag(drag));
+        let rail = sidebar_rail_geometry(previous, None, frame, 76, 888);
+        assert!(rail.is_some());
+        assert!(sidebar_rail_geometry(None, None, frame, 76, 888).is_none());
+        assert!(
+            sidebar_rail_geometry(
+                Some(CaptureGeometry::SidebarWidth(drag)),
+                None,
+                frame,
+                76,
+                888
+            )
+            .is_none()
+        );
+        assert!(
+            sidebar_rail_geometry(
+                previous,
+                Some(Phase::SidebarDrag(PreviewSide::Left)),
+                frame,
+                76,
+                888
+            )
+            .is_none()
+        );
+        for wrong in [
+            SidebarGeometry { owner: 8, ..frame },
+            SidebarGeometry {
+                side: PreviewSide::Right,
+                ..frame
+            },
+            SidebarGeometry {
+                extent: [961, 640],
+                ..frame
+            },
+            SidebarGeometry {
+                scale_bits: 1.25_f32.to_bits(),
+                ..frame
+            },
+        ] {
+            assert!(sidebar_rail_geometry(previous, None, wrong, 76, 888).is_none());
+        }
+        let pending = Some(Phase::SidebarRail(PreviewSide::Left));
+        assert!(sidebar_rail_geometry(rail, pending, frame, 76, 888) == rail);
+        assert!(sidebar_rail_geometry(rail, pending, frame, 76, 887).is_none());
+        assert!(sidebar_rail_geometry(rail, pending, frame, 75, 888).is_none());
+        assert!(sidebar_rail_geometry(rail, None, frame, 76, 888).is_none());
+    }
 
     #[test]
     fn pointer_geometry_needs_the_acknowledged_keyboard_phase_in_the_same_window() {
@@ -377,6 +474,44 @@ impl WindowCapture {
         grip_x: f32,
     ) -> io::Result<bool> {
         self.sidebar_sizing_checkpoint(Phase::SidebarDrag(side), window, width, grip_x)
+    }
+
+    pub(crate) fn sidebar_rail_checkpoint(
+        &mut self,
+        side: PreviewSide,
+        window: &mut Window,
+        toggle_y: f32,
+        page_width: u16,
+    ) -> io::Result<bool> {
+        let Some((scale, w, h, _)) = viewport(window)? else {
+            return Ok(false);
+        };
+        let row = toggle_y * scale;
+        if !(20. ..(h / 2) as f32).contains(&row) || page_width < MIN_PAGE_WIDTH {
+            return Err(io::Error::other("invalid owned sidebar rail geometry"));
+        }
+        let row = row.round() as u32;
+        let rail = (f32::from(RAIL_WIDTH) * scale).round() as u32;
+        let frame = SidebarGeometry {
+            owner: window.window_handle().window_id().as_u64(),
+            side,
+            extent: [w, h],
+            scale_bits: scale.to_bits(),
+            x: rail,
+            radius: (4. * scale).ceil() as u32 + 1,
+        };
+        let phase = Phase::SidebarRail(side);
+        let geometry = sidebar_rail_geometry(self.geometry, self.pending, frame, row, page_width)
+            .ok_or_else(|| io::Error::other("invalid owned sidebar rail transition"))?;
+        self.geometry = Some(geometry);
+        self.receive(phase, window, geometry, || {
+            let accent = Theme::Light.palette(false).accent;
+            format!(
+                "sidebar-rail-v1 {} {} {w} {h} {RAIL_WIDTH} {rail} {row} {page_width} {accent:06x}\n",
+                std::process::id(),
+                phase.name(),
+            )
+        })
     }
 
     fn sidebar_sizing_checkpoint(
