@@ -1,15 +1,38 @@
-//! Keep the application's existing Reduced Motion policy in sync with Linux.
+//! Apply the system's Reduced Motion preference to native UI animation.
 
 use gpui::App;
 
-fn forced_reduced_motion(platform: bool, value: Option<&str>) -> bool {
-    platform || value == Some("1")
+fn forced_reduced_motion(
+    platform: bool,
+    value: Option<&str>,
+    system_animations_enabled: impl FnOnce() -> Option<bool>,
+) -> bool {
+    // Neither an absent OS preference nor the environment can re-enable
+    // animations against an existing Reduced Motion decision.
+    platform || value == Some("1") || system_animations_enabled() == Some(false)
+}
+
+#[cfg(target_os = "windows")]
+fn system_animations_enabled() -> Option<bool> {
+    use windows::UI::ViewManagement::UISettings;
+
+    // This is a read-only startup sample, not a change subscription.
+    UISettings::new()
+        .and_then(|settings| settings.AnimationsEnabled())
+        .ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_animations_enabled() -> Option<bool> {
+    // Linux still follows the XDG Settings Portal asynchronously.
+    None
 }
 
 pub(super) fn initialize(cx: &mut App) {
     let forced = forced_reduced_motion(
         cx.reduce_motion(),
         std::env::var("AETHER_REDUCE_MOTION").ok().as_deref(),
+        system_animations_enabled,
     );
     cx.set_reduce_motion(forced);
 
@@ -69,11 +92,19 @@ mod tests {
 
     #[test]
     fn explicit_or_platform_reduced_motion_stays_forced() {
-        assert!(forced_reduced_motion(true, None));
-        assert!(forced_reduced_motion(true, Some("0")));
-        assert!(forced_reduced_motion(false, Some("1")));
-        assert!(!forced_reduced_motion(false, None));
-        assert!(!forced_reduced_motion(false, Some("0")));
+        let unexpected_read = || panic!("existing Reduced Motion must skip the OS read");
+        assert!(forced_reduced_motion(true, None, unexpected_read));
+        assert!(forced_reduced_motion(true, Some("0"), unexpected_read));
+        assert!(forced_reduced_motion(false, Some("1"), unexpected_read));
+    }
+
+    #[test]
+    fn only_disabled_system_animations_add_reduce_motion_at_startup() {
+        assert!(forced_reduced_motion(false, None, || Some(false)));
+        assert!(forced_reduced_motion(false, Some("0"), || Some(false)));
+        assert!(!forced_reduced_motion(false, None, || Some(true)));
+        assert!(!forced_reduced_motion(false, None, || None));
+        assert!(!forced_reduced_motion(false, Some("0"), || None));
     }
 
     #[cfg(target_os = "linux")]

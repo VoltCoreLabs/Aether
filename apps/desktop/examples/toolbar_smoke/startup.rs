@@ -85,6 +85,26 @@ fn check_native_placement(
     true
 }
 
+#[cfg(windows)]
+fn windows_animation_sample() -> Option<bool> {
+    use windows::UI::ViewManagement::UISettings;
+
+    UISettings::new()
+        .and_then(|settings| settings.AnimationsEnabled())
+        .ok()
+}
+
+#[cfg(any(windows, test))]
+fn expected_startup_motion(
+    forced: bool,
+    before: Option<bool>,
+    after: Option<bool>,
+) -> Option<bool> {
+    before
+        .filter(|enabled| Some(*enabled) == after)
+        .map(|enabled| forced || !enabled)
+}
+
 fn is_fixture_launch(args: impl Iterator<Item = OsString>) -> bool {
     args.eq(["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG])
 }
@@ -132,7 +152,30 @@ pub(super) fn try_run() -> bool {
     let finished = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
         bind_chrome_keys(cx);
+        // Observe only the ordinary hosted Windows proof, not the capture
+        // run or the user's desktop. Do not log either preference sample.
+        #[cfg(windows)]
+        let motion_sample = (windows_ci && !capture_ci).then(|| {
+            let forced = cx.reduce_motion()
+                || std::env::var_os("AETHER_REDUCE_MOTION").as_deref() == Some(OsStr::new("1"));
+            (forced, windows_animation_sample())
+        });
         toolbar::initialize_motion(cx);
+        #[cfg(windows)]
+        if let Some((forced, before)) = motion_sample {
+            match expected_startup_motion(forced, before, windows_animation_sample()) {
+                Some(expected) => {
+                    assert!(
+                        cx.reduce_motion() == expected,
+                        "Windows startup motion did not match the stable WinRT samples"
+                    );
+                    println!("Aether: Windows native startup motion preference matched");
+                }
+                None => println!(
+                    "Aether: Windows native startup motion preference not observed (WinRT changed or unavailable)"
+                ),
+            }
+        }
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -424,7 +467,37 @@ async fn check(
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{NativePlacement, OsStr, hosted_windows_fixture};
+    use super::{NativePlacement, OsStr, expected_startup_motion, hosted_windows_fixture};
+
+    #[test]
+    fn startup_motion_requires_a_matching_pair_of_readable_windows_samples() {
+        assert_eq!(
+            expected_startup_motion(false, Some(true), Some(true)),
+            Some(false)
+        );
+        assert_eq!(
+            expected_startup_motion(false, Some(false), Some(false)),
+            Some(true)
+        );
+        assert_eq!(
+            expected_startup_motion(true, Some(true), Some(true)),
+            Some(true)
+        );
+        assert_eq!(
+            expected_startup_motion(true, Some(false), Some(false)),
+            Some(true)
+        );
+        for (before, after) in [
+            (None, None),
+            (Some(true), None),
+            (None, Some(false)),
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+        ] {
+            assert_eq!(expected_startup_motion(false, before, after), None);
+            assert_eq!(expected_startup_motion(true, before, after), None);
+        }
+    }
 
     #[test]
     fn visible_fixture_only_accepts_a_hosted_windows_job() {

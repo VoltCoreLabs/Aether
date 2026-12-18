@@ -28,7 +28,7 @@ harness = false
 
 [features]
 default = ["native-ui"]
-native-ui = ["dep:ashpd", "dep:async-channel", "dep:futures-util", "dep:image", "dep:render-bridge", "dep:gpui", "dep:gpui_platform"]
+native-ui = ["dep:ashpd", "dep:async-channel", "dep:futures-util", "dep:image", "dep:render-bridge", "dep:gpui", "dep:gpui_platform", "dep:windows"]
 
 [[example]]
 name = "window_smoke"
@@ -53,6 +53,9 @@ required-features = ["native-ui"]
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", default-features = false, features = ["UI_ViewManagement"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-capture = "=1.5.0"
