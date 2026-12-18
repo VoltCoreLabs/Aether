@@ -31,12 +31,12 @@ fn creates_an_owned_empty_store_then_commits_and_reopens_complete_revisions() {
 
     let mut store = SessionStore::create_new(root, OWNER).unwrap();
     assert!(SessionStore::read_existing(root, OWNER).unwrap().is_none());
-    assert_eq!(store.commit_latest(b"A\0old").unwrap(), 1);
+    assert_eq!(store.commit_latest(0, b"A\0old").unwrap(), 1);
     assert_eq!(read(root, OWNER), (1, b"A\0old".to_vec()));
     drop(store);
 
     let mut store = SessionStore::open_writer(root, OWNER).unwrap();
-    assert_eq!(store.commit_latest(b"B\0new").unwrap(), 2);
+    assert_eq!(store.commit_latest(1, b"B\0new").unwrap(), 2);
     drop(store);
     assert_eq!(read(root, OWNER), (2, b"B\0new".to_vec()));
 }
@@ -46,7 +46,7 @@ fn profile_lock_and_sqlite_busy_are_distinct_and_do_not_replace_a() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut store = SessionStore::create_new(root, OWNER).unwrap();
-    store.commit_latest(b"A").unwrap();
+    store.commit_latest(0, b"A").unwrap();
     assert!(matches!(
         SessionStore::open_writer(root, OWNER),
         Err(SessionStoreError::ProfileBusy)
@@ -56,13 +56,13 @@ fn profile_lock_and_sqlite_busy_are_distinct_and_do_not_replace_a() {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     assert!(matches!(
-        store.commit_latest(b"B"),
+        store.commit_latest(1, b"B"),
         Err(SessionStoreError::DatabaseBusy)
     ));
     assert_eq!(read(root, OWNER), (1, b"A".to_vec()));
     blocker.rollback().unwrap();
     drop(connection);
-    assert_eq!(store.commit_latest(b"B").unwrap(), 2);
+    assert_eq!(store.commit_latest(1, b"B").unwrap(), 2);
     assert_eq!(read(root, OWNER), (2, b"B".to_vec()));
 }
 
@@ -72,7 +72,7 @@ fn wrong_uuid_future_schema_and_no_clobber_paths_leave_the_database_untouched() 
     let root = dir.path();
     let path = root.join("browser.sqlite");
     let mut store = SessionStore::create_new(root, OWNER).unwrap();
-    store.commit_latest(b"A").unwrap();
+    store.commit_latest(0, b"A").unwrap();
     drop(store);
     let original = fs::read(&path).unwrap();
 
@@ -147,9 +147,9 @@ fn oversize_revision_exhaustion_and_malformed_envelopes_do_not_publish_changes()
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut store = SessionStore::create_new(root, OWNER).unwrap();
-    store.commit_latest(b"A").unwrap();
+    store.commit_latest(0, b"A").unwrap();
     assert!(matches!(
-        store.commit_latest(&vec![0; MAX_SESSION_PAYLOAD + 1]),
+        store.commit_latest(1, &vec![0; MAX_SESSION_PAYLOAD + 1]),
         Err(SessionStoreError::SnapshotTooLarge)
     ));
     assert_eq!(read(root, OWNER), (1, b"A".to_vec()));
@@ -162,7 +162,7 @@ fn oversize_revision_exhaustion_and_malformed_envelopes_do_not_publish_changes()
     drop(connection);
     let mut store = SessionStore::open_writer(root, OWNER).unwrap();
     assert!(matches!(
-        store.commit_latest(b"B"),
+        store.commit_latest(i64::MAX, b"B"),
         Err(SessionStoreError::RevisionExhausted)
     ));
     assert_eq!(read(root, OWNER), (i64::MAX, b"A".to_vec()));
@@ -232,4 +232,81 @@ fn refuses_symlinked_directory_and_sidecar_inside_owned_fixtures() {
     ));
     assert_eq!(fs::read(target).unwrap(), b"unchanged");
     assert!(!left.path().join("browser.sqlite").exists());
+}
+
+#[test]
+fn existing_non_wal_store_is_refused_without_reconfiguring_or_mutating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("browser.sqlite");
+    let mut store = SessionStore::create_new(root, OWNER).unwrap();
+    store.commit_latest(0, b"A\0unchanged").unwrap();
+    drop(store);
+
+    let connection = raw(root);
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(connection);
+    let a = fs::read(&path).unwrap();
+
+    assert!(matches!(
+        SessionStore::read_existing(root, OWNER),
+        Err(SessionStoreError::UnsupportedJournal)
+    ));
+    assert!(matches!(
+        SessionStore::open_writer(root, OWNER),
+        Err(SessionStoreError::UnsupportedJournal)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), a);
+    let connection = raw(root);
+    let mode: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    let application: i64 = connection
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .unwrap();
+    let schema: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        (mode.as_str(), application, schema),
+        ("delete", 0x4145_5448, 1)
+    );
+    let row: (i64, i64, Vec<u8>) = connection
+        .query_row(
+            "SELECT revision, payload_format, payload FROM session_snapshot WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (1, 1, b"A\0unchanged".to_vec()));
+}
+
+#[test]
+fn expected_revision_rejects_a_stale_save_including_one_meant_for_an_empty_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut store = SessionStore::create_new(root, OWNER).unwrap();
+    assert!(matches!(
+        store.commit_latest(1, b"not the first snapshot"),
+        Err(SessionStoreError::StaleRevision)
+    ));
+    assert!(SessionStore::read_existing(root, OWNER).unwrap().is_none());
+
+    assert_eq!(store.commit_latest(0, b"A\0first").unwrap(), 1);
+    assert_eq!(store.commit_latest(1, b"B\0newest").unwrap(), 2);
+    for expected in [0, 1, 3] {
+        assert!(matches!(
+            store.commit_latest(expected, b"stale attempt"),
+            Err(SessionStoreError::StaleRevision)
+        ));
+        assert_eq!(read(root, OWNER), (2, b"B\0newest".to_vec()));
+    }
+    drop(store);
+    assert_eq!(read(root, OWNER), (2, b"B\0newest".to_vec()));
+    let mut writer = SessionStore::open_writer(root, OWNER).unwrap();
+    assert_eq!(writer.commit_latest(2, b"C\0current").unwrap(), 3);
+    assert_eq!(read(root, OWNER), (3, b"C\0current".to_vec()));
 }

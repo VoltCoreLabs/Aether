@@ -71,6 +71,7 @@ pub enum SessionStoreError {
     MalformedDatabase,
     SnapshotTooLarge,
     RevisionExhausted,
+    StaleRevision,
     /// A failed COMMIT is not reported as success or retried automatically.
     CommitUnconfirmed(rusqlite::Error),
     Io(io::Error),
@@ -94,6 +95,7 @@ impl fmt::Display for SessionStoreError {
             Self::MalformedDatabase => "invalid session storage metadata",
             Self::SnapshotTooLarge => "session snapshot exceeds the size limit",
             Self::RevisionExhausted => "session snapshot revision is exhausted",
+            Self::StaleRevision => "session snapshot revision changed before commit",
             Self::CommitUnconfirmed(_) => "session snapshot commit was not confirmed",
             Self::Io(_) => "session storage I/O failed",
             Self::Sqlite(_) => "session database operation failed",
@@ -205,16 +207,18 @@ impl SessionStore {
         }))
     }
 
-    /// Replace the entire payload and advance its revision in one transaction.
-    /// Retrying an unconfirmed commit requires independently reading the store.
-    pub fn commit_latest(&mut self, payload: &[u8]) -> Result<i64, SessionStoreError> {
-        if payload.len() > MAX_SESSION_PAYLOAD {
-            return Err(SessionStoreError::SnapshotTooLarge);
-        }
+    /// Replace the entire payload only if the expected revision is still current.
+    /// Use zero for an initialized store without a snapshot. Recheck the
+    /// actual revision before deciding what to do on a stale/unconfirmed write.
+    pub fn commit_latest(
+        &mut self,
+        expected_revision: i64,
+        payload: &[u8],
+    ) -> Result<i64, SessionStoreError> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let revision = stage_latest(&transaction, self.owner, payload)?;
+        let revision = stage_latest(&transaction, self.owner, expected_revision, payload)?;
         transaction
             .commit()
             .map_err(SessionStoreError::CommitUnconfirmed)?;
@@ -236,18 +240,26 @@ fn open(path: &Path, flags: OpenFlags) -> Result<Connection, SessionStoreError> 
 }
 
 fn configure_writer(connection: &Connection, fresh: bool) -> Result<(), SessionStoreError> {
-    let sql = if fresh {
-        "PRAGMA journal_mode=WAL"
+    if fresh {
+        let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(SessionStoreError::UnsupportedJournal);
+        }
     } else {
-        "PRAGMA journal_mode"
-    };
-    let mode: String = connection.query_row(sql, [], |row| row.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(SessionStoreError::UnsupportedJournal);
+        require_wal(connection)?;
     }
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
     Ok(())
+}
+
+fn require_wal(connection: &Connection) -> Result<(), SessionStoreError> {
+    let mode: String = connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        Ok(())
+    } else {
+        Err(SessionStoreError::UnsupportedJournal)
+    }
 }
 
 fn inspect_read_only(
@@ -258,6 +270,7 @@ fn inspect_read_only(
     let mut connection = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let transaction = connection.transaction()?;
     validate_schema(&transaction)?;
+    require_wal(&transaction)?;
     read_record(&transaction, owner, payload)
 }
 
@@ -344,10 +357,17 @@ fn read_record(
 fn stage_latest(
     transaction: &rusqlite::Transaction<'_>,
     owner: NonZeroU128,
+    expected_revision: i64,
     payload: &[u8],
 ) -> Result<i64, SessionStoreError> {
     validate_schema(transaction)?;
     let current = read_record(transaction, owner, false)?.revision;
+    if current != expected_revision {
+        return Err(SessionStoreError::StaleRevision);
+    }
+    if payload.len() > MAX_SESSION_PAYLOAD {
+        return Err(SessionStoreError::SnapshotTooLarge);
+    }
     let next = current
         .checked_add(1)
         .ok_or(SessionStoreError::RevisionExhausted)?;
@@ -442,14 +462,17 @@ mod tests {
         let owner = NonZeroU128::new(1).unwrap();
         let root = dir.path();
         let mut store = SessionStore::create_new(root, owner).unwrap();
-        store.commit_latest(b"complete A").unwrap();
+        store.commit_latest(0, b"complete A").unwrap();
         let a = SessionStore::read_existing(root, owner).unwrap().unwrap();
 
         let transaction = store
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        assert_eq!(stage_latest(&transaction, owner, b"complete B").unwrap(), 2);
+        assert_eq!(
+            stage_latest(&transaction, owner, 1, b"complete B").unwrap(),
+            2
+        );
         assert_eq!(
             SessionStore::read_existing(root, owner).unwrap(),
             Some(a.clone())
@@ -459,7 +482,7 @@ mod tests {
         assert_eq!(SessionStore::read_existing(root, owner).unwrap(), Some(a));
 
         let mut store = SessionStore::open_writer(root, owner).unwrap();
-        assert_eq!(store.commit_latest(b"complete B").unwrap(), 2);
+        assert_eq!(store.commit_latest(1, b"complete B").unwrap(), 2);
         drop(store);
         let b = SessionStore::read_existing(root, owner).unwrap().unwrap();
         assert_eq!((b.revision(), b.payload()), (2, b"complete B".as_slice()));
@@ -471,7 +494,7 @@ mod tests {
         let owner = NonZeroU128::new(9).unwrap();
         let root = dir.path();
         let mut store = SessionStore::create_new(root, owner).unwrap();
-        store.commit_latest(b"complete A").unwrap();
+        store.commit_latest(0, b"complete A").unwrap();
         let before = SessionStore::read_existing(root, owner).unwrap();
         let current: i64 = store
             .connection
@@ -487,7 +510,7 @@ mod tests {
             .unwrap();
         assert_eq!(cap, current);
         assert!(matches!(
-            store.commit_latest(&vec![0x42; 128 * 1024]),
+            store.commit_latest(1, &vec![0x42; 128 * 1024]),
             Err(SessionStoreError::DatabaseFull)
         ));
         assert_eq!(SessionStore::read_existing(root, owner).unwrap(), before);
@@ -495,6 +518,6 @@ mod tests {
 
         assert_eq!(SessionStore::read_existing(root, owner).unwrap(), before);
         let mut store = SessionStore::open_writer(root, owner).unwrap();
-        assert_eq!(store.commit_latest(b"complete B").unwrap(), 2);
+        assert_eq!(store.commit_latest(1, b"complete B").unwrap(), 2);
     }
 }
