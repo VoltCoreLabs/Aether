@@ -5,6 +5,7 @@
 //! uses opaque page labels, not URLs or input captured from the browser.
 
 use std::{
+    collections::HashSet,
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
@@ -38,17 +39,21 @@ pub enum HistoryError {
     WindowNotFound,
     WindowOutsideProfile,
     ConflictingCommit,
+    /// The ID belongs to a visit deliberately deleted in this projection.
+    DeletedCommit,
     Full,
 }
 
 /// One regular profile's live projection, not a persistent history store.
-/// The caller sets its positive capacity. At capacity there is no eviction:
-/// new records fail, and exact retries of retained commits remain idempotent.
+/// The caller sets the positive capacity shared by retained visits and IDs of
+/// deleted visits. There is no eviction: new records fail at capacity, and
+/// exact retries of retained commits remain idempotent.
 pub struct HistoryProjection {
     profile_id: ProfileId,
     opening: Arc<()>,
     capacity: NonZeroUsize,
     entries: Vec<ConfirmedVisit>,
+    deleted: HashSet<CommitId>,
 }
 
 impl HistoryProjection {
@@ -63,6 +68,7 @@ impl HistoryProjection {
             opening: Arc::clone(&profile.opening),
             capacity,
             entries: Vec::new(),
+            deleted: HashSet::new(),
         })
     }
 
@@ -70,6 +76,24 @@ impl HistoryProjection {
     pub fn entries(&self, state: &BrowserState) -> Result<&[ConfirmedVisit], HistoryError> {
         self.check_opening(state)?;
         Ok(&self.entries)
+    }
+
+    /// Remove a retained visit by exact commit ID for the same live profile.
+    /// An absent or already deleted ID returns false without changing history.
+    /// Only the removed ID stays in the capacity budget, so later confirmations
+    /// cannot restore that visit within this projection's lifetime.
+    pub fn delete_visit(
+        &mut self,
+        state: &BrowserState,
+        id: CommitId,
+    ) -> Result<bool, HistoryError> {
+        self.check_opening(state)?;
+        let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        self.entries.remove(index);
+        self.deleted.insert(id);
+        Ok(true)
     }
 
     /// Project a trusted confirmation from a currently owned window. No
@@ -87,6 +111,9 @@ impl HistoryProjection {
         if window.profile_id() != self.profile_id {
             return Err(HistoryError::WindowOutsideProfile);
         }
+        if self.deleted.contains(&visit.id) {
+            return Err(HistoryError::DeletedCommit);
+        }
         if let Some(recorded) = self.entries.iter().find(|entry| entry.id == visit.id) {
             return if *recorded == visit {
                 Ok(RecordVisit::AlreadyRecorded)
@@ -94,7 +121,7 @@ impl HistoryProjection {
                 Err(HistoryError::ConflictingCommit)
             };
         }
-        if self.entries.len() >= self.capacity.get() {
+        if self.entries.len() + self.deleted.len() >= self.capacity.get() {
             return Err(HistoryError::Full);
         }
         self.entries.push(visit);
