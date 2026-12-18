@@ -42,6 +42,27 @@ impl BrowserState {
         Ok(BoundProfileLayout { storage_id, layout })
     }
 
+    /// Encode a bounded v1 payload for the verified regular profile.
+    /// The caller supplies existing durable workspace anchors; their ownership
+    /// must be established separately by the app's workspace catalog.
+    pub fn encode_session_v1(
+        &self,
+        bindings: &ProfileBindings,
+        profile_id: ProfileId,
+        anchors: &[(crate::WorkspaceId, super::codec::WorkspaceAnchor)],
+    ) -> Result<Vec<u8>, super::codec::CodecError> {
+        use super::codec::{self, CodecError};
+
+        bindings
+            .storage_id_in(self, profile_id)
+            .ok_or(CodecError::Binding(BoundLayoutError::UnverifiedBinding))?;
+        let anchors = codec::preflight(self, profile_id, anchors)?;
+        let bound = self
+            .capture_bound_profile_layout(bindings, profile_id)
+            .map_err(CodecError::Binding)?;
+        codec::encode_layout(&bound.layout, bound.storage_id, &anchors)
+    }
+
     /// Restore the full layout into the explicitly selected regular profile,
     /// using the latest bindings for this state. Its storage identity must
     /// match the capture even when the live profile ID has changed.

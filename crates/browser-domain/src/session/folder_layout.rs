@@ -33,6 +33,24 @@ impl WorkspaceFolders {
         Ok(Self(trees))
     }
 
+    pub(super) fn entries(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl ExactSizeIterator<Item = (FolderId, Option<FolderId>, &str, bool)> {
+        self.0
+            .get(&workspace_id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|folder| {
+                (
+                    folder.id,
+                    folder.parent,
+                    folder.name.as_str(),
+                    folder.collapsed,
+                )
+            })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

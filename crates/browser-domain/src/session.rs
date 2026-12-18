@@ -13,6 +13,7 @@ use std::{
 };
 
 mod bound;
+pub mod codec;
 mod folder_layout;
 
 use folder_layout::WorkspaceFolders;
