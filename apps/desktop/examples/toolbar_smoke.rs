@@ -1450,14 +1450,14 @@ async fn check_sidebar(
                     ));
                     stage = "rail-capture";
                 }
-                "rail-capture"
-                    if history_capture_viewport(page, scale, before_resize).is_some() =>
-                {
+                "rail-capture" => {
+                    let viewport = history_capture_viewport(page, scale, before_resize);
+                    let rail = rail_visual.as_mut().expect("owned rail");
+                    if !rail.observe_paint(page, scale, viewport) {
+                        return None;
+                    }
                     assert!(start, "rail may not navigate the owned page");
-                    let (toggle_y, page_width) = rail_visual
-                        .as_ref()
-                        .expect("owned rail")
-                        .collapsed(&entity, window, cx);
+                    let (toggle_y, page_width) = rail.collapsed(&entity, window, cx);
                     if !capture
                         .as_mut()
                         .expect("private hosted rail capture")

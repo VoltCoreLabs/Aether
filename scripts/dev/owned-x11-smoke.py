@@ -828,10 +828,23 @@ def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
         raise RuntimeError("focused resized sidebar grip is not visible in the owned X11 frame")
 
 
+def sidebar_rail_x11_body(w, h, pixels, rail, row, page, phase):
+    # This owned Xvfb fixture is 1x. The existing rail receipt records the
+    # real 56px rail, page width, and toggle center (16px below the page top).
+    inset = 8
+    x = inset + (rail if phase == "left-rail" else 0)
+    y = row - 16
+    if rail != 56 or w != page + rail + 2 * inset or not 0 < y < h - inset - 32:
+        raise RuntimeError("owned X11 rail page geometry is not the fixed 1x fixture")
+    body, _ = card_body(w, h, pixels, (x, y, page, h - y - inset))
+    if body is None:
+        raise RuntimeError("new viewport Start card is not present in the owned X11 rail frame")
+
+
 def sidebar_input_x11_pixels(png, receipt, phase, timeout):
     if phase not in ("left-rail", "right-rail"):
         return sidebar_width_x11_pixels(png, receipt, phase, timeout)
-    w, h, rail, row, _page, accent = receipt
+    w, h, rail, row, page, accent = receipt
     width, height, pixels = window_pixels(png, timeout)
     if (width, height) != (w, h):
         raise RuntimeError("sidebar rail PNG extent does not match the owned client")
@@ -851,6 +864,7 @@ def sidebar_input_x11_pixels(png, receipt, phase, timeout):
     center, half_toggle = rail // 2, (2 * rail + 3) // 7
     if not (edge and stroke(center - half_toggle) and stroke(center + half_toggle - 1)):
         raise RuntimeError("owned sidebar rail edge or focused toggle is not visible")
+    sidebar_rail_x11_body(w, h, pixels, rail, row, page, phase)
 
 
 def chrome_profile(name):
@@ -1120,6 +1134,8 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
                 report_windows_known_back_failure(
                     child, log, report, scratch / "known-back.ready", wgc_attempted
                 )
+            if profile in ("sidebar-width-left", "sidebar-width-right") and stage in ("left-rail", "right-rail"):
+                report_sidebar_rail_paint(log, report, stage)
             raise
         finally:
             if linux_sidebar and stage in ("left-dragged", "right-dragged") and stage not in phases:
@@ -1146,6 +1162,31 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
+
+
+def sidebar_rail_paint_marker(tail):
+    markers = {
+        b"Aether owned rail paint: confirmed-current": "confirmed-current",
+        b"Aether owned rail paint: stale": "stale",
+        b"Aether owned rail paint: inconclusive": "inconclusive",
+    }
+    result = "not-observed"
+    for line in tail.split(b"\n")[:-1]:
+        result = markers.get(line.removesuffix(b"\r"), result)
+    return result
+
+
+def report_sidebar_rail_paint(writer, report, phase):
+    paint = "not-observed"
+    try:
+        # Reuse the bounded same-file observation; never print child output.
+        paint = sidebar_rail_paint_marker(read_known_back_file(report, 8192, writer=writer))
+    except (OSError, ValueError):
+        pass
+    try:
+        print(f"Aether: owned sidebar paint phase={phase} first-match={paint}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def focus_owned_sidebar_window(child, xid, lookup, budget):
