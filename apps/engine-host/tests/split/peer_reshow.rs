@@ -128,3 +128,55 @@ fn actual_split_peer_reshow_waits_for_the_first_current_frame() {
         pipe.close();
     });
 }
+
+#[test]
+fn actual_ae02_reselection_returns_current_pixels_in_the_first_frame() {
+    run_host(&["--stream", "--split-v2"], |input, output| {
+        let mut pipe = Pipe::open(input, output);
+        let a = surface(Slot::A);
+        let b = surface(Slot::B);
+        let request = |n| RequestId::new(n).unwrap();
+        let [initial_a, initial_b] = open_visible_pair(&mut pipe, painted, false);
+        let b_frame = initial_b.unwrap();
+
+        let extent = Extent::new(640, 90).unwrap();
+        let viewport = Viewport::new(extent, 1.).unwrap();
+        pipe.send(Command::Change(request(4), Change::Resize(a, viewport)));
+        pipe.expect_event_with_credits_held(Event::Applied(request(4)));
+        pipe.ack(initial_a.unwrap());
+        let before = next_frame(&mut pipe);
+        let before_key = before.key();
+        assert_eq!(before_key.tag.surface.view, a.view);
+        assert_eq!(before_key.tag.surface.size, SizeGeneration::new(2).unwrap());
+        assert_eq!(before.extent(), extent);
+        assert!(reflowed_card(&before), "the initial resize must reflow A");
+
+        // Leave both old leases held through the switch, hide and reselect.
+        // A returns as the only visible slot, not via SetSplit(true).
+        for (number, change) in [
+            (5, Change::Select(b.view)),
+            (6, Change::SetSplit(false)),
+            (7, Change::Select(a.view)),
+        ] {
+            pipe.send(Command::Change(request(number), change));
+            pipe.expect_event_with_credits_held(Event::Applied(request(number)));
+        }
+
+        pipe.ack(before);
+        let first = next_frame(&mut pipe);
+        let first_key = first.key();
+        assert_eq!(first_key.tag.surface, before_key.tag.surface);
+        assert!(first_key.tag.sequence > before_key.tag.sequence);
+        assert_eq!(first.extent(), extent);
+        assert!(
+            reflowed_card(&first),
+            "first wire frame after selecting A lacks its CSS edge: sequence={}->{} class={}",
+            before_key.tag.sequence.get(),
+            first_key.tag.sequence.get(),
+            failed_peer_pixel_class(first.rgba(), extent),
+        );
+        pipe.ack(first);
+        pipe.ack(b_frame);
+        pipe.close();
+    });
+}
