@@ -738,7 +738,43 @@ def appearance_x11_pixels(png, receipt, _phase, timeout):
     raise RuntimeError("Appearance focus outline was not visible in the owned X11 chrome")
 
 
+def sidebar_width_receipt(path, pid, phase):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected a regular resized sidebar receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"sidebar-width-v1 ([1-9][0-9]{0,9}) (left-resized|right-resized) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) 264 ([0-9]{1,4}) ([4-7]) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("resized sidebar receipt does not match the owned phase")
+    w, h, x, radius = map(int, match.groups()[2:6])
+    if (not (320 <= w <= 1250 and 240 <= h <= 750 and radius < x < w - radius)
+            or not (x < w // 2 if phase == "left-resized" else x > w // 2)):
+        raise RuntimeError("resized sidebar grip is outside the expected owned pane")
+    return w, h, x, radius, bytes.fromhex(match[7].decode("ascii"))
+
+
+def sidebar_width_x11_pixels(png, receipt, _phase, timeout):
+    w, h, center, radius, accent = receipt
+    width, height, pixels = window_pixels(png, timeout)
+    if (width, height) != (w, h):
+        raise RuntimeError("resized sidebar PNG extent does not match the owned client")
+    strokes = []
+    for x in range(center - radius, center + radius + 1):
+        if all(all(abs(a - b) <= 12 for a, b in zip(pixels[i:i + 3], accent))
+               for i in ((y * w + x) * 3 for y in range(h // 2 - 10, h // 2 + 11))):
+            strokes.append(x)
+    if not strokes or strokes[-1] - strokes[0] < 3:
+        raise RuntimeError("focused resized sidebar grip is not visible in the owned X11 frame")
+
+
 def chrome_profile(name):
+    if name in ("sidebar-width-left", "sidebar-width-right"):
+        side = name.rsplit("-", 1)[1]
+        phases = ((side + "-resized", STAGES[0][1]),)
+        proof = f"Aether: stock {side.title()} sidebar arrow resize and restored width passed"
+        return (f"--{side}-sidebar-preview", phases, proof, "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR",
+                "--sidebar-width", sidebar_width_receipt, sidebar_width_x11_pixels)
     if name == "appearance":
         stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
         proof = "Aether: owned Appearance selected and Escape-restored focus captured"
@@ -922,27 +958,28 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     if report.stat().st_size > 65536:
         raise RuntimeError("unexpected verbose owned chrome test output")
     text = report.read_text(encoding="utf-8")
-    if profile != "appearance":
+    private = profile in ("appearance", "sidebar-width-left", "sidebar-width-right")
+    if not private:
         print(text, end="")
     if text.splitlines().count(proof) != 1:
         raise RuntimeError(f"missing native {profile} success marker")
-    if profile == "appearance":
+    if private:
         print(proof)
     if len({(p["width"], p["height"]) for p in phases.values()}) != 1:
         raise RuntimeError("owned chrome window extent changed between capture phases")
     return scratch, phases, dict(pid=child.pid, window=locked_window)
 
 
-def chrome_leaf(palette, appearance):
-    return ("aether-owned-appearance-focus" if appearance else
+def chrome_leaf(palette, appearance, sidebar_width=False):
+    return ("aether-owned-sidebar-width" if sidebar_width else "aether-owned-appearance-focus" if appearance else
             "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup")
 
 
-def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=False, appearance=False):
+def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=False, appearance=False, sidebar_width=False):
     require_toolbar_host("Windows" if windows else "Linux")
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     directory = directory.resolve(strict=True)
-    leaf = chrome_leaf(palette, appearance)
+    leaf = chrome_leaf(palette, appearance, sidebar_width)
     if (directory == temp or not directory.is_relative_to(temp)
             or output != temp / leaf or output.exists() or output.is_symlink()):
         raise RuntimeError("owned chrome capture requires new paths below runner temp")
@@ -963,17 +1000,18 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     if wgc:
         figures[wgc] = digest(wgc)
     host = None
-    if palette or appearance:
+    if palette or appearance or sidebar_width:
         host = exact_product(root / "apps/engine-host/target/debug" /
                              ("aether-engine-host.exe" if windows else "aether-engine-host"))
         figures[host] = digest(host)
     env = dict(os.environ, AETHER_THEME="light", AETHER_TOOLBAR_DENSITY="standard")
     for name in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_OWN_WINDOW_CAPTURE_DIR",
                  "AETHER_VIEWPORT", "AETHER_STARTUP_CAPTURE_DIR", "AETHER_PALETTE_CAPTURE_DIR",
-                 "AETHER_APPEARANCE_CAPTURE_DIR"):
+                 "AETHER_APPEARANCE_CAPTURE_DIR", "AETHER_SIDEBAR_WIDTH_CAPTURE_DIR"):
         env.pop(name, None)
     evidence, owners, files = {}, {}, []
-    profiles = ("appearance",) if appearance else ("palette-known", "palette-unknown") if palette else ("startup",)
+    profiles = (("sidebar-width-left", "sidebar-width-right") if sidebar_width else
+                ("appearance",) if appearance else ("palette-known", "palette-unknown") if palette else ("startup",))
     for profile in profiles:
         try:
             scratch, phases, owners[profile] = capture_owned_chrome(directory, smoke, wgc, env, profile)
@@ -995,6 +1033,15 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
                 opened = phase == "opened-standard"
                 entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), expanded=opened,
                              density="standard", focus="selected-standard" if opened else "trigger")
+        if sidebar_width:
+            for phase, entry in phases.items():
+                receipt = scratch / (phase + ".ready")
+                sidebar_width_receipt(receipt, owners[profile]["pid"], phase)
+                files.append(receipt)
+                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), sidebar_width_px=264,
+                             focus="splitter", profile=profile, **owners[profile])
+    if sidebar_width and len({owner["pid"] for owner in owners.values()}) != 2:
+        raise RuntimeError("each resized sidebar side needs its own process")
     if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
         raise RuntimeError("Unknown palette evidence must use its own process")
     if len({item["sha256"] for item in evidence.values()}) != len(evidence):
@@ -1004,7 +1051,7 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     record = dict(pr_head_sha=pr_head, checkout_sha=checkout, capture="WGC" if windows else "private Xvfb/X11",
                   run_id=run_id, run_attempt=attempt, job=job, example_sha256=figures[smoke],
                   capture_sha256=figures[wgc] if wgc else None, phases=evidence)
-    if palette:
+    if palette or sidebar_width:
         record.update(host_sha256=figures[host], processes=owners, accessibility="not established by PNG")
     elif appearance:
         record.update(host_sha256=figures[host], accessibility="not established by PNG", **owners["appearance"])
@@ -1016,6 +1063,8 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     (output / "evidence.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     if palette:
         print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
+    elif sidebar_width:
+        print("Aether: captured both focused resized sidebars in their owned native windows")
     elif appearance:
         print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:
@@ -1026,18 +1075,20 @@ def main(argv):
     palette = argv == ["--palette-history-preview"]
     toolbar = argv == ["--startup-toolbar"]
     appearance = argv == ["--appearance-focus-preview"]
+    sidebar_width = argv == ["--sidebar-width-preview"]
     if argv in (["--startup-toolbar-windows"], ["--palette-history-preview-windows"],
-                ["--appearance-focus-preview-windows"]):
+                ["--appearance-focus-preview-windows"], ["--sidebar-width-preview-windows"]):
         palette = argv == ["--palette-history-preview-windows"]
         appearance = argv == ["--appearance-focus-preview-windows"]
+        sidebar_width = argv == ["--sidebar-width-preview-windows"]
         require_toolbar_host("Windows")
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
         pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
-        leaf = chrome_leaf(palette, appearance)
+        leaf = chrome_leaf(palette, appearance, sidebar_width)
         with tempfile.TemporaryDirectory(prefix=leaf + "-", dir=runner_temp) as temp:
             run_toolbar(Path(temp), runner_temp / leaf, pr_head, checkout, windows=True,
-                        palette=palette, appearance=appearance)
+                        palette=palette, appearance=appearance, sidebar_width=sidebar_width)
         return
     sidebar = argv == ["--sidebar-preview"]
     fixture = argv == ["--split-preview-fixture"]
@@ -1052,20 +1103,23 @@ def main(argv):
         if mode == "--appearance-focus-inside":
             run_toolbar(Path(directory), Path(output), pr_head, checkout, appearance=True)
             return
+        if mode == "--sidebar-width-inside":
+            run_toolbar(Path(directory), Path(output), pr_head, checkout, sidebar_width=True)
+            return
         if mode == "--split-fixture-inside":
             run_split(Path(directory), Path(output), pr_head, checkout, fixture=True)
             return
         if mode in modes:
             modes[mode](Path(directory), Path(output), pr_head, checkout)
             return
-    if ((argv and not (sidebar or split or toolbar or palette or appearance)) or os.environ.get("GITHUB_ACTIONS") != "true"
+    if ((argv and not (sidebar or split or toolbar or palette or appearance or sidebar_width)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
-    if toolbar or palette or appearance:
+    if toolbar or palette or appearance or sidebar_width:
         require_toolbar_host("Linux")
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     output = (Path.cwd().resolve() / "target/servo-evidence/sidebar-preview"
-              if sidebar else runner_temp / (chrome_leaf(palette, appearance) if toolbar or palette or appearance
+              if sidebar else runner_temp / (chrome_leaf(palette, appearance, sidebar_width) if toolbar or palette or appearance or sidebar_width
                                              else "aether-owned-ae02-split" if split else "aether-history-screens"))
     if output.exists() or output.is_symlink():
         raise RuntimeError("capture destination must not already exist")
@@ -1073,7 +1127,8 @@ def main(argv):
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     if not re.fullmatch(r"[a-f0-9]{40}", checkout) or not re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head):
         raise RuntimeError("invalid stock window checkout provenance")
-    profile = ("appearance-focus" if appearance else "palette-history" if palette else "startup-toolbar" if toolbar
+    profile = ("sidebar-width" if sidebar_width else "appearance-focus" if appearance
+               else "palette-history" if palette else "startup-toolbar" if toolbar
                else "sidebar" if sidebar else "split" if split else "history")
     with tempfile.TemporaryDirectory(prefix=f"aether-stock-{profile}-", dir=runner_temp) as temp:
         directory = Path(temp)
@@ -1096,19 +1151,19 @@ def main(argv):
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                          "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
                 env[name] = os.environ[name]
-        if toolbar or palette or appearance:
+        if toolbar or palette or appearance or sidebar_width:
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ENVIRONMENT", "RUNNER_TEMP",
                          "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
                 env[name] = os.environ[name]
             env["GPUI_X11_SCALE_FACTOR"] = "1"
         inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside",
                  "startup-toolbar": "--startup-toolbar-inside", "palette-history": "--palette-history-inside",
-                 "appearance-focus": "--appearance-focus-inside"}[profile]
+                 "appearance-focus": "--appearance-focus-inside", "sidebar-width": "--sidebar-width-inside"}[profile]
         if fixture:
             inner = "--split-fixture-inside"
             env["AETHER_AE02_STOCK_HOST_SHA256"] = os.environ["AETHER_AE02_STOCK_HOST_SHA256"]
         # The added stock smoke has its own deadline; the capture keeps its original limits.
-        limit = "49s" if palette else "26s" if toolbar or appearance else "136s" if fixture else "78s" if split else "65s"
+        limit = "49s" if palette or sidebar_width else "26s" if toolbar or appearance else "136s" if fixture else "78s" if split else "65s"
         sp.run(["timeout", "--kill-after=4s", limit, "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
                 inner,

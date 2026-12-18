@@ -1178,6 +1178,10 @@ async fn check_sidebar(
     let mut row_focus: Option<FocusHandle> = None;
     let mut before_resize = None;
     let mut expected_viewport = None;
+    let mut capture = std::env::var_os("AETHER_SIDEBAR_WIDTH_CAPTURE_DIR").map(|_| {
+        startup::capture::WindowCapture::sidebar_width_from_hosted_ci()
+            .expect("private hosted sidebar width capture")
+    });
     let mut hit = None;
     while Instant::now() < deadline {
         cx.background_executor()
@@ -1339,6 +1343,13 @@ async fn check_sidebar(
                             .is_none(),
                         "the splitter never overlaps WebContent input"
                     );
+                    if let Some(capture) = &mut capture
+                        && !capture
+                            .sidebar_width_checkpoint(side, window, panel.current, grip_x)
+                            .expect("same-window sidebar width capture acknowledgement")
+                    {
+                        return None;
+                    }
                     before_resize = page.frame.as_ref().map(|frame| frame.id);
                     window.resize(size(px(480.), px(480.)));
                     stage = "narrow";
