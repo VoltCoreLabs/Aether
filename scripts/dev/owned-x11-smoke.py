@@ -703,7 +703,48 @@ def palette_x11_pixels(png, receipt, phase, timeout):
         raise RuntimeError("owned Unknown palette PNG did not show the unfiltered command list")
 
 
+def appearance_receipt(path, pid, phase):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("expected a regular Appearance readiness receipt")
+    with path.open("rb") as stream:
+        raw = stream.read(161)
+    match = re.fullmatch(rb"appearance-v1 ([1-9][0-9]{0,9}) (opened-standard|escaped-trigger) "
+                         rb"([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,3}) ([0-9]{1,3}) ([0-9a-f]{6})\n", raw)
+    if match is None or int(match[1]) != pid or match[2].decode("ascii") != phase:
+        raise RuntimeError("Appearance receipt mismatches the owned focus phase")
+    width, height, top, bottom = map(int, match.groups()[2:6])
+    if (not (320 <= width <= 1250 and 240 <= height <= 750 and top + 24 <= bottom <= height // 2)
+            or (top < 24 if phase == "opened-standard" else top != 0)):
+        raise RuntimeError("invalid Appearance owned focus band")
+    return width, height, top, bottom, bytes.fromhex(match[7].decode("ascii"))
+
+
+def appearance_x11_pixels(png, receipt, _phase, timeout):
+    width, height, top, bottom, accent = receipt
+    w, h, pixels = window_pixels(png, timeout)
+    if (w, h) != (width, height):
+        raise RuntimeError("owned X11 Appearance extent does not match the full PNG")
+    first = None
+    for y in range(top, bottom):
+        run = 0
+        for offset in range(y * width * 3, (y + 1) * width * 3, 3):
+            pixel = pixels[offset:offset + 3]
+            run = run + 1 if all(abs(a - b) <= 12 for a, b in zip(pixel, accent)) else 0
+            if run >= 10:
+                if first is not None and y - first >= 14:
+                    return
+                first = y if first is None else first
+                break
+    raise RuntimeError("Appearance focus outline was not visible in the owned X11 chrome")
+
+
 def chrome_profile(name):
+    if name == "appearance":
+        stages = (("opened-standard", STAGES[0][1]), ("escaped-trigger", STAGES[0][1]))
+        proof = "Aether: owned Appearance selected and Escape-restored focus captured"
+        return ("--appearance-keyboard-focus-capture-ci", stages, proof,
+                "AETHER_APPEARANCE_CAPTURE_DIR", "--appearance-focus",
+                appearance_receipt, appearance_x11_pixels)
     if name == "startup":
         return ("--startup-toolbar-capture-ci", _TOOLBAR_PHASES, _TOOLBAR_PROOF,
                 "AETHER_STARTUP_CAPTURE_DIR", "--toolbar-startup", toolbar_receipt, toolbar_x11_pixels)
@@ -889,11 +930,16 @@ def capture_owned_chrome(directory, smoke, wgc, base_env, profile):
     return scratch, phases, dict(pid=child.pid, window=locked_window)
 
 
-def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=False):
+def chrome_leaf(palette, appearance):
+    return ("aether-owned-appearance-focus" if appearance else
+            "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup")
+
+
+def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=False, appearance=False):
     require_toolbar_host("Windows" if windows else "Linux")
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     directory = directory.resolve(strict=True)
-    leaf = "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup"
+    leaf = chrome_leaf(palette, appearance)
     if (directory == temp or not directory.is_relative_to(temp)
             or output != temp / leaf or output.exists() or output.is_symlink()):
         raise RuntimeError("owned chrome capture requires new paths below runner temp")
@@ -914,16 +960,18 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     if wgc:
         figures[wgc] = digest(wgc)
     host = None
-    if palette:
+    if palette or appearance:
         host = exact_product(root / "apps/engine-host/target/debug" /
                              ("aether-engine-host.exe" if windows else "aether-engine-host"))
         figures[host] = digest(host)
     env = dict(os.environ, AETHER_THEME="light", AETHER_TOOLBAR_DENSITY="standard")
     for name in ("AETHER_ENGINE_HOST", "AETHER_WEBVIEW", "AETHER_OWN_WINDOW_CAPTURE_DIR",
-                 "AETHER_VIEWPORT", "AETHER_STARTUP_CAPTURE_DIR", "AETHER_PALETTE_CAPTURE_DIR"):
+                 "AETHER_VIEWPORT", "AETHER_STARTUP_CAPTURE_DIR", "AETHER_PALETTE_CAPTURE_DIR",
+                 "AETHER_APPEARANCE_CAPTURE_DIR"):
         env.pop(name, None)
     evidence, owners, files = {}, {}, []
-    for profile in ("palette-known", "palette-unknown") if palette else ("startup",):
+    profiles = ("appearance",) if appearance else ("palette-known", "palette-unknown") if palette else ("startup",)
+    for profile in profiles:
         try:
             scratch, phases, owners[profile] = capture_owned_chrome(directory, smoke, wgc, env, profile)
         except (OSError, RuntimeError, sp.SubprocessError) as error:
@@ -936,6 +984,14 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
             history = {"known-back": "10", "known-forward": "01", "unknown": "unknown"}
             for phase, entry in phases.items():
                 entry.update(profile=profile, history=history[phase], **owners[profile])
+        if appearance:
+            for phase, entry in phases.items():
+                receipt = scratch / (phase + ".ready")
+                appearance_receipt(receipt, owners[profile]["pid"], phase)
+                files.append(receipt)
+                opened = phase == "opened-standard"
+                entry.update(receipt=receipt.name, receipt_sha256=digest(receipt), expanded=opened,
+                             density="standard", focus="selected-standard" if opened else "trigger")
     if palette and owners["palette-known"]["pid"] == owners["palette-unknown"]["pid"]:
         raise RuntimeError("Unknown palette evidence must use its own process")
     if len({item["sha256"] for item in evidence.values()}) != len(evidence):
@@ -947,6 +1003,8 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
                   capture_sha256=figures[wgc] if wgc else None, phases=evidence)
     if palette:
         record.update(host_sha256=figures[host], processes=owners, accessibility="not established by PNG")
+    elif appearance:
+        record.update(host_sha256=figures[host], accessibility="not established by PNG", **owners["appearance"])
     else:
         record.update(**owners["startup"])
     output.mkdir(mode=0o700)
@@ -955,6 +1013,8 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
     (output / "evidence.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     if palette:
         print("Aether: captured Known Back, Known Forward and Unknown in owned native palette windows")
+    elif appearance:
+        print("Aether: captured selected Appearance and Escape-restored trigger in one owned native window")
     else:
         print("Aether: captured held and ready startup toolbar in one owned native window")
 
@@ -962,15 +1022,19 @@ def run_toolbar(directory, output, pr_head, checkout, windows=False, palette=Fal
 def main(argv):
     palette = argv == ["--palette-history-preview"]
     toolbar = argv == ["--startup-toolbar"]
-    if argv in (["--startup-toolbar-windows"], ["--palette-history-preview-windows"]):
+    appearance = argv == ["--appearance-focus-preview"]
+    if argv in (["--startup-toolbar-windows"], ["--palette-history-preview-windows"],
+                ["--appearance-focus-preview-windows"]):
         palette = argv == ["--palette-history-preview-windows"]
+        appearance = argv == ["--appearance-focus-preview-windows"]
         require_toolbar_host("Windows")
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
         pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
-        leaf = "aether-owned-palette-history" if palette else "aether-owned-toolbar-startup"
+        leaf = chrome_leaf(palette, appearance)
         with tempfile.TemporaryDirectory(prefix=leaf + "-", dir=runner_temp) as temp:
-            run_toolbar(Path(temp), runner_temp / leaf, pr_head, checkout, windows=True, palette=palette)
+            run_toolbar(Path(temp), runner_temp / leaf, pr_head, checkout, windows=True,
+                        palette=palette, appearance=appearance)
         return
     sidebar = argv == ["--sidebar-preview"]
     fixture = argv == ["--split-preview-fixture"]
@@ -982,29 +1046,31 @@ def main(argv):
         if mode == "--palette-history-inside":
             run_toolbar(Path(directory), Path(output), pr_head, checkout, palette=True)
             return
+        if mode == "--appearance-focus-inside":
+            run_toolbar(Path(directory), Path(output), pr_head, checkout, appearance=True)
+            return
         if mode == "--split-fixture-inside":
             run_split(Path(directory), Path(output), pr_head, checkout, fixture=True)
             return
         if mode in modes:
             modes[mode](Path(directory), Path(output), pr_head, checkout)
             return
-    if ((argv and not (sidebar or split or toolbar or palette)) or os.environ.get("GITHUB_ACTIONS") != "true"
+    if ((argv and not (sidebar or split or toolbar or palette or appearance)) or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_OS") != "Linux"):
         raise RuntimeError("owned window capture is only for the Linux CI step")
-    if toolbar or palette:
+    if toolbar or palette or appearance:
         require_toolbar_host("Linux")
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     output = (Path.cwd().resolve() / "target/servo-evidence/sidebar-preview"
-              if sidebar else runner_temp / ("aether-owned-palette-history" if palette else
-                                             "aether-owned-toolbar-startup" if toolbar else
-                                             "aether-owned-ae02-split" if split else "aether-history-screens"))
+              if sidebar else runner_temp / (chrome_leaf(palette, appearance) if toolbar or palette or appearance
+                                             else "aether-owned-ae02-split" if split else "aether-history-screens"))
     if output.exists() or output.is_symlink():
         raise RuntimeError("capture destination must not already exist")
     checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True).strip()
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     if not re.fullmatch(r"[a-f0-9]{40}", checkout) or not re.fullmatch(r"[a-f0-9]{40}|not-a-pr", pr_head):
         raise RuntimeError("invalid stock window checkout provenance")
-    profile = ("palette-history" if palette else "startup-toolbar" if toolbar
+    profile = ("appearance-focus" if appearance else "palette-history" if palette else "startup-toolbar" if toolbar
                else "sidebar" if sidebar else "split" if split else "history")
     with tempfile.TemporaryDirectory(prefix=f"aether-stock-{profile}-", dir=runner_temp) as temp:
         directory = Path(temp)
@@ -1027,18 +1093,19 @@ def main(argv):
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                          "GITHUB_JOB", "AETHER_AE02_EXAMPLE_SHA256", "AETHER_AE02_HOST_SHA256"):
                 env[name] = os.environ[name]
-        if toolbar or palette:
+        if toolbar or palette or appearance:
             for name in ("GITHUB_ACTIONS", "RUNNER_OS", "RUNNER_ENVIRONMENT", "RUNNER_TEMP",
                          "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
                 env[name] = os.environ[name]
             env["GPUI_X11_SCALE_FACTOR"] = "1"
         inner = {"sidebar": "--sidebar-inside", "split": "--split-inside", "history": "--inside",
-                 "startup-toolbar": "--startup-toolbar-inside", "palette-history": "--palette-history-inside"}[profile]
+                 "startup-toolbar": "--startup-toolbar-inside", "palette-history": "--palette-history-inside",
+                 "appearance-focus": "--appearance-focus-inside"}[profile]
         if fixture:
             inner = "--split-fixture-inside"
             env["AETHER_AE02_STOCK_HOST_SHA256"] = os.environ["AETHER_AE02_STOCK_HOST_SHA256"]
         # The added stock smoke has its own deadline; the capture keeps its original limits.
-        limit = "49s" if palette else "26s" if toolbar else "136s" if fixture else "78s" if split else "65s"
+        limit = "49s" if palette else "26s" if toolbar or appearance else "136s" if fixture else "78s" if split else "65s"
         sp.run(["timeout", "--kill-after=4s", limit, "xvfb-run", "-a", "-f", str(auth), "-s",
                 "-screen 0 1280x800x24 -nolisten tcp", sys.executable, "-u", str(Path(__file__).resolve()),
                 inner,

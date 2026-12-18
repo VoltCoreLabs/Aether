@@ -1,7 +1,10 @@
 //! Exercise only the native "Appearance" disclosure in an owned hosted window.
 use super::{
     ContentSurface, EngineLaunch, StartPage, StreamRoute, TabId, bind_chrome_keys,
-    density::ToolbarDensity, history_press, toolbar,
+    density::ToolbarDensity,
+    history_press,
+    startup::capture::{Phase, WindowCapture},
+    toolbar,
 };
 use gpui::{App, AppContext, Bounds, Entity, Window, WindowBounds, WindowOptions, px, size};
 use std::cell::Cell;
@@ -10,11 +13,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const ARG: &str = "--appearance-keyboard-focus-ci";
+const CAPTURE_ARG: &str = "--appearance-keyboard-focus-capture-ci";
+const CAPTURE_PROOF: &str = "Aether: owned Appearance selected and Escape-restored focus captured";
 const PROOF: &str = "Aether: Appearance opened on the selected density, Tab escaped, selection and Escape restored focus";
 
 pub(super) fn try_run() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !args.iter().any(|arg| arg == ARG) {
+    let capture_ci = args.iter().any(|arg| arg == CAPTURE_ARG);
+    if !capture_ci && !args.iter().any(|arg| arg == ARG) {
         return false;
     }
     let platform = if cfg!(windows) { "Windows" } else { "Linux" };
@@ -43,6 +49,11 @@ pub(super) fn try_run() -> bool {
         executable,
         report_history: false,
     };
+    let mut capture = capture_ci.then(|| FocusCapture {
+        files: WindowCapture::appearance_from_hosted_ci()
+            .expect("private hosted Appearance capture"),
+        state: None,
+    });
     let passed = Rc::new(Cell::new(false));
     let finished = passed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -69,13 +80,19 @@ pub(super) fn try_run() -> bool {
                 let ready = cx
                     .update_window(handle.into(), |_, window, cx| {
                         window.draw(cx).clear(cx);
-                        if !window.is_visible()
-                            || page.read(cx).content_surface() != ContentSurface::Live
-                            || page.read(cx).local_origin.is_none()
-                        {
-                            return false;
+                        if let Some(probe) = &mut capture {
+                            if !probe.poll(&page, window, cx) {
+                                return false;
+                            }
+                        } else {
+                            if !window.is_visible()
+                                || page.read(cx).content_surface() != ContentSurface::Live
+                                || page.read(cx).local_origin.is_none()
+                            {
+                                return false;
+                            }
+                            exercise(&page, window, cx);
                         }
-                        exercise(&page, window, cx);
                         window.remove_window();
                         true
                     })
@@ -96,7 +113,7 @@ pub(super) fn try_run() -> bool {
         passed.get(),
         "native Appearance focus probe did not complete"
     );
-    println!("{PROOF}");
+    println!("{}", if capture_ci { CAPTURE_PROOF } else { PROOF });
     true
 }
 
@@ -104,6 +121,77 @@ fn press(window: &mut Window, cx: &mut App, key: &'static str) {
     history_press(window, cx, key, None);
     window.refresh();
     window.draw(cx).clear(cx);
+}
+
+struct FocusCapture {
+    files: WindowCapture,
+    state: Option<(String, StreamRoute, Phase)>,
+}
+
+impl FocusCapture {
+    fn poll(&mut self, page: &Entity<StartPage>, window: &mut Window, cx: &mut App) -> bool {
+        use ToolbarDensity::Standard;
+
+        if self.state.is_none() {
+            let initial = page.read(cx);
+            if !window.is_visible()
+                || initial.content_surface() != ContentSurface::Live
+                || initial.local_origin.is_none()
+            {
+                return false;
+            }
+            assert!(initial.address_focus.is_focused(window));
+            assert_eq!(initial.toolbar_density, Standard);
+            let address = initial.address.clone();
+            let route = StreamRoute {
+                binding: initial
+                    .registry
+                    .for_tab(initial.tab)
+                    .expect("owned live stock binding"),
+                epoch: initial.registry.engine_epoch(),
+            };
+            for key in ["tab", "tab"] {
+                press(window, cx, key);
+            }
+            let chrome = &page.read(cx).appearance;
+            assert!(!chrome.expanded && chrome.trigger.is_focused(window));
+            press(window, cx, "enter");
+            self.state = Some((address, route, Phase::AppearanceOpened));
+        }
+
+        let (address, route, phase) = self.state.as_mut().expect("capture binding recorded");
+        let live = page.read(cx);
+        assert!(live.address == *address && route.current(&live.registry, live.tab));
+        assert_eq!(live.content_surface(), ContentSurface::Live);
+        assert_eq!(live.toolbar_density, Standard);
+        let opened = *phase == Phase::AppearanceOpened;
+        assert_eq!(live.appearance.expanded, opened);
+        let focus = if opened {
+            live.appearance.density_focus(Standard)
+        } else {
+            &live.appearance.trigger
+        };
+        assert!(
+            focus.is_focused(window),
+            "Appearance lost the expected focus before capture"
+        );
+
+        let toolbar_height = live.toolbar_density.metrics().height;
+        let content_top = f32::from(live.bounds.get().origin.y);
+        if !self
+            .files
+            .appearance_checkpoint(*phase, window, toolbar_height, content_top)
+            .expect("exact same-window Appearance capture acknowledgement")
+        {
+            return false;
+        }
+        if opened {
+            press(window, cx, "escape");
+            *phase = Phase::AppearanceRestored;
+            return false;
+        }
+        true
+    }
 }
 
 fn exercise(page: &Entity<StartPage>, window: &mut Window, cx: &mut App) {
