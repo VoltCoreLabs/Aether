@@ -300,3 +300,74 @@ fn primary_rebinding_and_engine_exit_invalidate_the_pending_peer_even_on_id_reus
             .eq([(window(), tab(2))])
     );
 }
+
+#[test]
+fn fresh_lazy_peer_waits_for_the_reopened_primary_binding() {
+    let (mut state, saved, split) = restored(tab(2));
+    let active = (window(), tab(2));
+    let peer = (window(), tab(1));
+    let mut registry = Registry::default();
+    let old = registry.bind(&state, active.0, active.1, view(1)).unwrap();
+    // A transactional clone still has the same opening.
+    assert_eq!(
+        registry.visible_binding(&state.clone(), window(), 1),
+        Some(old)
+    );
+    assert!(saved.lazy_candidates(&state, &registry).eq([peer]));
+
+    for command in [
+        CloseTab {
+            window_id: active.0,
+            tab_id: active.1,
+        },
+        RestoreClosedTab {
+            window_id: active.0,
+            tab_id: active.1,
+        },
+        SetSplit {
+            window_id: active.0,
+            split: Some(split),
+        },
+        ActivateTab {
+            window_id: active.0,
+            tab_id: active.1,
+        },
+    ] {
+        state.dispatch(command).unwrap();
+    }
+    let visible = state.window(window()).unwrap().visible_layout().unwrap();
+    assert_eq!(visible.split(), Some(split));
+    assert_eq!(visible.focused_tab(), active.1);
+    // Keep ownership of the physical binding until the host detaches it.
+    assert_eq!(registry.for_tab(active.1), Some(old));
+    assert_eq!(registry.lookup(view(1)), Some(old));
+    // But that retained binding is not live for the new model opening.
+    assert_eq!(registry.visible_binding(&state, window(), 1), None);
+    assert!(saved.lazy_candidates(&state, &registry).next().is_none());
+    assert!(matches!(
+        saved.begin_lazy_binding(&state, &mut registry, peer),
+        Err(Stale)
+    ));
+
+    assert!(registry.detach(old));
+    assert!(saved.lazy_candidates(&state, &registry).eq([active]));
+    let request = saved
+        .begin_lazy_binding(&state, &mut registry, active)
+        .unwrap();
+    let current = saved
+        .bind_lazy_candidate(&state, &mut registry, &request, view(1))
+        .unwrap();
+    assert_ne!(current, old);
+    assert_eq!(registry.visible_binding(&state, window(), 1), Some(current));
+    assert!(saved.lazy_candidates(&state, &registry).eq([peer]));
+    let request = saved
+        .begin_lazy_binding(&state, &mut registry, peer)
+        .unwrap();
+    let peer_binding = saved
+        .bind_lazy_candidate(&state, &mut registry, &request, view(2))
+        .unwrap();
+    assert_eq!(
+        registry.visible_binding(&state, window(), 0),
+        Some(peer_binding)
+    );
+}

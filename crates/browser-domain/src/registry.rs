@@ -69,10 +69,17 @@ pub enum RegistryError {
     Exhausted,
 }
 
+struct BoundOpening {
+    binding: Binding,
+    // Preserve identity without retaining the live opening or its resources.
+    // The weak reference also keeps its allocation address from being reused.
+    opening: Weak<()>,
+}
+
 #[derive(Default)]
 pub struct Registry {
     owner: RegistryId,
-    by_tab: HashMap<TabId, Binding>,
+    by_tab: HashMap<TabId, BoundOpening>,
     by_view: HashMap<ViewId, Binding>,
     // One current preparation per window. Dropping its token abandons the
     // work without retaining a window, tab or host resource in the registry.
@@ -150,7 +157,13 @@ impl Registry {
             view,
             generation: self.next()?,
         };
-        self.by_tab.insert(tab, binding);
+        self.by_tab.insert(
+            tab,
+            BoundOpening {
+                binding,
+                opening: Arc::downgrade(&model.opening),
+            },
+        );
         self.by_view.insert(view, binding);
         // Consume only on success, including an ordinary bind of this tab.
         if self
@@ -165,12 +178,15 @@ impl Registry {
     pub fn lookup(&self, view: ViewId) -> Option<Binding> {
         self.by_view.get(&view).copied()
     }
+    /// Look up the retained binding by numeric tab ID for ownership/cleanup.
+    /// The binding may still be retained after that tab opening closed.
     pub fn for_tab(&self, tab: TabId) -> Option<Binding> {
-        self.by_tab.get(&tab).copied()
+        self.by_tab.get(&tab).map(|bound| bound.binding)
     }
-    /// Resolve a live binding for a zero-based pane in the model's current
-    /// display order, using the same model passed to [`Self::bind`].
-    /// An empty or unbound pane has no target; another pane never fills it.
+    /// Resolve a binding for the pane's exact live tab opening in current
+    /// display order. A retained view for a closed opening is not live
+    /// again when a new tab opening reuses the same tab ID. An empty or
+    /// unbound pane has no target; another pane never fills it.
     /// This does not activate a view or prove it is ready to paint.
     pub fn visible_binding(
         &self,
@@ -179,7 +195,12 @@ impl Registry {
         pane: usize,
     ) -> Option<Binding> {
         let tab = *state.window(window)?.visible_layout()?.tabs().get(pane)?;
-        self.for_tab(tab).filter(|binding| binding.window == window)
+        let model = state.tab(tab)?;
+        let bound = self.by_tab.get(&tab)?;
+        (model.window_id() == window
+            && bound.binding.window == window
+            && std::ptr::eq(bound.opening.as_ptr(), Arc::as_ptr(&model.opening)))
+        .then_some(bound.binding)
     }
 
     /// Check the model's target immediately before dispatching input. `pane`
@@ -271,8 +292,8 @@ impl Registry {
         let mut retired: Vec<_> = self
             .by_tab
             .values()
+            .map(|bound| bound.binding)
             .filter(|binding| binding.window == window)
-            .copied()
             .collect();
         retired.sort_unstable_by_key(|binding| binding.tab);
         for &binding in &retired {
