@@ -206,6 +206,7 @@ struct PageKeyProgress {
     committed_about: bool,
     frames_read: usize,
     stages: [PageKeyFrames; 3],
+    summary_reported: bool,
 }
 
 impl PageKeyProgress {
@@ -237,6 +238,10 @@ impl PageKeyProgress {
         }
     }
 
+    fn take_summary(&mut self) -> Option<String> {
+        (!std::mem::replace(&mut self.summary_reported, true)).then(|| self.summary())
+    }
+
     fn summary(&self) -> String {
         let [first, down, up] = &self.stages;
         // AE01 does not carry a generation. Ordinal counts only stdout frames
@@ -247,6 +252,41 @@ impl PageKeyProgress {
              FirstFrame={first:?}; Down={down:?}; Up={up:?}",
             self.stage, self.committed_about, self.frames_read, self.startup
         )
+    }
+}
+
+fn report_page_key_progress(progress: &Mutex<PageKeyProgress>) {
+    let report = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take_summary();
+    if let Some(report) = report {
+        eprintln!("{report}");
+    }
+}
+
+#[test]
+fn page_key_read_failure_reports_only_once_before_or_after_local_commit() {
+    for committed_about in [false, true] {
+        let mut progress = PageKeyProgress {
+            stage: Some(PageKeyStage::FirstFrame),
+            committed_about,
+            ..PageKeyProgress::default()
+        };
+        if committed_about {
+            progress.record(PageKeyStage::FirstFrame, (320, 176), Some(None), None);
+        }
+
+        let report = progress.take_summary().expect("first failure report");
+        let observed = usize::from(committed_about);
+        assert!(report.contains(&format!(
+            "stage=Some(FirstFrame) committed_about={committed_about} frames_read={observed}"
+        )));
+        assert!(report.contains(&format!("eligible: {observed}, with_badge: 0")));
+        assert!(
+            progress.take_summary().is_none(),
+            "watchdog cannot report twice"
+        );
     }
 }
 
@@ -370,8 +410,11 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
             let mut badge_at = |stage, wanted: &dyn Fn(usize) -> bool| {
                 driver_progress.lock().unwrap().stage = Some(stage);
                 loop {
-                    let packet = legacy::read_packet(&mut output)
-                        .unwrap_or_else(|error| panic!("AE01 {stage:?} read failed: {error}"));
+                    let packet = legacy::read_packet(&mut output).unwrap_or_else(|error| {
+                        // The host may exit before the outer watchdog fires.
+                        report_page_key_progress(&driver_progress);
+                        panic!("AE01 {stage:?} read failed: {:?}", error.kind());
+                    });
                     match packet {
                         Packet::Event(text) if text == PAGE_SCROLL_KEYS_EVENT => {
                             panic!("page keys were advertised twice")
@@ -417,13 +460,7 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
             drop(input);
             std::io::copy(&mut output, &mut std::io::sink()).unwrap();
         },
-        || {
-            let context = progress
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .summary();
-            eprintln!("{context}");
-        },
+        || report_page_key_progress(&progress),
     );
 }
 
