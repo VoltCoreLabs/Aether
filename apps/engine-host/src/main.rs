@@ -3,6 +3,8 @@ mod local_pages;
 mod page_server;
 #[cfg(feature = "split-v2")]
 mod split_stream;
+#[cfg(feature = "split-v2")]
+mod viewport_budget;
 
 use ae01_resize::{Output, Pixels, ResizePaint};
 use browser_engine::BrowserEngine;
@@ -32,7 +34,9 @@ fn main() {
 
 #[cfg(feature = "split-v2")]
 fn run_split_stream() {
-    if let Err(error) = split_stream::run() {
+    let run = viewport_budget::ViewportProfile::from_split_tail(std::env::args_os().skip(3))
+        .and_then(split_stream::run);
+    if let Err(error) = run {
         eprintln!("AE02 host: {error}");
         std::process::exit(1);
     }
