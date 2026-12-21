@@ -37,8 +37,14 @@ pub(super) fn reveal_after_visibility_change(
     let Some(binding) = visible else {
         return Ok(None);
     };
+    // A closed slot may still have the prior incarnation's publication.
+    // It does not establish readiness for the same slot's newer binding.
     let needs_fence = published == Some(binding)
-        || (matches!(policy, RevealPolicy::FirstSplitPeer) && published.is_none());
+        || (matches!(policy, RevealPolicy::FirstSplitPeer)
+            && published.is_none_or(|last| {
+                last.surface.view.slot == binding.surface.view.slot
+                    && last.surface.view.generation < binding.surface.view.generation
+            }));
     if before.is_none() && needs_fence {
         *visibility = visibility
             .checked_add(1)
@@ -313,6 +319,10 @@ mod tests {
         // already-visible view must not start a second screenshot.
         assert!(next(None, Some(a), &mut visibility).is_none());
         assert!(next(Some(peer.binding), None, &mut visibility).is_none());
+        // Past geometry for the same open view is not a new incarnation.
+        let mut old_size = peer.binding;
+        old_size.surface.size = SizeGeneration::new(2).unwrap();
+        assert!(next(None, Some(old_size), &mut visibility).is_none());
         let mark = next(None, None, &mut visibility).expect("fence the first visible split peer");
         assert!(mark == peer);
 
@@ -349,6 +359,43 @@ mod tests {
                 .unwrap(),
             RevealStep::Ready(17),
         ));
+    }
+
+    #[test]
+    fn reopened_split_peer_fences_first_pixels_despite_old_slot_publication() {
+        let old = mark(Slot::B, 1);
+        let mut reopened = old.binding;
+        reopened.surface.view.generation = BindingGeneration::new(2).unwrap();
+        let mut visibility = old.visibility;
+        let new_mark = reveal_after_visibility_change(
+            RevealPolicy::FirstSplitPeer,
+            None,
+            None,
+            Some(reopened),
+            Some(old.binding),
+            &mut visibility,
+        )
+        .unwrap()
+        .expect("a closed peer's pixels cannot satisfy the reopened peer");
+        assert!(
+            new_mark
+                == RevealMark {
+                    binding: reopened,
+                    visibility: 2,
+                }
+        );
+
+        let unchanged = reveal_after_visibility_change(
+            RevealPolicy::FirstSplitPeer,
+            Some(new_mark),
+            Some(reopened),
+            Some(reopened),
+            Some(reopened),
+            &mut visibility,
+        )
+        .unwrap();
+        assert!(unchanged == Some(new_mark));
+        assert_eq!(visibility, 2);
     }
 
     #[test]
