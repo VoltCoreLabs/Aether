@@ -468,6 +468,7 @@ def main(argv=None):
     parser.add_argument("app_sha256")
     parser.add_argument("host_sha256")
     parser.add_argument("--wgc", type=Path)
+    parser.add_argument("--staged-bundle", nargs=2, metavar=("PATH", "RECEIPT_SHA256"))
     parser.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     helper = existing_helpers()
@@ -478,7 +479,31 @@ def main(argv=None):
     runner = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     root = Path.cwd().resolve()
     suffix = ".exe" if windows else ""
-    product = helper.exact_product(root / f"target/debug/aether{suffix}")
+    checkout, tree = sp.check_output(
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True, timeout=3,
+    ).splitlines()
+    bundle_files = None
+    if args.staged_bundle:
+        if os.environ["GITHUB_SHA"] != checkout:
+            raise RuntimeError("staged AE02 bundle must match the test checkout")
+        directory, receipt_sha = args.staged_bundle
+        directory = Path(directory)
+        spec = importlib.util.spec_from_file_location(
+            "aether_hosted_bundle", Path(__file__).with_name("build-local-ae02-bundle.py"),
+        )
+        bundle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bundle)
+        try:
+            bundle_files = bundle.hosted_bundle_files(
+                runner, directory, "Windows" if windows else "Linux", (checkout, tree), receipt_sha,
+            )
+        except (OSError, ValueError):
+            raise RuntimeError("invalid owned stock AE02 bundle receipt") from None
+        product = helper.exact_product(directory / f"aether{suffix}")
+        if args.host != directory / f"aether-engine-host{suffix}":
+            raise RuntimeError("expected the feature host from the owned bundle")
+    else:
+        product = helper.exact_product(root / f"target/debug/aether{suffix}")
     host = helper.exact_product(args.host)
     if args.app != product or host.name != f"aether-engine-host{suffix}":
         raise RuntimeError("expected the literal stock binary and exact feature host")
@@ -486,12 +511,24 @@ def main(argv=None):
         if not host.is_relative_to(runner) or args.wgc != helper.exact_product(
                 root / "target/debug/examples/owned_windows_sidebar_capture.exe"):
             raise RuntimeError("expected the staged owned Windows host and verified WGC product")
-    elif host != root / "apps/engine-host/target/debug/aether-engine-host":
+    elif bundle_files is None and host != root / "apps/engine-host/target/debug/aether-engine-host":
         raise RuntimeError("expected the verified Linux feature host")
-    for expected, path in ((args.app_sha256, product), (args.host_sha256, host)):
-        if not re.fullmatch(r"[0-9a-f]{64}", expected) or helper.digest(path) != expected:
+
+    def checked_digest(path, expected=None):
+        if bundle_files is not None:
+            try:
+                return bundle.verify_bundled_file(path, bundle_files[path], expected)
+            except (OSError, ValueError):
+                raise RuntimeError("stock proof bundle file differs from its owned product") from None
+        actual = helper.digest(path)
+        if expected is not None and actual != expected:
             raise RuntimeError("stock proof products differ from their checked digests")
-    checkout = sp.check_output(["git", "rev-parse", "--verify", "HEAD"], text=True, timeout=3).strip()
+        return actual
+
+    for expected, path in ((args.app_sha256, product), (args.host_sha256, host)):
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise RuntimeError("stock proof products differ from their checked digests")
+        checked_digest(path, expected)
     pr_head = os.environ.get("AETHER_PR_HEAD_SHA") or "not-a-pr"
     helper.verify_toolbar_checkout(pr_head, checkout)
     provenance = dict(checkout_sha=checkout, pr_head_sha=pr_head, desktop_sha256=args.app_sha256,
@@ -503,7 +540,9 @@ def main(argv=None):
             dll = host.with_name(name)
             if dll.resolve(strict=True) != dll or not dll.is_file() or not dll.stat().st_size:
                 raise RuntimeError("stock proof ANGLE DLL is missing from its owned stage")
-            provenance[name + "_sha256"] = helper.digest(dll)
+            provenance[name + "_sha256"] = checked_digest(dll)
+    if args.staged_bundle and (windows or args.inside):
+        print(f"Aether: matching debug AE02 bundle verified tree={tree} receipt_sha256={receipt_sha}", flush=True)
     output = runner / "aether-stock-local-ae02-proof"
     if output.exists() or output.is_symlink():
         raise RuntimeError("stock AE02 proof requires a new output directory")
@@ -533,13 +572,16 @@ def main(argv=None):
             "GPUI_X11_SCALE_FACTOR": "1", "AETHER_OWN_X11_TOKEN": token,
         }
         for key in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
-                    "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "AETHER_PR_HEAD_SHA"):
+                    "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "GITHUB_SHA", "AETHER_PR_HEAD_SHA"):
             if key in os.environ:
                 env[key] = os.environ[key]
-        sp.run(["timeout", "--kill-after=4s", "78s", "xvfb-run", "-a", "-f", str(authority),
-                "-s", "-screen 0 1280x800x24 -nolisten tcp",
-                sys.executable, "-B", str(Path(__file__).resolve()), str(product), str(host),
-                args.app_sha256, args.host_sha256, "--inside", str(directory)], env=env, check=True)
+        command = ["timeout", "--kill-after=4s", "78s", "xvfb-run", "-a", "-f", str(authority),
+                   "-s", "-screen 0 1280x800x24 -nolisten tcp",
+                   sys.executable, "-B", str(Path(__file__).resolve()), str(product), str(host),
+                   args.app_sha256, args.host_sha256, "--inside", str(directory)]
+        if args.staged_bundle:
+            command.extend(["--staged-bundle", *args.staged_bundle])
+        sp.run(command, env=env, check=True)
 
 
 if __name__ == "__main__":
