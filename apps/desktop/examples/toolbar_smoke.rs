@@ -4,6 +4,8 @@ include!("../src/window.rs");
 
 #[path = "toolbar_smoke/sidebar_pointer.rs"]
 mod sidebar_pointer;
+#[path = "toolbar_smoke/sidebar_rail.rs"]
+mod sidebar_rail;
 #[path = "toolbar_smoke/startup.rs"]
 mod startup;
 
@@ -1189,6 +1191,7 @@ async fn check_sidebar(
     let mut before_resize = None;
     let mut expected_viewport = None;
     let mut pointer_end = None;
+    let mut rail_visual = None;
     let mut capture = std::env::var_os("AETHER_SIDEBAR_WIDTH_CAPTURE_DIR").map(|_| {
         startup::capture::WindowCapture::sidebar_width_from_hosted_ci()
             .expect("private hosted sidebar width capture")
@@ -1397,6 +1400,13 @@ async fn check_sidebar(
                         "Aether: stock {side:?} sidebar arrow resize and restored width passed"
                     );
                     if capture.is_none() {
+                        sidebar_rail::check(
+                            &entity,
+                            window,
+                            cx,
+                            side,
+                            retained.expect("owned AE01 route"),
+                        );
                         return Some(true);
                     }
                     before_resize = page.frame.as_ref().map(|frame| frame.id);
@@ -1430,6 +1440,47 @@ async fn check_sidebar(
                     {
                         return None;
                     }
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    rail_visual = Some(sidebar_rail::VisualCheck::collapse(
+                        &entity,
+                        window,
+                        cx,
+                        side,
+                        retained.expect("owned AE01 route"),
+                    ));
+                    stage = "rail-capture";
+                }
+                "rail-capture" => {
+                    let viewport = history_capture_viewport(page, scale, before_resize);
+                    let rail = rail_visual.as_mut().expect("owned rail");
+                    if !rail.observe_paint(page, scale, viewport) {
+                        return None;
+                    }
+                    assert!(start, "rail may not navigate the owned page");
+                    let (toggle_y, page_width) = rail.collapsed(&entity, window, cx);
+                    if !capture
+                        .as_mut()
+                        .expect("private hosted rail capture")
+                        .sidebar_rail_checkpoint(side, window, toggle_y, page_width)
+                        .expect("same-window rail capture acknowledgement")
+                    {
+                        return None;
+                    }
+                    before_resize = page.frame.as_ref().map(|frame| frame.id);
+                    history_press(window, cx, "enter", None);
+                    stage = "rail-restored";
+                }
+                "rail-restored"
+                    if history_capture_viewport(page, scale, before_resize).is_some() =>
+                {
+                    assert!(start, "expansion may not navigate the owned page");
+                    rail_visual
+                        .as_ref()
+                        .expect("owned rail")
+                        .restored(&entity, window, cx);
+                    println!(
+                        "Aether: stock {side:?} 56px rail capture and expanded width restored"
+                    );
                     return Some(true);
                 }
                 _ => {}
@@ -1453,8 +1504,25 @@ fn main() {
     if startup::try_run() {
         return;
     }
-    let sidebar_preview = PreviewSide::from_args(std::env::args_os().skip(1))
-        .expect("choose exactly one side for a stock sidebar probe");
+    let mut args = std::env::args_os().skip(1).peekable();
+    // A bare example still exercises the generic toolbar, not the sidebar.
+    let sidebar_preview = if args.peek().is_none() {
+        None
+    } else {
+        match PreviewSide::from_args(args)
+            .expect("choose exactly one side for a stock sidebar probe")
+        {
+            Some(PreviewSide::Left) => {
+                // This fixture's left-mode argument only selects the test. It
+                // exercises the side chosen by the real launcher's empty argv.
+                let stock = PreviewSide::from_args(std::iter::empty::<&std::ffi::OsStr>())
+                    .expect("the stock launch takes no side arguments");
+                assert_eq!(stock, Some(PreviewSide::Left));
+                stock
+            }
+            explicit => explicit,
+        }
+    };
     let sidebar_active = sidebar_preview.is_some();
     let history_controls = std::env::args_os()
         .skip(1)

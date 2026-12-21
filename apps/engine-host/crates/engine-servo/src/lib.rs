@@ -183,7 +183,6 @@ impl Engine {
     /// The callback owns the actual screenshot that Servo captures after its
     /// display-list and paint readiness checks. A repaint request by itself
     /// does not establish that the current CSS layout reflects a resize.
-    #[cfg(feature = "local-views")]
     pub fn request_ready_screenshot(
         &self,
         reply: impl FnOnce(Option<servo::RgbaImage>) + 'static,
@@ -196,7 +195,6 @@ impl Engine {
     }
 
     /// Pump pending screenshot paint without making a second RGBA copy.
-    #[cfg(feature = "local-views")]
     pub fn paint_pending_screenshot(&self) {
         if let Some(view) = self.visible_view()
             && self.probe.frame.get() == FrameState::Ready

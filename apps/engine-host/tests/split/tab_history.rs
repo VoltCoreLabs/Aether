@@ -2,7 +2,7 @@ use super::{
     Change, Command, Event, Focus, FocusGeneration, Frame, HostPacket, PageField, Pipe, RequestId,
     Slot, View, is_start, link, painted, pointer, run_host, surface,
 };
-use render_bridge::split::{BindingGeneration, HistoryDirection};
+use render_bridge::split::{BindingGeneration, BuiltinPage, HistoryDirection};
 
 fn next_url(pipe: &mut Pipe) -> (View, String) {
     loop {
@@ -19,7 +19,7 @@ fn next_url(pipe: &mut Pipe) -> (View, String) {
     }
 }
 
-fn click_start_link(pipe: &mut Pipe, first: Frame, focus: FocusGeneration) {
+pub(super) fn click_start_link(pipe: &mut Pipe, first: Frame, focus: FocusGeneration) {
     let target = first.key().tag.surface;
     let mut point = link(&first);
     pipe.ack(first);
@@ -137,6 +137,73 @@ fn actual_ae02_history_traverses_only_the_selected_exact_view() {
         pipe.send(Command::History(id(10), a.view, HistoryDirection::Forward));
         pipe.until_event(Event::Applied(id(10)));
         assert_eq!(next_url(&mut pipe), (a.view, about));
+        pipe.close();
+    });
+}
+
+#[test]
+fn actual_ae02_builtin_navigation_targets_only_the_current_selected_view() {
+    run_host(&["--stream", "--split-v2"], |input, output| {
+        let mut pipe = Pipe::open(input, output);
+        let a = surface(Slot::A).view;
+        let previous_b = surface(Slot::B).view;
+        let b = View {
+            generation: BindingGeneration::new(previous_b.generation.get() + 1).unwrap(),
+            ..previous_b
+        };
+        let id = |n| RequestId::new(n).unwrap();
+        pipe.send(Command::Change(id(1), Change::Open(a)));
+        pipe.until_event(Event::Applied(id(1)));
+        let (opened, start) = next_url(&mut pipe);
+        assert_eq!(opened, a);
+        assert!(is_start(&start));
+        let about = format!("{start}about");
+
+        // No keyboard focus request: an owned toolbar action can navigate.
+        pipe.send(Command::Navigate(id(2), a, BuiltinPage::About));
+        pipe.until_event(Event::Applied(id(2)));
+        assert_eq!(next_url(&mut pipe), (a, about.clone()));
+
+        pipe.send(Command::Change(id(3), Change::Open(b)));
+        pipe.until_event(Event::Applied(id(3)));
+        // The peer may commit its initial page only after becoming visible.
+        pipe.send(Command::Change(id(4), Change::Select(b)));
+        let (mut selected, mut committed) = (false, false);
+        while !selected || !committed {
+            match pipe.next() {
+                HostPacket::Event(event) => match event.body {
+                    Event::Applied(request) if request == id(4) => selected = true,
+                    Event::Page(page) if page.field == PageField::Url => {
+                        assert_eq!(page.view, b);
+                        assert_eq!(page.text(), start);
+                        committed = true;
+                    }
+                    _ => {}
+                },
+                HostPacket::Frame(frame) => pipe.ack(frame),
+            }
+        }
+        for (request, view, page) in [
+            (id(4), b, BuiltinPage::About),
+            (id(5), a, BuiltinPage::Start),
+            (id(6), previous_b, BuiltinPage::About),
+        ] {
+            pipe.send(Command::Navigate(request, view, page));
+            pipe.until_event(Event::Rejected(request));
+        }
+        pipe.send(Command::Navigate(id(7), b, BuiltinPage::About));
+        pipe.until_event(Event::Applied(id(7)));
+        assert_eq!(next_url(&mut pipe), (b, about.clone()));
+        pipe.send(Command::Navigate(id(8), b, BuiltinPage::Start));
+        pipe.until_event(Event::Applied(id(8)));
+        assert_eq!(next_url(&mut pipe), (b, start.clone()));
+
+        // A still has its own About history; rejected work on hidden A did not run.
+        pipe.send(Command::Change(id(9), Change::Select(a)));
+        pipe.until_event(Event::Applied(id(9)));
+        pipe.send(Command::History(id(10), a, HistoryDirection::Back));
+        pipe.until_event(Event::Applied(id(10)));
+        assert_eq!(next_url(&mut pipe), (a, start));
         pipe.close();
     });
 }

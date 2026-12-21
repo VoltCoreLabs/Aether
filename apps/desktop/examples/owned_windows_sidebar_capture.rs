@@ -838,15 +838,30 @@ mod toolbar_evidence {
     }
 
     #[derive(Clone, Copy)]
+    enum SidebarLandmark {
+        Grip {
+            x: usize,
+            radius: usize,
+        },
+        Rail {
+            left: bool,
+            width: usize,
+            row: usize,
+        },
+    }
+
+    #[derive(Clone, Copy)]
     pub(super) struct SidebarWidthReceipt {
         view: [usize; 2],
-        x: usize,
-        radius: usize,
+        landmark: SidebarLandmark,
         accent: u32,
     }
 
     impl SidebarWidthReceipt {
         pub(super) fn parse(text: &str, pid: u32, phase: &str) -> Option<Self> {
+            if matches!(phase, "left-rail" | "right-rail") {
+                return Self::parse_rail(text, pid, phase);
+            }
             let fields: Vec<_> = text.strip_suffix('\n')?.split(' ').collect();
             let [schema, owner, stage, w, h, width, x, radius, accent] = fields.as_slice() else {
                 return None;
@@ -880,8 +895,47 @@ mod toolbar_evidence {
             }
             Some(Self {
                 view: [w, h],
-                x,
-                radius,
+                landmark: SidebarLandmark::Grip { x, radius },
+                accent: u32::from_str_radix(accent, 16).ok()?,
+            })
+        }
+
+        fn parse_rail(text: &str, pid: u32, phase: &str) -> Option<Self> {
+            let mut fields = text.strip_suffix('\n')?.split(' ');
+            if fields.next()? != "sidebar-rail-v1"
+                || fields.next()?.parse::<u32>().ok()? != pid
+                || fields.next()? != phase
+            {
+                return None;
+            }
+            let mut number = || fields.next()?.parse::<usize>().ok();
+            let (w, h) = (number()?, number()?);
+            if number()? != 56 {
+                return None;
+            }
+            let (width, row, page) = (number()?, number()?, number()?);
+            let accent = fields.next()?;
+            if fields.next().is_some()
+                || !(320..=1250).contains(&w)
+                || !(240..=750).contains(&h)
+                || !(42..=84).contains(&width)
+                || !(20..h / 2).contains(&row)
+                || !(320..=1700).contains(&page)
+                || (page + 56) * width > (w + 12) * 56
+                || accent.len() != 6
+                || !accent
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+            Some(Self {
+                view: [w, h],
+                landmark: SidebarLandmark::Rail {
+                    left: phase == "left-rail",
+                    width,
+                    row,
+                },
                 accent: u32::from_str_radix(accent, 16).ok()?,
             })
         }
@@ -904,6 +958,16 @@ mod toolbar_evidence {
                 return Err("unexpected-owned-sidebar-width-extent");
             }
             let width = width as usize;
+            let (x, radius) = match self.landmark {
+                SidebarLandmark::Grip { x, radius } => (x, radius),
+                SidebarLandmark::Rail {
+                    left,
+                    width: rail,
+                    row,
+                } => {
+                    return self.check_rail(width, height as usize, bgra, left, rail, row);
+                }
+            };
             let middle = self.view[1] / 2;
             // Locate two vertical strokes inside the measured grip band. The
             // small native frame inset may move the full client, never crop it.
@@ -918,7 +982,7 @@ mod toolbar_evidence {
                 })
             };
             for left in 0..=width - self.view[0] {
-                let band = self.x + left - self.radius..=self.x + left + self.radius;
+                let band = x + left - radius..=x + left + radius;
                 if let Some(first) = band.clone().find(|x| vertical(*x))
                     && band.rev().any(|x| x >= first + 3 && vertical(x))
                 {
@@ -926,6 +990,58 @@ mod toolbar_evidence {
                 }
             }
             Err("focused-resized-sidebar-grip-not-in-owned-frame")
+        }
+
+        fn check_rail(
+            self,
+            width: usize,
+            height: usize,
+            bgra: &[u8],
+            left: bool,
+            rail: usize,
+            row: usize,
+        ) -> Result<(), &'static str> {
+            let [w, h] = self.view;
+            let center = rail / 2;
+            let half_toggle = (2 * rail + 3) / 7; // 16 of the rail's 56 logical px
+            for x0 in 0..=width - w {
+                for y0 in 0..=height - h {
+                    let pixel = |inward: usize, y: usize| {
+                        let x = if left { inward } else { w - 1 - inward };
+                        let offset = (width * (y0 + y) + x0 + x) * 4;
+                        &bgra[offset..offset + 4]
+                    };
+                    // The light root gutter is slightly brighter than opaque
+                    // sidebar chrome. Verify the transition at the measured
+                    // edge, independently of the toggle outline in that rail.
+                    if !(h / 2 - 3..=h / 2 + 3).all(|y| {
+                        let (inside, gutter) = (pixel(rail - 3, y), pixel(rail + 1, y));
+                        inside[3].min(gutter[3]) >= 240
+                            && [1, 2].into_iter().all(|channel| {
+                                (4..=10).contains(
+                                    &(i16::from(gutter[channel]) - i16::from(inside[channel])),
+                                )
+                            })
+                    }) {
+                        continue;
+                    }
+                    let stroke = |around: usize| {
+                        (around - 2..=around + 2).any(|x| {
+                            (row - 3..=row + 3).all(|y| {
+                                let sample = pixel(x, y);
+                                sample[3] >= 240
+                                    && [0, 8, 16].into_iter().zip(sample).all(|(shift, value)| {
+                                        value.abs_diff((self.accent >> shift) as u8) <= 12
+                                    })
+                            })
+                        })
+                    };
+                    if stroke(center - half_toggle) && stroke(center + half_toggle - 1) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err("owned-sidebar-rail-edge-or-focused-toggle-not-in-frame")
         }
     }
 
@@ -976,6 +1092,40 @@ mod toolbar_evidence {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn rail_pixels_require_the_owned_side_edge_and_real_toggle_outline() {
+            for (phase, left) in [("left-rail", true), ("right-rail", false)] {
+                let record = format!("sidebar-rail-v1 17 {phase} 480 320 56 56 76 408 8063c9\n");
+                let receipt = SidebarWidthReceipt::parse(&record, 17, phase).unwrap();
+                assert!(SidebarWidthReceipt::parse(&record, 18, phase).is_none());
+                assert!(SidebarWidthReceipt::parse(&record, 17, "left-dragged").is_none());
+                assert!(
+                    SidebarWidthReceipt::parse(&record.replace("408", "319"), 17, phase).is_none()
+                );
+                let mut bytes = vec![0; 480 * 320 * 4];
+                let offset = |distance: usize, y: usize| {
+                    let x = if left { distance } else { 479 - distance };
+                    (y * 480 + x) * 4
+                };
+                let mut paint = |distance, y, color: [u8; 4]| {
+                    let i = offset(distance, y);
+                    bytes[i..i + 4].copy_from_slice(&color);
+                };
+                for y in 157..=163 {
+                    paint(53, y, [0xf3, 0xed, 0xed, 255]);
+                    paint(57, y, [0xf7, 0xf3, 0xf3, 255]);
+                }
+                for y in 73..=79 {
+                    paint(12, y, [0xc9, 0x63, 0x80, 255]);
+                    paint(43, y, [0xc9, 0x63, 0x80, 255]);
+                }
+                assert!(receipt.check(480, 320, &bytes).is_ok());
+                let lost = offset(43, 76);
+                bytes[lost + 3] = 0;
+                assert!(receipt.check(480, 320, &bytes).is_err());
+            }
+        }
 
         #[test]
         fn pointer_receipts_require_the_exact_owned_side_schema_and_width() {
@@ -1384,7 +1534,12 @@ mod wgc {
                 if mode == "--sidebar-width"
                     && matches!(
                         phase.as_str(),
-                        "left-resized" | "right-resized" | "left-dragged" | "right-dragged"
+                        "left-resized"
+                            | "right-resized"
+                            | "left-dragged"
+                            | "right-dragged"
+                            | "left-rail"
+                            | "right-rail"
                     ) =>
             {
                 (

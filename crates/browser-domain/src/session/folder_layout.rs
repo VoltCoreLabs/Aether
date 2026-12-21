@@ -6,19 +6,25 @@ use super::RestoreLayoutError;
 use crate::{BrowserError, BrowserEvent, BrowserState, FolderId, ProfileId, WorkspaceId};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct FolderLayout {
-    id: FolderId,
-    parent: Option<FolderId>,
-    name: String,
-    collapsed: bool,
+pub(super) struct FolderLayout {
+    pub(super) id: FolderId,
+    pub(super) parent: Option<FolderId>,
+    pub(super) name: String,
+    pub(super) collapsed: bool,
 }
 
 /// Only nonempty workspace trees are captured. Within each tree, parents
 /// precede children and siblings are in display order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct WorkspaceFolders(BTreeMap<WorkspaceId, Vec<FolderLayout>>);
 
 impl WorkspaceFolders {
+    pub(super) fn insert_tree(&mut self, id: WorkspaceId, tree: Vec<FolderLayout>) {
+        if !tree.is_empty() {
+            self.0.insert(id, tree);
+        }
+    }
+
     pub(super) fn capture(
         state: &BrowserState,
         workspace_ids: &[WorkspaceId],

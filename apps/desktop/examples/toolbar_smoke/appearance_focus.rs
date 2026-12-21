@@ -253,7 +253,38 @@ fn exercise(page: &Entity<StartPage>, window: &mut Window, cx: &mut App) {
     press(window, cx, "escape");
     check_closed(Compact, window, cx);
 
+    let web = page.read(cx).focus.clone();
+    let trigger = page.read(cx).appearance.trigger.clone();
+    press(window, cx, "enter");
+    assert!(page.read(cx).appearance.expanded && focused(Compact, window, cx));
+    assert!((0..16).any(|_| {
+        press(window, cx, "tab");
+        web.is_focused(window)
+    }));
+    assert!(page.read(cx).appearance.expanded);
+    press(window, cx, "shift-escape");
+    assert!(page.read(cx).appearance.expanded && web.is_focused(window));
+    press(window, cx, "escape");
+    assert!(!page.read(cx).appearance.expanded && web.is_focused(window));
+    assert_eq!(page.read(cx).toolbar_density, Compact);
+
+    assert!((0..16).any(|_| {
+        press(window, cx, "tab");
+        trigger.is_focused(window)
+    }));
+    press(window, cx, "enter");
+    assert!(page.read(cx).appearance.expanded && focused(Compact, window, cx));
+    press(window, cx, "ctrl-l");
+    assert!(page.read(cx).appearance.expanded && page.read(cx).address_focus.is_focused(window));
+    history_press(window, cx, "x", Some("x".into()));
+    assert_ne!(page.read(cx).address_value(), address);
+    press(window, cx, "escape");
+    assert!(!page.read(cx).appearance.expanded && web.is_focused(window));
+    assert_eq!(page.read(cx).address_value(), address);
+    assert_eq!(page.read(cx).toolbar_density, Compact);
+
     let page = page.read(cx);
     assert!(page.address == address && route.current(&page.registry, page.tab));
     assert_eq!(page.content_surface(), ContentSurface::Live);
+    println!("Aether: Appearance outside Escape kept page focus and ordinary address cancellation");
 }
