@@ -30,5 +30,24 @@ cargo test --locked --workspace --all-features
         fi
     }
     engine_cargo build --locked --example fixture --example resize
+    if [[ "$expected" == x86_64-unknown-linux-gnu &&
+          "${RUNNER_OS:-}" == Linux &&
+          "${GITHUB_ACTIONS:-}" == true &&
+          "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
+        # Run the existing suite once. Even when it fails, run the separate
+        # stable-document control on the same default-feature Cargo target.
+        suite_status=0
+        engine_cargo test --locked || suite_status=$?
+        control_status=0
+        engine_cargo test --locked -p aether-engine-host --test split_stream \
+            actual_ae01_page_keys_after_resizing_a_stable_about_document \
+            -- --exact --ignored || control_status=$?
+        printf 'AE01 Page Keys diagnostic: mandatory_suite_exit=%s stable_control_exit=%s\n' \
+            "$suite_status" "$control_status"
+        if (( suite_status != 0 )); then
+            exit "$suite_status"
+        fi
+        exit "$control_status"
+    fi
     engine_cargo test --locked
 )
