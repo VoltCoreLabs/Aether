@@ -985,7 +985,8 @@ def report_palette_child_failure(log, profile, phase):
 
 _KNOWN_BACK_STAGES = (
     "process-entry", "owned-window", "live-about-known-history",
-    "palette-search-focused", "before-checkpoint", "receipt-committed",
+    "palette-search-focused", "search-dispatch-returned", "enter-stage-reached",
+    "before-checkpoint", "receipt-committed",
 )
 _KNOWN_BACK_MARKERS = {
     ("Aether owned Known Back marker: " + stage).encode("ascii"): stage

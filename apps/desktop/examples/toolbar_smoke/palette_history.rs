@@ -469,7 +469,9 @@ impl Probe {
                     }
                 }
                 assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
-                if matches!(attempt, Attempt::Reported(Direction::Back)) && self.capture.is_some() {
+                let trace_known_back =
+                    matches!(attempt, Attempt::Reported(Direction::Back)) && self.capture.is_some();
+                if trace_known_back {
                     KnownBackMark::PaletteSearchFocused.emit();
                 }
                 if let (Some(capture), Attempt::Unknown(Direction::Back)) =
@@ -492,9 +494,20 @@ impl Probe {
                     }
                 }
                 history_press(window, cx, "text", Some(attempt.direction().label().into()));
+                if trace_known_back {
+                    // This only means the test dispatch and its paired KeyUp returned.
+                    KnownBackMark::SearchDispatchReturned.emit();
+                }
                 self.stage = Stage::Enter(attempt);
             }
             Stage::Enter(attempt) => {
+                if !self.known_back_checkpoint_started
+                    && matches!(attempt, Attempt::Reported(Direction::Back))
+                    && self.capture.is_some()
+                {
+                    // Keep the focus/live assertions below as the next distinct checkpoint.
+                    KnownBackMark::EnterStageReached.emit();
+                }
                 if let Attempt::Unknown(direction) = attempt {
                     // This Back reaches Enter only after the capture ACK.
                     // A late LOAD then invalidates this captured attempt;

@@ -16,6 +16,8 @@ pub(crate) enum KnownBackMark {
     OwnedWindow,
     LiveAboutKnownHistory,
     PaletteSearchFocused,
+    SearchDispatchReturned,
+    EnterStageReached,
     BeforeCheckpoint,
     ReceiptCommitted,
 }
@@ -30,6 +32,8 @@ impl KnownBackMark {
             Self::OwnedWindow => "owned-window",
             Self::LiveAboutKnownHistory => "live-about-known-history",
             Self::PaletteSearchFocused => "palette-search-focused",
+            Self::SearchDispatchReturned => "search-dispatch-returned",
+            Self::EnterStageReached => "enter-stage-reached",
             Self::BeforeCheckpoint => "before-checkpoint",
             Self::ReceiptCommitted => "receipt-committed",
         };
