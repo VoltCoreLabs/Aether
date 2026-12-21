@@ -1,10 +1,13 @@
 //! Experimental AE02 host transport. It owns a bounded software pair on
 //! the Servo thread. The two pipe workers move only bounded wire data; no
 //! WebView or rendering context leaves its owner.
+#[path = "activation_frame.rs"]
+mod activation_frame;
 #[path = "reveal_readback.rs"]
 mod reveal_readback;
 
 use crate::page_server::PageServer;
+use activation_frame::{Activation, Ticket};
 use browser_engine::BrowserEngine;
 use engine_servo::local_views::{LocalViewPair, PeerOpenError, Slot as EngineSlot};
 use engine_servo::{Action, Engine, Event as ServoEvent};
@@ -236,6 +239,28 @@ struct Captured {
     key: FrameKey,
     extent: Extent,
     pixels: Vec<u8>,
+    activation: Option<(RequestId, RequestId)>,
+}
+
+fn write_captured(
+    out: &mut impl Write,
+    encoder: &mut FrameCredits,
+    frame: &Captured,
+) -> io::Result<()> {
+    if let Some((request, activation)) = frame.activation {
+        split::write_event(
+            out,
+            &msg(
+                frame.key.session,
+                Event::Page(PageEvent::activation_frame(
+                    request,
+                    activation,
+                    frame.key.tag,
+                )),
+            ),
+        )?;
+    }
+    split::write_frame(out, encoder, frame.key, frame.extent, &frame.pixels)
 }
 
 type FrameReply = Reply<io::Result<Captured>>;
@@ -430,7 +455,8 @@ fn write_records(
         for lane in &frames {
             if let Ok(frame) = lane.try_recv() {
                 let key = frame.key;
-                split::write_frame(&mut out, &mut encoder, key, frame.extent, &frame.pixels)?;
+                // Optional typed prefix and its frame are one writer item.
+                write_captured(&mut out, &mut encoder, &frame)?;
                 out.flush()?;
                 drop(frame);
                 // Only the encoder's local accounting is released here.
@@ -536,6 +562,7 @@ impl Views {
                     key,
                     extent,
                     pixels,
+                    activation: None,
                 })
                 .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
             sink.replace(Some(frame));
@@ -647,6 +674,7 @@ struct Host {
     generation: [Option<BindingGeneration>; 2],
     sequence: [u64; 2],
     request: Option<RequestId>,
+    activation: Activation,
     focused: FocusGate,
     focus_valid: bool,
     waiting_focus: Option<Focus>,
@@ -671,6 +699,7 @@ impl Host {
             generation: [None; 2],
             sequence: [0; 2],
             request: None,
+            activation: Activation::default(),
             focused: FocusGate::new(session),
             focus_valid: false,
             waiting_focus: None,
@@ -1040,11 +1069,63 @@ impl Host {
         self.views().engine().navigate(url)
     }
 
+    fn selected_surface(&self) -> Option<Surface> {
+        if self.split {
+            return None;
+        }
+        self.visible_binding(self.views().selected()?)
+            .map(|binding| binding.surface)
+    }
+
+    fn retire_activation(&mut self, ticket: Ticket) {
+        let mark = &mut self.reveal[index(ticket.mark.binding.surface.view.slot)];
+        if *mark == Some(ticket.mark) {
+            *mark = None;
+        }
+    }
+
+    fn expire_activation(&mut self, now: Instant, output: &OutputPipe) -> io::Result<()> {
+        if let Some(ticket) = self.activation.expire(now) {
+            self.retire_activation(ticket);
+            output.event(msg(self.session, Event::Rejected(ticket.request)))?;
+        }
+        Ok(())
+    }
+
+    fn request_activation_frame(
+        &mut self,
+        request: RequestId,
+        activation: RequestId,
+        target: Surface,
+    ) -> io::Result<bool> {
+        if self.resize.is_some()
+            || self.selected_surface() != Some(target)
+            || !self.activation.accepts(activation, target)
+        {
+            return Ok(false);
+        }
+        let slot = index(target.view.slot);
+        let binding = self.bound[slot].expect("selected exact binding");
+        self.visibility = self
+            .visibility
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("AE02 visibility identity exhausted"))?;
+        let mark = RevealMark {
+            binding,
+            visibility: self.visibility,
+        };
+        self.activation
+            .begin(request, activation, mark, Instant::now(), RESIZE_LIMIT);
+        self.reveal[slot] = Some(mark);
+        Ok(true)
+    }
+
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
         if let Command::Change(request, _)
         | Command::History(request, ..)
         | Command::Navigate(request, ..)
-        | Command::QueryHistory(request, _) = &packet.body
+        | Command::QueryHistory(request, _)
+        | Command::RequestActivationFrame { request, .. } = &packet.body
         {
             if self.request.is_some_and(|previous| previous >= *request) {
                 return output.event(msg(self.session, Event::Rejected(*request)));
@@ -1054,11 +1135,27 @@ impl Host {
 
         let event = match packet.body {
             Command::Change(request, change) => {
+                let before = self.selected_surface();
                 if self.change(change)? {
+                    let after = self.selected_surface();
+                    if let Some(ticket) = self.activation.changed(request, change, before, after) {
+                        self.retire_activation(ticket);
+                    }
                     Event::Applied(request)
                 } else {
                     Event::Rejected(request)
                 }
+            }
+            Command::RequestActivationFrame {
+                request,
+                activation,
+                target,
+            } => {
+                if self.request_activation_frame(request, activation, target)? {
+                    // The typed prefix and matching F are the only successful answer.
+                    return Ok(());
+                }
+                Event::Rejected(request)
             }
             Command::History(request, view, direction) => {
                 // A toolbar action targets the visible selection, not the
@@ -1258,6 +1355,8 @@ impl Host {
     }
 
     fn progress_reveal(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
+        let now = Instant::now();
+        self.expire_activation(now, output)?;
         let i = index(slot);
         let Some(mut pending) = self.pending_reveal[i].take() else {
             return Ok(());
@@ -1265,7 +1364,7 @@ impl Host {
         let binding = pending.mark.binding;
         let retained = self.bound[i] == Some(binding);
         let visible = self.visible_binding(slot);
-        match pending.advance(Instant::now(), visible, self.reveal[i], |publishing| {
+        match pending.advance(now, visible, self.reveal[i], |publishing| {
             if publishing {
                 self.views().paint_pending_screenshot(slot)
             } else if retained {
@@ -1277,7 +1376,22 @@ impl Host {
             }
         })? {
             RevealStep::Ready(frame) => {
-                let frame = frame?;
+                self.expire_activation(Instant::now(), output)?;
+                if self.reveal[i] != Some(pending.mark) {
+                    return Ok(());
+                }
+                let mut frame = frame?;
+                if let Some(ticket) = self.activation.complete(pending.mark) {
+                    if frame.key.session != self.session
+                        || frame.key.tag.surface != pending.mark.binding.surface
+                        || frame.extent != pending.mark.binding.extent
+                    {
+                        return Err(io::Error::other(
+                            "AE02 activation readback changed its exact binding",
+                        ));
+                    }
+                    frame.activation = Some((ticket.request, ticket.activation));
+                }
                 self.credits.reserve(frame.key, frame.extent)?;
                 self.publish(output, frame)?;
                 self.reveal[i] = None;
@@ -1358,6 +1472,7 @@ impl Host {
                 key,
                 extent,
                 pixels,
+                activation: None,
             },
         )
     }
@@ -1435,6 +1550,9 @@ impl Host {
                 wait = wait.min(resize.remaining()?);
             }
             let now = Instant::now();
+            if let Some(remaining) = self.activation.remaining(now) {
+                wait = wait.min(remaining);
+            }
             if let Some(remaining) = self
                 .pending_reveal
                 .iter()
