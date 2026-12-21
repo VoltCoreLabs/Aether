@@ -7,6 +7,8 @@ pub use engine_session::EngineLaunch;
 mod frame_trace;
 #[path = "retained_tab.rs"]
 mod retained_tab;
+#[path = "split_preview.rs"]
+mod split_preview;
 #[path = "toolbar.rs"]
 mod toolbar;
 #[path = "viewport.rs"]
@@ -112,7 +114,8 @@ struct StartPage {
     restore_offer: Option<retained_tab::RestoreOffer>,
     use_inter: bool,
     theme: Theme,
-    engine_host: EngineLaunch,
+    engine_host: Option<EngineLaunch>,
+    split_preview: Option<gpui::Entity<split_preview::Preview>>,
     restart_focus: FocusHandle,
     restart_ready: bool,
 }
@@ -394,10 +397,13 @@ impl Render for StartPage {
         let toolbar = self.toolbar_density.metrics();
         let content = self.content_surface();
         let shortcuts = toolbar::ShortcutContext::for_page(self, window);
+        let ae01_chrome = self.split_preview.is_none();
         let chrome = div()
             .id("browser")
             .relative()
-            .capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
+            .when(ae01_chrome, |root| {
+                root.capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
+            })
             .on_action(cx.listener(|this, _: &NextControl, window, cx| {
                 if this.command_palette.is_open() {
                     this.command_palette.keep_focus(window, cx);
@@ -413,6 +419,9 @@ impl Render for StartPage {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.split_preview.is_some() {
+                    return;
+                }
                 if is_fullscreen_shortcut(&event.keystroke, cfg!(target_os = "macos")) {
                     cx.stop_propagation();
                     if !event.is_held {
@@ -481,44 +490,59 @@ impl Render for StartPage {
                     .child(Action::Back.button(shortcuts, toolbar, colors, cx))
                     .child(Action::Forward.button(shortcuts, toolbar, colors, cx))
                     .child(Action::Reload.button(shortcuts, toolbar, colors, cx))
-                    .child(
-                        div()
-                            .id("address")
-                            .role(gpui::Role::TextInput)
-                            .aria_label("Адресная строка")
-                            .aria_placeholder("Введите адрес")
-                            .aria_value(self.address_value().to_owned())
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .px(px(12.))
-                            .py(px(toolbar.address_padding_y))
-                            .h(px(toolbar.address_height))
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(rgb(colors.border))
-                            .focus(|style| style.border_2().border_color(rgb(colors.accent)))
-                            .bg(rgb(colors.surface))
-                            .text_color(rgb(colors.text))
-                            .track_focus(&self.address_focus)
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    window.focus(&this.address_focus, cx);
-                                }),
-                            )
-                            .on_key_down(cx.listener(Self::edit_address))
-                            .when(self.loading, |field| {
-                                field.child(toolbar::loading_indicator(colors))
-                            })
-                            .child(
-                                self.address_text(self.address_focus.is_focused(window), colors),
-                            ),
-                    )
+                    .when(ae01_chrome, |row| {
+                        row.child(
+                            div()
+                                .id("address")
+                                .role(gpui::Role::TextInput)
+                                .aria_label("Адресная строка")
+                                .aria_placeholder("Введите адрес")
+                                .aria_value(self.address_value().to_owned())
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .px(px(12.))
+                                .py(px(toolbar.address_padding_y))
+                                .h(px(toolbar.address_height))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .focus(|style| style.border_2().border_color(rgb(colors.accent)))
+                                .bg(rgb(colors.surface))
+                                .text_color(rgb(colors.text))
+                                .track_focus(&self.address_focus)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        window.focus(&this.address_focus, cx);
+                                    }),
+                                )
+                                .on_key_down(cx.listener(Self::edit_address))
+                                .when(self.loading, |field| {
+                                    field.child(toolbar::loading_indicator(colors))
+                                })
+                                .child(
+                                    self.address_text(
+                                        self.address_focus.is_focused(window),
+                                        colors,
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(!ae01_chrome, |row| {
+                        row.child(
+                            div()
+                                .id("local-split-address")
+                                .flex_1()
+                                .px(px(12.))
+                                .text_color(rgb(colors.secondary))
+                                .child("Локальное разделение · адресная строка не подключена"),
+                        )
+                    })
                     .when(self.can_change_zoom() && self.page_zoom != 100, |row| {
                         row.child(toolbar::zoom_reset(
                             self.page_zoom,
@@ -539,7 +563,9 @@ impl Render for StartPage {
                         Action::Close.button(shortcuts, toolbar, colors, cx)
                     })
                     .child(self.appearance.button(toolbar, colors, cx))
-                    .child(self.command_palette.button(colors, toolbar, cx)),
+                    .when(ae01_chrome, |row| {
+                        row.child(self.command_palette.button(colors, toolbar, cx))
+                    }),
             )
             .when(self.appearance.expanded, |root| {
                 root.child(self.appearance.panel(self.toolbar_density, colors, cx))
@@ -562,6 +588,9 @@ impl Render for StartPage {
                 },
             );
         let render_page = |root: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            if let Some(split) = &self.split_preview {
+                return root.child(split.clone());
+            }
             root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
             })
@@ -778,15 +807,44 @@ fn bind_chrome_keys(cx: &mut App) {
     ]);
 }
 
+enum LaunchMode {
+    Ae01(EngineLaunch),
+    LocalSplit(split_preview::Launch),
+}
+
 pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<PreviewSide>) {
     // Regular bundled/self-built AE01 only, not an override or a demo fixture.
     let sidebar_preview = sidebar_preview.filter(|_| engine_host.report_history);
+    run_mode(tab, LaunchMode::Ae01(engine_host), sidebar_preview, None);
+}
+
+pub fn run_local_split(tab: TabId, path: &std::path::Path) -> std::io::Result<()> {
+    let (launch, owner) = split_preview::launch(path)?;
+    run_mode(
+        tab,
+        LaunchMode::LocalSplit(launch),
+        None,
+        Some(owner.stop.clone()),
+    );
+    owner.finish()
+}
+
+fn run_mode(
+    tab: TabId,
+    mode: LaunchMode,
+    sidebar_preview: Option<PreviewSide>,
+    stop: Option<split_preview::Stop>,
+) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.set_app_identity("Aether", "Aether");
         bind_chrome_keys(cx);
         toolbar::initialize_motion(cx);
-        cx.on_window_closed(|cx, _| {
+        let stop_on_close = stop.clone();
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                if let Some(stop) = &stop_on_close {
+                    stop.close();
+                }
                 cx.quit();
             }
         })
@@ -796,16 +854,24 @@ pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<Previe
             .expect("decode embedded Aether app icon")
             .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
             .into_rgba8();
-        let options = WindowOptions {
+        let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             icon: Some(Arc::new(icon)),
             app_id: Some("Aether".into()),
             ..Default::default()
         };
+        if stop.is_some() {
+            options.is_resizable = false;
+        }
         let open = cx.open_window(options, move |window, cx| {
             window.set_window_title("Aether");
             cx.new(|cx| {
-                let mut page = StartPage::new(tab, engine_host, window, cx);
+                let mut page = match mode {
+                    LaunchMode::Ae01(host) => StartPage::new(tab, host, window, cx),
+                    LaunchMode::LocalSplit(launch) => {
+                        StartPage::new_with_mode(tab, LaunchMode::LocalSplit(launch), window, cx)
+                    }
+                };
                 page.sidebar_preview = sidebar_preview;
                 page
             })
@@ -814,6 +880,9 @@ pub fn run(tab: TabId, engine_host: EngineLaunch, sidebar_preview: Option<Previe
             Ok(_) => cx.update(|cx| cx.activate(true)),
             Err(error) => {
                 eprintln!("Не удалось открыть окно Aether: {error}");
+                if let Some(stop) = stop {
+                    stop.fail();
+                }
                 cx.update(|cx| cx.quit());
             }
         })
@@ -1587,6 +1656,9 @@ impl StartPage {
     }
 
     fn restart_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.engine_host.is_none() {
+            return;
+        }
         if !self.can_restart_engine() {
             return;
         }
@@ -1646,11 +1718,29 @@ impl StartPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_mode(tab, LaunchMode::Ae01(engine_host.into()), window, cx)
+    }
+
+    fn new_with_mode(
+        tab: TabId,
+        mode: LaunchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        let (engine_host, split_preview) = match mode {
+            LaunchMode::Ae01(host) => (Some(host), None),
+            LaunchMode::LocalSplit(launch) => (
+                None,
+                Some(cx.new(|cx| split_preview::Preview::new(launch, window, cx))),
+            ),
+        };
         let (browser, window_id) = Self::initial_browser(tab);
         let mut registry = Registry::default();
-        let route = StreamRoute::attach(&mut registry, &browser, window_id, tab);
+        let route = engine_host
+            .as_ref()
+            .map(|_| StreamRoute::attach(&mut registry, &browser, window_id, tab));
         let mut page = Self {
             tab,
             frame: None,
@@ -1694,24 +1784,32 @@ impl StartPage {
             restore_offer: None,
             theme: Theme::from_preference(std::env::var("AETHER_THEME").ok().as_deref()),
             use_inter: aether::theme::has_inter(&cx.text_system().all_font_names()),
-            engine_host: engine_host.into(),
+            engine_host,
+            split_preview,
             restart_focus: cx.focus_handle().tab_stop(true),
             restart_ready: false,
         };
-        window.focus(&page.address_focus, cx);
-        cx.on_focus(&page.focus, window, |this, _, _| {
-            this.send(Control::Focus(true));
-        })
-        .detach();
-        cx.on_blur(&page.focus, window, |this, _, _| {
-            this.send(Control::Focus(false));
-        })
-        .detach();
-        page.start_stream(route, cx);
+        if let Some(route) = route {
+            window.focus(&page.address_focus, cx);
+            cx.on_focus(&page.focus, window, |this, _, _| {
+                this.send(Control::Focus(true));
+            })
+            .detach();
+            cx.on_blur(&page.focus, window, |this, _, _| {
+                this.send(Control::Focus(false));
+            })
+            .detach();
+            page.start_stream(route, cx);
+        }
         page
     }
 
     fn start_stream(&mut self, route: StreamRoute, cx: &mut Context<Self>) {
+        let Some(engine_host) = self.engine_host.clone() else {
+            return;
+        };
+        let report_history = engine_host.report_history;
+        let page_scroll_keys = engine_host.requests_page_scroll_keys();
         self.history = HistoryAvailability::Unknown;
         self.page_scroll_route = None;
         // The receive task owns the trace; the retired stream cannot keep it alive.
@@ -1722,7 +1820,7 @@ impl StartPage {
             commands,
             packets,
             stopped,
-        } = engine_session::EngineSession::spawn(self.engine_host.clone());
+        } = engine_session::EngineSession::spawn(engine_host);
         self.input = Some(commands);
         cx.spawn(async move |this, cx| {
             while let Ok(packet) = packets.recv().await {
@@ -1756,11 +1854,11 @@ impl StartPage {
                                         this.status.clear();
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_HISTORY=") {
-                                    if this.engine_host.report_history {
+                                    if report_history {
                                         this.history.report(value);
                                     }
                                 } else if s == PAGE_SCROLL_KEYS_EVENT {
-                                    if this.engine_host.requests_page_scroll_keys() {
+                                    if page_scroll_keys {
                                         this.page_scroll_route = Some(route);
                                     }
                                 } else if let Some(value) = s.strip_prefix("AETHER_ZOOM=") {

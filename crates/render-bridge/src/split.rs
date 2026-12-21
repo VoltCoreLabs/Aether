@@ -15,7 +15,7 @@
 //! Stamp only pixels actually captured for that surface/size, never pixels
 //! retagged from an earlier size. A later adapter must verify the live result.
 
-use crate::control::Control;
+use crate::control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM};
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -28,6 +28,7 @@ const FRAME_TAG_BYTES: usize = SURFACE_BYTES + 8;
 const FRAME_META_BYTES: usize = FRAME_TAG_BYTES + 4 + 4;
 const MAX_COMMAND_BYTES: usize = SURFACE_BYTES + 8 + 13; // routed input
 const MAX_PAGE_TEXT: usize = crate::MAX_EVENT_BYTES - VIEW_BYTES - 1;
+const HISTORY_PAGE_FIELD: u8 = 5;
 
 macro_rules! id {
     ($name:ident) => {
@@ -229,6 +230,12 @@ pub enum Change {
     Select(View),
     SetSplit(bool),
     Resize(Surface, Viewport),
+    /// Reload in place on a matching host, which must support this command.
+    /// Applied acknowledges dispatch, not a completed load.
+    Reload(View),
+    /// Set the zoom on the exact active viewport with a matching host.
+    /// Applied confirms the zoom setter, not a new layout or painted frame.
+    PageZoom(Surface, u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,15 +244,65 @@ pub enum HistoryDirection {
     Forward,
 }
 
+/// A compiled-in page at this host's own local origin. The wire carries
+/// no URL, authority, path, query, or fragment supplied by the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuiltinPage {
+    Start,
+    About,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Change(RequestId, Change),
     /// Dispatch history for the selected binding. Shares the Change request
     /// order; Applied is not a completed navigation or a painted frame.
     History(RequestId, View, HistoryDirection),
+    /// Navigate the selected binding on a matching host. Applied means
+    /// dispatched, not committed or painted; use that view's Page events.
+    Navigate(RequestId, View, BuiltinPage),
+    /// Read the owning, visible selection's history on a matching host.
+    /// One typed PageField::History report (or Rejected); never a subscription.
+    QueryHistory(RequestId, Surface),
     SetFocus(Focus),
     Input(RoutedInput),
     FrameAck(FrameTag),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryAvailability {
+    Unknown,
+    Known { back: bool, forward: bool },
+}
+
+impl HistoryAvailability {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Known { back, forward } => 1 + u8::from(back) + 2 * u8::from(forward),
+        }
+    }
+
+    fn from_wire(raw: u8) -> io::Result<Self> {
+        match raw {
+            0 => Ok(Self::Unknown),
+            1..=4 => {
+                let flags = raw - 1;
+                Ok(Self::Known {
+                    back: flags & 1 != 0,
+                    forward: flags & 2 != 0,
+                })
+            }
+            _ => Err(invalid("invalid AE02 history availability")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryReport {
+    pub request: RequestId,
+    pub size: SizeGeneration,
+    pub availability: HistoryAvailability,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -254,6 +311,7 @@ pub enum PageField {
     Url,
     Load,
     Cursor,
+    History(HistoryReport),
 }
 
 impl PageField {
@@ -263,6 +321,7 @@ impl PageField {
             Self::Url => 2,
             Self::Load => 3,
             Self::Cursor => 4,
+            Self::History(_) => HISTORY_PAGE_FIELD,
         }
     }
 
@@ -287,6 +346,12 @@ pub struct PageEvent {
 
 impl PageEvent {
     pub fn new(view: View, field: PageField, text: String) -> io::Result<Self> {
+        if matches!(field, PageField::History(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use typed AE02 history report",
+            ));
+        }
         if text.len() > MAX_PAGE_TEXT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -298,6 +363,18 @@ impl PageEvent {
             field,
             text: text.into_boxed_str(),
         })
+    }
+
+    pub fn history(request: RequestId, target: Surface, availability: HistoryAvailability) -> Self {
+        Self {
+            view: target.view,
+            field: PageField::History(HistoryReport {
+                request,
+                size: target.size,
+                availability,
+            }),
+            text: Box::default(),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -396,6 +473,21 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                         _ => b's',
                     }
                 }
+                Change::Reload(view) => {
+                    push_view(&mut body, *view);
+                    b'l'
+                }
+                Change::PageZoom(surface, percent) => {
+                    if !(MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(percent) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid AE02 zoom",
+                        ));
+                    }
+                    push_surface(&mut body, *surface);
+                    body.extend_from_slice(&percent.to_le_bytes());
+                    b'z'
+                }
                 Change::SetSplit(enabled) => {
                     body.push(u8::from(*enabled));
                     b'p'
@@ -416,6 +508,20 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                 HistoryDirection::Forward => 1,
             });
             b'h'
+        }
+        Command::Navigate(request, view, page) => {
+            push_id(&mut body, request.get());
+            push_view(&mut body, *view);
+            body.push(match page {
+                BuiltinPage::Start => 0,
+                BuiltinPage::About => 1,
+            });
+            b'n'
+        }
+        Command::QueryHistory(request, target) => {
+            push_id(&mut body, request.get());
+            push_surface(&mut body, *target);
+            b'q'
         }
         Command::SetFocus(focus) => {
             push_focus(&mut body, *focus);
@@ -446,13 +552,22 @@ pub fn read_command(
     let mut storage = [0; MAX_COMMAND_BYTES];
     let mut body = read_body(input, &mut storage, len)?;
     let command = match tag {
-        b'o' | b'c' | b's' | b'p' | b'r' => {
+        b'o' | b'c' | b's' | b'p' | b'r' | b'l' | b'z' => {
             let request = body.request()?;
             let change = match tag {
                 b'o' => Change::Open(body.view()?),
                 b'c' => Change::Close(body.view()?),
                 b's' => Change::Select(body.view()?),
                 b'p' => Change::SetSplit(body.boolean()?),
+                b'l' => Change::Reload(body.view()?),
+                b'z' => {
+                    let surface = body.surface()?;
+                    let percent = u16::from_le_bytes(body.take()?);
+                    if !(MIN_PAGE_ZOOM..=MAX_PAGE_ZOOM).contains(&percent) {
+                        return Err(invalid("invalid AE02 zoom"));
+                    }
+                    Change::PageZoom(surface, percent)
+                }
                 _ => Change::Resize(
                     body.surface()?,
                     Viewport::new(body.extent()?, f32::from_le_bytes(body.take()?))
@@ -471,6 +586,17 @@ pub fn read_command(
             };
             Command::History(request, view, direction)
         }
+        b'n' => {
+            let request = body.request()?;
+            let view = body.view()?;
+            let page = match body.take::<1>()?[0] {
+                0 => BuiltinPage::Start,
+                1 => BuiltinPage::About,
+                _ => return Err(invalid("invalid AE02 built-in page")),
+            };
+            Command::Navigate(request, view, page)
+        }
+        b'q' => Command::QueryHistory(body.request()?, body.surface()?),
         b'g' => Command::SetFocus(body.focus()?),
         b'i' => Command::Input(RoutedInput {
             surface: body.surface()?,
@@ -509,7 +635,19 @@ pub fn write_event(out: &mut impl Write, packet: &Message<Event>) -> io::Result<
         Event::Page(event) => {
             push_view(&mut body, event.view);
             body.push(event.field.wire());
-            body.extend_from_slice(event.text.as_bytes());
+            if let PageField::History(report) = event.field {
+                if !event.text.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "history report is not text",
+                    ));
+                }
+                push_id(&mut body, report.request.get());
+                push_id(&mut body, report.size.get());
+                body.push(report.availability.wire());
+            } else {
+                body.extend_from_slice(event.text.as_bytes());
+            }
             b'E'
         }
     };
@@ -563,10 +701,23 @@ pub fn read_host_packet(
         b'K' => Event::FocusRejected(body.focus_generation()?),
         b'E' => {
             let view = body.view()?;
-            let field = PageField::from_wire(body.take::<1>()?[0])?;
-            let text = std::str::from_utf8(std::mem::take(&mut body.0))
-                .map_err(|_| invalid("AE02 page event is not UTF-8"))?;
-            Event::Page(PageEvent::new(view, field, text.to_owned())?)
+            let field = body.take::<1>()?[0];
+            if field == HISTORY_PAGE_FIELD {
+                let request = body.request()?;
+                let size = SizeGeneration::new(body.number()?)
+                    .ok_or_else(|| invalid("zero AE02 size generation"))?;
+                let availability = HistoryAvailability::from_wire(body.take::<1>()?[0])?;
+                Event::Page(PageEvent::history(
+                    request,
+                    Surface { view, size },
+                    availability,
+                ))
+            } else {
+                let field = PageField::from_wire(field)?;
+                let text = std::str::from_utf8(std::mem::take(&mut body.0))
+                    .map_err(|_| invalid("AE02 page event is not UTF-8"))?;
+                Event::Page(PageEvent::new(view, field, text.to_owned())?)
+            }
         }
         _ => return Err(invalid("unknown AE02 host event")),
     };
