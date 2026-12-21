@@ -15,8 +15,8 @@ use render_bridge::split::{
     SessionId, SizeGeneration, Slot, Surface, View, Viewport,
 };
 use reveal_readback::{
-    Binding, Readback, Reply, RevealMark, RevealStep, blocks_frame, retain_reveal_on_close,
-    reveal_after_visibility_change,
+    Binding, Readback, Reply, RevealMark, RevealPolicy, RevealStep, blocks_frame,
+    retain_reveal_on_close, reveal_after_visibility_change,
 };
 use std::io::{self, BufReader, Read, Write};
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -874,7 +874,7 @@ impl Host {
                     pair.set_split(split).map_err(io::Error::other)?;
                     if self.split != split {
                         self.split = split;
-                        self.update_reveals(before)?;
+                        self.update_reveals(before, split)?;
                     }
                     Ok(true)
                 } else {
@@ -920,13 +920,27 @@ impl Host {
     fn select(&mut self, slot: Slot) -> io::Result<()> {
         let before = SLOTS.map(|slot| self.visible_binding(slot));
         self.views_mut().select(slot)?;
-        self.update_reveals(before)
+        self.update_reveals(before, false)
     }
 
-    fn update_reveals(&mut self, before: [Option<Binding>; 2]) -> io::Result<()> {
+    fn update_reveals(
+        &mut self,
+        before: [Option<Binding>; 2],
+        split_just_enabled: bool,
+    ) -> io::Result<()> {
+        let selected_slot = self.views().selected();
         for (slot, before) in SLOTS.into_iter().zip(before) {
             let i = index(slot);
+            // The first newly visible peer is not ready merely because the
+            // renderer produced some pixels before its document finished.
+            let policy = if split_just_enabled && selected_slot.is_some_and(|active| active != slot)
+            {
+                RevealPolicy::FirstSplitPeer
+            } else {
+                RevealPolicy::ReturningOnly
+            };
             self.reveal[i] = reveal_after_visibility_change(
+                policy,
                 self.reveal[i],
                 before,
                 self.visible_binding(slot),
