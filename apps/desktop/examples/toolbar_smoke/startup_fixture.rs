@@ -123,6 +123,11 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Resul
                 }
                 received += 1;
             }
+            Control::Resize(..) if matches!(state, State::Held | State::Audited) => {
+                return Err(io::Error::other(
+                    "viewport resize sent before first frame release",
+                ));
+            }
             Control::Focus(_) | Control::Resize(..) => {}
             _ => return Err(io::Error::other("unexpected toolbar startup fixture input")),
         }
@@ -160,6 +165,7 @@ mod tests {
             [Control::Text(PRE_AUDIT), Control::Text(RELEASE)]
                 .into_iter()
                 .chain([
+                    Control::Resize(800, 440, 1.),
                     Control::Back,
                     Control::Text(POINTER_FENCES[0]),
                     Control::Forward,
@@ -215,6 +221,24 @@ mod tests {
                 }
                 assert!(wire.is_empty(), "the fixture emitted a premature frame");
             }
+        }
+    }
+
+    #[test]
+    fn a_held_viewport_measurement_must_not_send_resize() {
+        for audited in [false, true] {
+            let input = commands(
+                audited
+                    .then_some(Control::Text(PRE_AUDIT))
+                    .into_iter()
+                    .chain([Control::Resize(800, 440, 1.)]),
+            );
+            let mut output = Vec::new();
+            let error = serve(&mut input.as_slice(), &mut output).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "viewport resize sent before first frame release"
+            );
         }
     }
 
