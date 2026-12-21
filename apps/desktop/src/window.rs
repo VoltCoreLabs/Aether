@@ -24,7 +24,7 @@ use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, W
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use viewport::Viewport;
+use viewport::{SurfaceMeasurement, Viewport};
 
 use gpui::{FocusHandle, Pixels, Point};
 use render_bridge::{
@@ -53,6 +53,10 @@ impl RenderOnce for WebContent {
         gpui::img(self.image).size_full().rounded(px(self.radius))
     }
 }
+fn web_content_well(viewport: Viewport) -> gpui::Div {
+    div().relative().flex_1().min_h_0().m(px(viewport.inset))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ContentSurface {
     Closed,
@@ -594,17 +598,18 @@ impl Render for StartPage {
             root.when(content == ContentSurface::Unavailable, |root| {
                 root.child(self.engine_unavailable(colors, cx))
             })
+            .when(content == ContentSurface::AwaitingFrame, |root| {
+                // Reserve and measure the same drawable area without a web
+                // role, focus handle, painted image, or resize sender.
+                root.child(web_content_well(viewport).child(self.viewport_canvas(false)))
+            })
             .when_some(
                 (content == ContentSurface::Live)
                     .then(|| self.frame.clone())
                     .flatten(),
                 |root, image| {
-                    let bounds = self.bounds.clone();
-                    let last_size = self.last_size.clone();
-                    let resize = self.input.clone();
-                    let scale = self.scale.clone();
                     root.child(
-                        div()
+                        web_content_well(viewport)
                             .id("web-content")
                             .role(gpui::Role::WebView)
                             .aria_label("Веб-страница")
@@ -613,10 +618,6 @@ impl Render for StartPage {
                             } else {
                                 self.cursor
                             })
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .m(px(viewport.inset))
                             .bg(rgb(colors.surface))
                             .rounded(px(viewport.radius))
                             .track_focus(&self.focus)
@@ -712,33 +713,7 @@ impl Render for StartPage {
                                 image,
                                 radius: viewport.radius,
                             })
-                            .child(
-                                gpui::canvas(
-                                    move |b, window, _| {
-                                        bounds.set(b);
-                                        let factor = window.scale_factor();
-                                        scale.set(factor);
-                                        let width =
-                                            (f32::from(b.size.width) * factor).round() as u32;
-                                        let height =
-                                            (f32::from(b.size.height) * factor).round() as u32;
-                                        if width > 0
-                                            && height > 0
-                                            && width <= 4096
-                                            && height <= 4096
-                                            && last_size.replace((width, height, factor.to_bits()))
-                                                != (width, height, factor.to_bits())
-                                            && let Some(tx) = &resize
-                                        {
-                                            let _ =
-                                                tx.try_send(Control::Resize(width, height, factor));
-                                        }
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
+                            .child(self.viewport_canvas(true)),
                     )
                 },
             )
@@ -891,6 +866,43 @@ fn run_mode(
 }
 
 impl StartPage {
+    fn viewport_canvas(&self, send_resize: bool) -> impl IntoElement + use<> {
+        let bounds = self.bounds.clone();
+        let scale = self.scale.clone();
+        let last_size = self.last_size.clone();
+        let resize = if send_resize {
+            self.input.clone()
+        } else {
+            None
+        };
+        gpui::canvas(
+            move |area, window, _| {
+                let factor = window.scale_factor();
+                let Some(measured) = SurfaceMeasurement::from_logical(
+                    area.size.width.into(),
+                    area.size.height.into(),
+                    factor,
+                ) else {
+                    bounds.set(Bounds::default());
+                    scale.set(1.);
+                    return;
+                };
+                bounds.set(area);
+                scale.set(factor);
+                if let Some(tx) = &resize {
+                    let key = measured.key();
+                    if last_size.replace(key) != key {
+                        let _ =
+                            tx.try_send(Control::Resize(measured.width, measured.height, factor));
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn sidebar_window_budget(&self, window: &Window) -> (f32, f32) {
         let viewport = self
             .viewport

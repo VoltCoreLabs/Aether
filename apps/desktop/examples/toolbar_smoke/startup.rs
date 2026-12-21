@@ -1,7 +1,7 @@
 //! Drive the actual browser toolbar on its own native test window.
 use super::{
-    App, ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId, Window,
-    bind_chrome_keys, history_press, toolbar,
+    App, ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute,
+    SurfaceMeasurement, TabId, Window, bind_chrome_keys, history_press, toolbar,
 };
 use gpui::{
     AnyWindowHandle, AppContext, AsyncApp, Bounds, FocusHandle, MouseButton, MouseDownEvent,
@@ -422,6 +422,15 @@ async fn check(
                 }
                 Stage::CheckingHeld if page.page_title == fixture::PRE_OK => {
                     assert!(page.content_surface() == ContentSurface::AwaitingFrame && page.frame.is_none());
+                    // The Windows hidden fixture does not have a usable platform viewport.
+                    // Linux and the existing owned Windows hosted window both measure here.
+                    if windows_ci || !cfg!(windows) {
+                        let area = page.bounds.get();
+                        assert!(SurfaceMeasurement::from_logical(
+                            area.size.width.into(), area.size.height.into(), page.scale.get(),
+                        ).is_some(), "usable WebContent viewport before the first frame");
+                    }
+                    assert_eq!(page.last_size.get(), (0, 0, 0), "held measurement must not send resize");
                     if let Some(capture) = &mut capture
                         && !capture
                             .checkpoint(capture::Phase::Held, window, page.toolbar_density.metrics())
