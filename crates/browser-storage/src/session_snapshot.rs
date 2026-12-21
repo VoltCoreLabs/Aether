@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 
 use super::{ProfileWriteError, ProfileWriteGuard, profile_writer::LOCK_FILE};
 
@@ -340,13 +340,16 @@ fn require_schema_objects(
     if usize::try_from(count).ok() != Some(expected.len()) {
         return Err(SessionStoreError::MalformedDatabase);
     }
-    let mut query =
-        connection.prepare("SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2")?;
+    // Compare inside SQLite; only a boolean crosses the API, not persisted DDL.
+    let mut query = connection.prepare(
+        "SELECT EXISTS (
+            SELECT 1 FROM sqlite_schema
+            WHERE type = ?1 AND name = ?2 AND sql COLLATE BINARY = ?3
+        )",
+    )?;
     for &(kind, name, sql) in expected {
-        let ddl: Option<String> = query
-            .query_row(params![kind, name], |r| r.get(0))
-            .optional()?;
-        if ddl.as_deref() != Some(sql) {
+        let exact: bool = query.query_row(params![kind, name, sql], |r| r.get(0))?;
+        if !exact {
             return Err(SessionStoreError::MalformedDatabase);
         }
     }

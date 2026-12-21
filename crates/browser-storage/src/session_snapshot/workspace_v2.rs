@@ -474,4 +474,147 @@ mod tests {
             3
         );
     }
+
+    const CHILD_MODE: &str = "AETHER_TEST_WORKSPACE_PRECOMMIT_CHILD";
+    const CHILD_PREFIX: &str = "aether-workspace-crash-";
+    const PRECOMMIT_EXIT: i32 = 77;
+
+    // Only the child started by this test is ever stopped or reaped.
+    struct OwnedBundleChild(std::process::Child);
+
+    impl OwnedBundleChild {
+        fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(8),
+                    "owned workspace fixture did not exit"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for OwnedBundleChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run only as a child of the disposable workspace crash fixture"]
+    fn workspace_precommit_child() {
+        use std::{env, fs};
+
+        if env::var(CHILD_MODE).as_deref() != Ok("1") {
+            return;
+        }
+        let root = env::current_dir().unwrap();
+        let executable = env::current_exe().unwrap();
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(CHILD_PREFIX)
+        );
+        assert_eq!(
+            root.parent().unwrap().canonicalize().unwrap(),
+            executable.parent().unwrap().canonicalize().unwrap(),
+        );
+        let before = WorkspaceSessionStore::read_existing(&root, OWNER).unwrap();
+        assert_eq!(before.catalog(), [space(1, "Original")]);
+        assert_eq!(before.high_water(), 1);
+        assert_eq!(before.snapshot().unwrap().revision(), 1);
+        assert_eq!(before.snapshot().unwrap().payload(), b"complete A");
+
+        let mut writer = WorkspaceSessionStore::open_writer(&root, OWNER).unwrap();
+        writer
+            .0
+            .connection
+            .pragma_update(None, "cache_size", 8)
+            .unwrap();
+        writer
+            .0
+            .connection
+            .pragma_update(None, "cache_spill", true)
+            .unwrap();
+        let wal = root.join("browser.sqlite-wal");
+        let old_len = fs::metadata(&wal)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let tx = writer
+            .0
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let next = [space(2, "New"), space(1, "Renamed")];
+        assert_eq!(
+            stage_bundle(&tx, OWNER, 1, &next, &vec![0xb7; 256 * 1024]).unwrap(),
+            2
+        );
+        // Verify there are real uncommitted WAL pages before exiting without Drop.
+        assert!(fs::metadata(wal).unwrap().len() > old_len.max(32));
+        std::process::exit(PRECOMMIT_EXIT);
+    }
+
+    #[test]
+    fn owned_child_exit_before_commit_preserves_the_whole_catalog_bundle() {
+        use std::{
+            env,
+            process::{Command, Stdio},
+        };
+
+        let executable = env::current_exe().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(CHILD_PREFIX)
+            .tempdir_in(executable.parent().unwrap())
+            .unwrap();
+        let root = dir.path();
+        let mut writer = WorkspaceSessionStore::create_new(root, OWNER).unwrap();
+        writer
+            .commit_bundle(0, &[space(1, "Original")], b"complete A")
+            .unwrap();
+        drop(writer);
+        let before = WorkspaceSessionStore::read_existing(root, OWNER).unwrap();
+
+        let mut child = OwnedBundleChild(
+            Command::new(executable)
+                .args([
+                    "--exact",
+                    "session_snapshot::workspace_v2::tests::workspace_precommit_child",
+                    "--ignored",
+                ])
+                .env(CHILD_MODE, "1")
+                .current_dir(root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(child.wait_for_exit().code(), Some(PRECOMMIT_EXIT));
+        assert_eq!(
+            WorkspaceSessionStore::read_existing(root, OWNER).unwrap(),
+            before
+        );
+
+        let next = [space(2, "New"), space(1, "Renamed")];
+        let mut writer = WorkspaceSessionStore::open_writer(root, OWNER).unwrap();
+        assert_eq!(writer.commit_bundle(1, &next, b"complete B").unwrap(), 2);
+        drop(writer);
+        let after = WorkspaceSessionStore::read_existing(root, OWNER).unwrap();
+        assert_eq!(after.catalog(), next);
+        assert_eq!(after.high_water(), 2);
+        let snapshot = after.snapshot().unwrap();
+        assert_eq!(
+            (snapshot.revision(), snapshot.payload()),
+            (2, b"complete B".as_slice())
+        );
+    }
 }

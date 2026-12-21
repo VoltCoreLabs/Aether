@@ -269,3 +269,46 @@ fn existing_non_wal_future_version_and_noncontiguous_catalog_fail_closed() {
         assert_eq!(fs::read(&db).unwrap(), before);
     }
 }
+
+#[test]
+fn ordinary_schema_object_changes_are_refused_in_both_versions() {
+    for version_two in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("browser.sqlite");
+        let alter = if version_two {
+            drop(WorkspaceSessionStore::create_new(root, OWNER).unwrap());
+            "ALTER TABLE workspace_catalog ADD COLUMN note TEXT"
+        } else {
+            drop(SessionStore::create_new(root, OWNER).unwrap());
+            "ALTER TABLE session_snapshot ADD COLUMN note TEXT"
+        };
+        Connection::open(&db).unwrap().execute(alter, []).unwrap();
+        let before = fs::read(&db).unwrap();
+
+        if version_two {
+            assert!(matches!(
+                WorkspaceSessionStore::read_existing(root, OWNER),
+                Err(WorkspaceSessionError::Storage(
+                    SessionStoreError::MalformedDatabase
+                ))
+            ));
+            assert!(matches!(
+                WorkspaceSessionStore::open_writer(root, OWNER),
+                Err(WorkspaceSessionError::Storage(
+                    SessionStoreError::MalformedDatabase
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                SessionStore::read_existing(root, OWNER),
+                Err(SessionStoreError::MalformedDatabase)
+            ));
+            assert!(matches!(
+                SessionStore::open_writer(root, OWNER),
+                Err(SessionStoreError::MalformedDatabase)
+            ));
+        }
+        assert_eq!(fs::read(&db).unwrap(), before);
+    }
+}
