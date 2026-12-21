@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-const LOCK_FILE: &str = ".aether-writer.lock";
+pub(super) const LOCK_FILE: &str = ".aether-writer.lock";
 
 /// Exclusive writer guard for a single local profile directory.
 ///
