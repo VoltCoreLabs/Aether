@@ -1,4 +1,7 @@
 //! Check the real stock sidebar in the already-owned native preview.
+#[path = "sidebar_rail_paint.rs"]
+mod paint;
+
 use super::{
     App, Control, PreviewSide, StartPage, StreamRoute, TabId, Window, WindowId, history_press, px,
     sidebar,
@@ -170,6 +173,8 @@ pub(super) struct VisualCheck {
     browser_window: WindowId,
     tab: TabId,
     route: StreamRoute,
+    before_width: u32,
+    paint: paint::Witness,
 }
 
 impl VisualCheck {
@@ -187,6 +192,9 @@ impl VisualCheck {
             browser_window: page.window_id,
             tab: page.tab,
             route,
+            before_width: (f32::from(page.bounds.get().size.width) * window.scale_factor()).round()
+                as u32,
+            paint: paint::Witness::default(),
         };
         probe.assert_owner(page, window);
         assert_width(entity, window, cx, side, sidebar::MAX_WIDTH);
@@ -194,6 +202,46 @@ impl VisualCheck {
         assert!(press(window, cx, "ctrl-b", false));
         assert!(release(window, cx, "b"));
         probe
+    }
+
+    /// A size match alone can carry old layout in a newly sized AE01 image.
+    /// Observe the first match, then keep that exact immutable image and
+    /// viewport throughout the existing ready/ACK exchange.
+    pub(super) fn observe_paint(
+        &mut self,
+        page: &StartPage,
+        scale: f32,
+        viewport: Option<[u32; 4]>,
+    ) -> bool {
+        let frame = viewport.map(|viewport| {
+            let image = page.frame.as_ref().expect("matched owned rail image");
+            (
+                paint::FrameKey {
+                    image: image.id.0,
+                    viewport,
+                    scale_bits: scale.to_bits(),
+                },
+                image.as_bytes(0),
+            )
+        });
+        let was_pinned = self.paint.is_pinned();
+        match self.paint.observe(frame, self.before_width) {
+            None => false,
+            Some(paint::Layout::Current) => {
+                if !was_pinned {
+                    eprintln!("Aether owned rail paint: confirmed-current");
+                }
+                true
+            }
+            Some(paint::Layout::Stale) => {
+                eprintln!("Aether owned rail paint: stale");
+                panic!("first size-matched owned rail image retained the previous layout");
+            }
+            Some(paint::Layout::Inconclusive) => {
+                eprintln!("Aether owned rail paint: inconclusive");
+                panic!("owned rail paint was unrecognised or changed before ACK");
+            }
+        }
     }
 
     pub(super) fn collapsed(
