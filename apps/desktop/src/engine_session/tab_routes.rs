@@ -103,6 +103,7 @@ pub struct TabRoutes {
     focus_version: u64,
     focus: Option<Focus>,
     focus_gate: FocusGate,
+    waiting_focus: bool,
 }
 
 impl TabRoutes {
@@ -130,6 +131,7 @@ impl TabRoutes {
             focus_version: 0,
             focus: None,
             focus_gate: FocusGate::new(session),
+            waiting_focus: false,
         })
     }
 
@@ -146,7 +148,12 @@ impl TabRoutes {
             .map(|view| view.route)
     }
 
-    pub fn selected(&self) -> Option<TabRoute> {
+    /// Identity for tab chrome only; it is not permission to show pixels.
+    pub fn selected_tab(&self) -> Option<TabId> {
+        self.selected_route().map(TabRoute::tab)
+    }
+
+    fn selected_route(&self) -> Option<TabRoute> {
         self.route(self.browser.window(self.window)?.active_tab()?)
     }
 
@@ -194,7 +201,7 @@ impl TabRoutes {
                 }
                 let view = route.surface.view;
                 let (model, wire, effect) = if matches!(action, TabAction::Select(_)) {
-                    if self.selected() == Some(route) {
+                    if self.selected_route() == Some(route) {
                         return Ok(());
                     }
                     (
@@ -214,6 +221,7 @@ impl TabRoutes {
                 Self::apply(&mut next, model)?;
                 send(Command::Change(id, wire))?;
                 self.focus = None; // The host clears focus for Select and Close.
+                self.waiting_focus = false;
                 self.waiting = Some(Pending {
                     id,
                     effect,
@@ -339,11 +347,13 @@ impl TabRoutes {
                 }
             }
             Event::FocusConfirmed(_) | Event::FocusRejected(_) => {
-                self.focus_gate.reply(&message);
+                if self.focus_gate.reply(&message) {
+                    self.waiting_focus = false;
+                }
             }
             Event::Page(page) => match page.field {
                 PageField::History(report) => {
-                    let Some(route) = self.selected() else {
+                    let Some(route) = self.selected_route() else {
                         return Ok(());
                     };
                     if route.surface.view == page.view && route.surface.size == report.size
@@ -369,7 +379,7 @@ impl TabRoutes {
     }
 
     fn commit(&mut self, pending: Pending) {
-        let before = self.selected();
+        let before = self.selected_route();
         match pending.effect {
             Effect::Open(route) => {
                 self.tabs[index(route.surface.view.slot)] = Some(Tab {
@@ -387,10 +397,11 @@ impl TabRoutes {
         if let Some(model) = pending.model {
             self.browser = model;
         }
-        let selected = self.selected();
+        let selected = self.selected_route();
         if selected != before {
             self.newest_frame = None;
             self.focus = None;
+            self.waiting_focus = false;
             self.can_install = selected.is_some_and(|route| {
                 let tab = self.tabs[index(route.surface.view.slot)].as_mut().unwrap();
                 tab.history = HistoryAvailability::Unknown;
@@ -407,7 +418,7 @@ impl TabRoutes {
         install: impl FnOnce(TabRoute, Frame) -> io::Result<()>,
     ) -> io::Result<()> {
         let key = frame.key();
-        let Some(route) = self.selected().filter(|route| {
+        let Some(route) = self.selected_route().filter(|route| {
             self.presentable(*route)
                 && key.session == self.session
                 && key.tag.surface == route.surface
@@ -429,11 +440,23 @@ impl TabRoutes {
         // old host frame lane. Only a future producer-side fence can reopen it.
         self.phase == Phase::Connected
             && self.can_install
-            && self.selected() == Some(route)
+            && self.selected_route() == Some(route)
             && !self
                 .waiting
                 .as_ref()
                 .is_some_and(|pending| pending.effect.topology())
+    }
+
+    /// Check the exact key stored with the cached image before painting it.
+    /// Draw the placeholder if the route or frame is not current.
+    pub fn can_paint(&self, cached: FrameKey) -> bool {
+        !self.waiting_focus
+            && self.newest_frame == Some(cached)
+            && self.selected_route().is_some_and(|route| {
+                self.presentable(route)
+                    && cached.session == self.session
+                    && cached.tag.surface == route.surface
+            })
     }
 
     fn ready(&self, route: TabRoute) -> bool {
@@ -470,6 +493,7 @@ impl TabRoutes {
             return Err(unavailable());
         }
         self.focus = Some(focus);
+        self.waiting_focus = true;
         Ok(())
     }
 
@@ -515,6 +539,7 @@ impl TabRoutes {
         self.waiting = None;
         self.tabs = [None, None];
         self.focus = None;
+        self.waiting_focus = false;
         self.newest_frame = None;
         self.can_install = false;
     }

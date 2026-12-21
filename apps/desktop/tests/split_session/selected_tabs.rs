@@ -2,7 +2,7 @@
 use super::*;
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use render_bridge::split::{BuiltinPage, Focus, HistoryAvailability, PageEvent};
-use split_session::PipeMode;
+use split_session::{PipeMode, index};
 
 #[path = "../../src/engine_session/tab_routes.rs"]
 mod tab_routes;
@@ -35,6 +35,7 @@ struct Peer {
     to_host: Receiver<Vec<u8>>,
     pipe: SplitSession,
     credits: FrameCredits,
+    cached: [Option<FrameKey>; 2],
 }
 
 impl Peer {
@@ -66,6 +67,7 @@ impl Peer {
             to_host,
             pipe,
             credits: FrameCredits::new(id, NonZeroUsize::new(extent().rgba_bytes()).unwrap()),
+            cached: [None, None],
         }
     }
 
@@ -140,12 +142,17 @@ impl Peer {
             session: self.id,
             body: ack
         }));
+        if accepted.is_some() {
+            self.cached[index(surface.view.slot)] = Some(key);
+        }
         accepted
     }
 
-    fn finish(self) {
+    fn finish(self, routes: &mut TabRoutes) {
         drop(self.to_desktop);
         self.pipe.joined.join().unwrap().into_result().unwrap();
+        assert!(self.pipe.notices.recv_blocking().is_err());
+        routes.disconnect();
     }
 }
 
@@ -199,13 +206,19 @@ fn select(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) {
     routes
         .dispatch(TabAction::Select(route), |command| peer.send(command))
         .unwrap();
-    assert_ne!(routes.selected(), Some(route));
+    assert_ne!(routes.selected_tab(), Some(route.tab()));
+    assert!(
+        peer.cached
+            .iter()
+            .flatten()
+            .all(|key| !routes.can_paint(*key))
+    );
     let Command::Change(request, change) = peer.command() else {
         panic!("expected exact Select");
     };
     assert_eq!(change, Change::Select(route.surface().view));
     peer.applied(routes, request);
-    assert_eq!(routes.selected(), Some(route));
+    assert_eq!(routes.selected_tab(), Some(route.tab()));
 }
 
 fn focus(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) -> Focus {
@@ -252,7 +265,10 @@ fn old_a_after_select_applied_is_acked_but_never_installed_on_return() {
             io::ErrorKind::InvalidInput,
         );
     }
+    let cached_a = peer.cached[index(Slot::A)].unwrap();
+    assert!(routes.can_paint(cached_a));
     let focus_a = focus(&peer, &mut routes, a);
+    assert!(!routes.can_paint(cached_a));
     assert!(
         routes
             .input(a, Control::Text('a'), |command| peer.send(command))
@@ -260,6 +276,7 @@ fn old_a_after_select_applied_is_acked_but_never_installed_on_return() {
     );
     peer.event(&mut routes, Event::FocusConfirmed(focus_a))
         .unwrap();
+    assert!(routes.can_paint(cached_a));
     routes
         .input(a, Control::Text('a'), |command| peer.send(command))
         .unwrap();
@@ -292,10 +309,13 @@ fn old_a_after_select_applied_is_acked_but_never_installed_on_return() {
         .dispatch(TabAction::Open(tab(2)), |command| peer.send(command))
         .unwrap();
     let b = opened(&peer, &mut routes, tab(2), Slot::B);
-    assert_eq!(routes.selected(), Some(a));
+    assert_eq!(routes.selected_tab(), Some(a.tab()));
     select(&peer, &mut routes, b);
     assert_eq!(peer.frame(&mut routes, b.surface(), 1), Some(b));
+    let cached_b = peer.cached[index(Slot::B)].unwrap();
     let focus_b = focus(&peer, &mut routes, b);
+    assert!(!routes.can_paint(cached_a));
+    assert!(!routes.can_paint(cached_b));
     peer.event(&mut routes, Event::FocusConfirmed(focus_a))
         .unwrap();
     assert!(
@@ -303,8 +323,10 @@ fn old_a_after_select_applied_is_acked_but_never_installed_on_return() {
             .input(b, Control::Text('b'), |command| peer.send(command))
             .is_err()
     );
+    assert!(!routes.can_paint(cached_b)); // Late A confirmation did not unlock B.
     peer.event(&mut routes, Event::FocusConfirmed(focus_b))
         .unwrap();
+    assert!(routes.can_paint(cached_b));
     assert!(
         routes
             .input(a, Control::Text('b'), |command| peer.send(command))
@@ -337,10 +359,18 @@ fn old_a_after_select_applied_is_acked_but_never_installed_on_return() {
     select(&peer, &mut routes, a);
     // This same-surface A frame advances the wire sequence but was queued
     // during the first activation. Applied does not order the host's lanes.
+    assert_eq!(routes.selected_tab(), Some(tab(1)));
+    assert_eq!(peer.cached[index(Slot::A)], Some(cached_a));
+    assert!(
+        !routes.can_paint(cached_a),
+        "returning selection must show the placeholder despite the retained cache"
+    );
     assert_eq!(peer.frame(&mut routes, a.surface(), 2), None);
+    assert_eq!(peer.cached[index(Slot::A)], Some(cached_a));
+    assert!(!routes.can_paint(cached_a));
     assert!(routes.focus(Some(a), |command| peer.send(command)).is_err());
     assert_eq!(routes.history(a), HistoryAvailability::Unknown);
-    peer.finish();
+    peer.finish(&mut routes);
 }
 
 #[test]
@@ -373,7 +403,7 @@ fn reopen_same_tab_id_rejects_old_view_even_after_the_new_select() {
     };
     assert_eq!(view, old_b.surface().view);
     peer.applied(&mut routes, closed);
-    assert_eq!(routes.selected(), Some(a));
+    assert_eq!(routes.selected_tab(), Some(a.tab()));
     assert!(routes.browser().tab(tab(2)).is_none());
     assert_eq!(peer.frame(&mut routes, old_b.surface(), 1), None);
 
@@ -396,5 +426,8 @@ fn reopen_same_tab_id_rejects_old_view_even_after_the_new_select() {
     select(&peer, &mut routes, b);
     assert_eq!(peer.frame(&mut routes, old_b.surface(), 2), None);
     assert_eq!(peer.frame(&mut routes, b.surface(), 3), Some(b));
-    peer.finish();
+    let cached = peer.cached[index(Slot::B)].unwrap();
+    assert!(routes.can_paint(cached));
+    peer.finish(&mut routes);
+    assert!(!routes.can_paint(cached)); // Physical cache survives transport EOF.
 }
