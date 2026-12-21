@@ -611,3 +611,94 @@ fn control_and_event_queues_backpressure_without_losing_the_rejected_message() {
     events.try_send(held).unwrap();
     assert_eq!(rx.recv().unwrap(), later);
 }
+
+#[test]
+fn activation_query_has_exact_route_and_compound_frame() {
+    let session = id(7);
+    let target = surface(view(Slot::A, 4), 2);
+    let request = RequestId::new(12).unwrap();
+    let activation = RequestId::new(11).unwrap();
+    let command = message(
+        session,
+        Command::RequestActivationFrame {
+            request,
+            activation,
+            target,
+        },
+    );
+    let mut wire = Vec::new();
+    split::write_command(&mut wire, &command).unwrap();
+    assert_eq!(&wire[..5], b"v\x21\0\0\0");
+    assert_eq!(
+        split::read_command(&mut wire.as_slice(), session).unwrap(),
+        Some(command)
+    );
+    assert_eq!(
+        split::read_command(&mut wire.as_slice(), id(8))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    let frame = key(session, target, 8);
+    let event = message(
+        session,
+        Event::Page(PageEvent::activation_frame(request, activation, frame.tag)),
+    );
+    let mut prefix = Vec::new();
+    split::write_event(&mut prefix, &event).unwrap();
+    assert_eq!(&prefix[..5], b"E\x2a\0\0\0");
+    let extent = Extent::new(1, 1).unwrap();
+    let encode = |key| {
+        let mut bytes = prefix.clone();
+        split::write_frame(
+            &mut bytes,
+            &mut credits(session, 4),
+            key,
+            extent,
+            &[1, 2, 3, 255],
+        )
+        .unwrap();
+        bytes
+    };
+    let bytes = encode(frame);
+    for (wire, expected_error) in [
+        (bytes.as_slice(), None),
+        (&bytes[..bytes.len() - 1], Some(ErrorKind::UnexpectedEof)),
+        (prefix.as_slice(), Some(ErrorKind::UnexpectedEof)),
+    ] {
+        let mut wire = wire;
+        let mut credits = credits(session, 4);
+        let Some(HostPacket::Event(received)) =
+            split::read_host_packet(&mut wire, &mut credits).unwrap()
+        else {
+            panic!("expected the typed prefix");
+        };
+        assert_eq!(received, event);
+        let pixels = split::read_activation_pixels(&mut wire, &mut credits, &received);
+        if let Some(expected) = expected_error {
+            assert_eq!(pixels.unwrap_err().kind(), expected);
+        } else {
+            assert_eq!(pixels.unwrap().key(), frame);
+            assert!(wire.is_empty());
+            assert!(credits.acknowledge(&message(session, Command::FrameAck(frame.tag))));
+        }
+    }
+
+    let wrong = encode(key(session, target, 9));
+    let mut unrelated = prefix.clone();
+    split::write_event(
+        &mut unrelated,
+        &message(session, Event::Applied(activation)),
+    )
+    .unwrap();
+    for bytes in [wrong, unrelated] {
+        let mut wire = &bytes[prefix.len()..];
+        assert_eq!(
+            split::read_activation_pixels(&mut wire, &mut credits(session, 4), &event)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
