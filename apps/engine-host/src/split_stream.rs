@@ -1205,8 +1205,13 @@ impl Host {
                 }
             }
             Command::SetFocus(focus) => {
+                let before = self.selected_surface();
                 let event = self.focus(focus)?;
                 if let Event::FocusConfirmed(focus) = event {
+                    let after = self.selected_surface();
+                    if let Some(ticket) = self.activation.focus_changed(before, after) {
+                        self.retire_activation(ticket);
+                    }
                     self.waiting_focus = Some(focus);
                 }
                 event

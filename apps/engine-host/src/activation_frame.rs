@@ -37,6 +37,20 @@ impl Activation {
         self.pending.take()
     }
 
+    /// Legacy focus can change the selected surface, but does not mint a
+    /// request-backed activation. Focus/blur on the same surface preserves it.
+    pub(super) fn focus_changed(
+        &mut self,
+        before: Option<Surface>,
+        after: Option<Surface>,
+    ) -> Option<Ticket> {
+        if before == after {
+            return None;
+        }
+        self.selected = None;
+        self.pending.take()
+    }
+
     pub(super) fn accepts(&self, activation: RequestId, target: Surface) -> bool {
         self.selected == Some((activation, target)) && self.pending.is_none()
     }
@@ -183,6 +197,60 @@ mod tests {
         );
         assert!(!current.accepts(request(10), a.surface));
         assert!(current.accepts(request(10), reopened));
+    }
+
+    #[test]
+    fn legacy_focus_only_revokes_when_the_selected_surface_actually_changes() {
+        let a = binding(Slot::A, 1);
+        let b = binding(Slot::B, 1);
+        let mut current = Activation::default();
+        let mark = RevealMark {
+            binding: a,
+            visibility: 1,
+        };
+        let now = Instant::now();
+        let limit = Duration::from_secs(10);
+        current.changed(
+            request(1),
+            Change::Open(a.surface.view),
+            None,
+            Some(a.surface),
+        );
+        assert!(
+            current
+                .focus_changed(Some(a.surface), Some(a.surface))
+                .is_none()
+        );
+        assert!(current.accepts(request(1), a.surface));
+        current.begin(request(2), request(1), mark, now, limit);
+        assert!(
+            current
+                .focus_changed(Some(a.surface), Some(a.surface))
+                .is_none()
+        );
+        assert_eq!(current.remaining(now), Some(limit));
+        assert_eq!(
+            current
+                .focus_changed(Some(a.surface), Some(b.surface))
+                .map(|ticket| ticket.request),
+            Some(request(2))
+        );
+        assert!(current.complete(mark).is_none());
+        assert!(!current.accepts(request(1), b.surface));
+
+        assert!(
+            current
+                .focus_changed(Some(b.surface), Some(a.surface))
+                .is_none()
+        );
+        assert!(!current.accepts(request(1), a.surface));
+        current.changed(
+            request(3),
+            Change::Select(a.surface.view),
+            Some(a.surface),
+            Some(a.surface),
+        );
+        assert!(current.accepts(request(3), a.surface));
     }
 
     #[test]

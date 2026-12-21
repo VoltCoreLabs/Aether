@@ -18,6 +18,15 @@ fn ordinary_receipt_with_credit_held(pipe: &mut Pipe, expected: Event) {
     }
 }
 
+fn focus_with_credits_held(pipe: &mut Pipe, generation: u64, target: Option<View>) {
+    let focus = Focus {
+        generation: FocusGeneration::new(generation).unwrap(),
+        target,
+    };
+    pipe.send(Command::SetFocus(focus));
+    ordinary_receipt_with_credit_held(pipe, Event::FocusConfirmed(focus));
+}
+
 fn first_proven_about(
     pipe: &mut Pipe,
     expected: Surface,
@@ -135,31 +144,43 @@ fn actual_ae02_activation_proves_return_and_close_fallback_after_the_old_ack() {
         ordinary_receipt_with_credit_held(&mut pipe, Event::Applied(request(6)));
         pipe.send(select(7, a));
         ordinary_receipt_with_credit_held(&mut pipe, Event::Applied(request(7)));
-        pipe.send(observe(8, 1)); // Same surface, wrong activation.
+        focus_with_credits_held(&mut pipe, 1, Some(b.view));
+        focus_with_credits_held(&mut pipe, 2, Some(a.view));
+        pipe.send(observe(8, 7)); // A is visible again but this activation was revoked.
         ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(8)));
-        pipe.send(observe(9, 7));
-        pipe.ack(old_b); // The other slot's credit cannot release A.
-        pipe.send(observe(10, 7)); // A still owns its old lease and one pending query.
-        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(10)));
-        let returned_a = first_proven_about(&mut pipe, a, 7, 9, old_a);
 
-        pipe.send(select(11, b));
-        pipe.until_event(Event::Applied(request(11)));
-        pipe.send(Command::Change(request(12), Change::Close(b.view)));
-        pipe.until_event(Event::Applied(request(12)));
-        pipe.send(observe(13, 7));
-        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(13)));
+        pipe.send(select(9, a)); // An explicit selection mints a fresh activation.
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Applied(request(9)));
+        focus_with_credits_held(&mut pipe, 3, Some(a.view));
+        focus_with_credits_held(&mut pipe, 4, None);
+        pipe.send(observe(10, 9));
+        pipe.send(observe(11, 9)); // A owns its old lease and one pending query.
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(11)));
+        let returned_a = first_proven_about(&mut pipe, a, 9, 10, old_a);
+
+        // B can become visible during Select -> Close. Keep its exact old
+        // lease through both commands so no legal peer frame can overtake
+        // an ordinary receipt while we are checking that A is still held.
+        pipe.send(select(12, b));
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Applied(request(12)));
+        pipe.send(Command::Change(request(13), Change::Close(b.view)));
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Applied(request(13)));
+        pipe.send(observe(14, 9));
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(14)));
         pipe.send(Command::RequestActivationFrame {
-            request: request(14),
-            activation: request(12),
+            request: request(15),
+            activation: request(13),
             target: Surface {
                 size: SizeGeneration::new(2).unwrap(),
                 ..a
             },
         });
-        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(14)));
-        pipe.send(observe(15, 12));
-        let survivor = first_proven_about(&mut pipe, a, 12, 15, returned_a);
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(15)));
+        pipe.send(observe(16, 13));
+        pipe.ack(old_b); // The closed peer's exact ACK cannot release A.
+        pipe.send(observe(17, 13));
+        ordinary_receipt_with_credit_held(&mut pipe, Event::Rejected(request(17)));
+        let survivor = first_proven_about(&mut pipe, a, 13, 16, returned_a);
         pipe.ack(survivor);
         pipe.close();
     });
