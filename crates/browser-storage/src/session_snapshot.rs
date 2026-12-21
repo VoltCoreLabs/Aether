@@ -19,6 +19,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 
 use super::{ProfileWriteError, ProfileWriteGuard, profile_writer::LOCK_FILE};
 
+pub(super) mod workspace_v2;
+
 pub const MAX_SESSION_PAYLOAD: usize = 8 * 1024 * 1024;
 
 const APPLICATION_ID: i64 = 0x4145_5448; // AETH
@@ -135,6 +137,15 @@ impl SessionStore {
     /// A failed initialization may leave an unrecognized database for explicit
     /// recovery; neither opening nor another create will silently adopt it.
     pub fn create_new(root: &Path, owner: NonZeroU128) -> Result<Self, SessionStoreError> {
+        Self::create_with_schema(root, owner, SCHEMA_VERSION, |_| Ok(()))
+    }
+
+    fn create_with_schema(
+        root: &Path,
+        owner: NonZeroU128,
+        schema_version: i64,
+        install_catalog: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), SessionStoreError>,
+    ) -> Result<Self, SessionStoreError> {
         require_new(root)?;
         let guard = acquire(root)?;
         require_new(root)?;
@@ -156,14 +167,13 @@ impl SessionStore {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(SCHEMA_V1, [])?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.pragma_update(None, "user_version", schema_version)?;
         transaction.execute(
             "INSERT INTO session_snapshot (singleton, owner, revision) VALUES (1, ?1, 0)",
             [owner.get().to_be_bytes()],
         )?;
-        transaction
-            .commit()
-            .map_err(SessionStoreError::CommitUnconfirmed)?;
+        install_catalog(&transaction)?;
+        confirm_commit(transaction)?;
         Ok(Self {
             connection,
             _guard: guard,
@@ -173,18 +183,30 @@ impl SessionStore {
 
     /// Open an identified existing store, without repairing or migrating it.
     pub fn open_writer(root: &Path, owner: NonZeroU128) -> Result<Self, SessionStoreError> {
+        Self::open_with_validation(root, owner, |connection| {
+            inspect_legacy(connection, owner, false).map(|_| ())
+        })
+    }
+
+    fn open_with_validation<E>(
+        root: &Path,
+        owner: NonZeroU128,
+        inspect: impl Fn(&Connection) -> Result<(), E>,
+    ) -> Result<Self, E>
+    where
+        E: From<SessionStoreError>,
+    {
         let path = existing_database(root)?;
         // When no lock file exists yet, only a verified store may cause its
         // creation. When it exists, a cooperating writer is rejected first.
         if !regular_file_if_present(&root.join(LOCK_FILE))? {
-            inspect_read_only(&path, owner, false)?;
+            inspect_read_only(&path, &inspect)?;
         }
         let guard = acquire(root)?;
         let path = existing_database(root)?;
-        inspect_read_only(&path, owner, false)?;
+        inspect_read_only(&path, &inspect)?;
         let connection = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        validate_schema(&connection)?;
-        read_record(&connection, owner, false)?;
+        inspect(&connection)?;
         configure_writer(&connection, false)?;
         Ok(Self {
             connection,
@@ -200,7 +222,8 @@ impl SessionStore {
         owner: NonZeroU128,
     ) -> Result<Option<SessionSnapshot>, SessionStoreError> {
         let path = existing_database(root)?;
-        let record = inspect_read_only(&path, owner, true)?;
+        let record =
+            inspect_read_only(&path, |connection| inspect_legacy(connection, owner, true))?;
         Ok(record.payload.map(|payload| SessionSnapshot {
             revision: record.revision,
             payload,
@@ -219,11 +242,15 @@ impl SessionStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = stage_latest(&transaction, self.owner, expected_revision, payload)?;
-        transaction
-            .commit()
-            .map_err(SessionStoreError::CommitUnconfirmed)?;
+        confirm_commit(transaction)?;
         Ok(revision)
     }
+}
+
+fn confirm_commit(transaction: rusqlite::Transaction<'_>) -> Result<(), SessionStoreError> {
+    transaction
+        .commit()
+        .map_err(SessionStoreError::CommitUnconfirmed)
 }
 
 fn acquire(root: &Path) -> Result<ProfileWriteGuard, SessionStoreError> {
@@ -262,38 +289,66 @@ fn require_wal(connection: &Connection) -> Result<(), SessionStoreError> {
     }
 }
 
-fn inspect_read_only(
+fn inspect_read_only<T, E>(
     path: &Path,
+    inspect: impl FnOnce(&Connection) -> Result<T, E>,
+) -> Result<T, E>
+where
+    E: From<SessionStoreError>,
+{
+    let mut connection = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let transaction = connection.transaction().map_err(SessionStoreError::from)?;
+    inspect(&transaction)
+}
+
+fn inspect_legacy(
+    connection: &Connection,
     owner: NonZeroU128,
     payload: bool,
 ) -> Result<Record, SessionStoreError> {
-    let mut connection = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let transaction = connection.transaction()?;
-    validate_schema(&transaction)?;
-    require_wal(&transaction)?;
-    read_record(&transaction, owner, payload)
+    validate_schema(connection)?;
+    require_wal(connection)?;
+    read_record(connection, owner, payload)
 }
 
 fn validate_schema(connection: &Connection) -> Result<(), SessionStoreError> {
+    validate_database_identity(connection, SCHEMA_VERSION)?;
+    require_schema_objects(connection, &[("table", "session_snapshot", SCHEMA_V1)])
+}
+
+fn validate_database_identity(
+    connection: &Connection,
+    schema_version: i64,
+) -> Result<(), SessionStoreError> {
     let application: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if application != APPLICATION_ID {
         return Err(SessionStoreError::ForeignDatabase);
     }
     let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    if version != schema_version {
         return Err(SessionStoreError::UnsupportedSchema);
     }
-    let ddl: Option<String> = connection
-        .query_row(
-            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'session_snapshot'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
+    Ok(())
+}
+
+fn require_schema_objects(
+    connection: &Connection,
+    expected: &[(&str, &str, &str)],
+) -> Result<(), SessionStoreError> {
     let count: i64 =
         connection.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-    if ddl.as_deref() != Some(SCHEMA_V1) || count != 1 {
+    if usize::try_from(count).ok() != Some(expected.len()) {
         return Err(SessionStoreError::MalformedDatabase);
+    }
+    let mut query =
+        connection.prepare("SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2")?;
+    for &(kind, name, sql) in expected {
+        let ddl: Option<String> = query
+            .query_row(params![kind, name], |r| r.get(0))
+            .optional()?;
+        if ddl.as_deref() != Some(sql) {
+            return Err(SessionStoreError::MalformedDatabase);
+        }
     }
     Ok(())
 }
@@ -362,15 +417,34 @@ fn stage_latest(
 ) -> Result<i64, SessionStoreError> {
     validate_schema(transaction)?;
     let current = read_record(transaction, owner, false)?.revision;
+    let next = next_revision(current, expected_revision, payload)?;
+    write_record(transaction, owner, current, next, payload)?;
+    Ok(next)
+}
+
+fn next_revision(
+    current: i64,
+    expected_revision: i64,
+    payload: &[u8],
+) -> Result<i64, SessionStoreError> {
     if current != expected_revision {
         return Err(SessionStoreError::StaleRevision);
     }
     if payload.len() > MAX_SESSION_PAYLOAD {
         return Err(SessionStoreError::SnapshotTooLarge);
     }
-    let next = current
+    current
         .checked_add(1)
-        .ok_or(SessionStoreError::RevisionExhausted)?;
+        .ok_or(SessionStoreError::RevisionExhausted)
+}
+
+fn write_record(
+    transaction: &rusqlite::Transaction<'_>,
+    owner: NonZeroU128,
+    current: i64,
+    next: i64,
+    payload: &[u8],
+) -> Result<(), SessionStoreError> {
     let changed = transaction.execute(
         "UPDATE session_snapshot SET revision = ?1, payload_format = ?2, payload = ?3
          WHERE singleton = 1 AND owner = ?4 AND revision = ?5",
@@ -385,7 +459,7 @@ fn stage_latest(
     if changed != 1 {
         return Err(SessionStoreError::MalformedDatabase);
     }
-    Ok(next)
+    Ok(())
 }
 
 fn checked_paths(root: &Path) -> Result<bool, SessionStoreError> {
