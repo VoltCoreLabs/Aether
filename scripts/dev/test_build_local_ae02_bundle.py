@@ -1,6 +1,7 @@
 """Synthetic input only: no Cargo build or product launch."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -165,6 +166,112 @@ class LocalBundleTest(unittest.TestCase):
                 bundle.build_bundle(self.root, "Linux")
             builder.assert_not_called()
         self.assertEqual(stock_host.read_bytes(), b"stock AE01")
+
+    def hosted_fixture(self, system):
+        runner = self.root / "runner"
+        owner = runner / "aether-stock-preview-bundle-fixture"
+        owner.mkdir(parents=True)
+        suffix = ".exe" if system == "Windows" else ""
+        names = ["aether" + suffix, "aether-engine-host" + suffix]
+        if system == "Windows":
+            names.extend(["libEGL.dll", "libGLESv2.dll"])
+        source = ("a" * 40, "b" * 40)
+        artifacts = {
+            path: bundle.fingerprint(path)
+            for name in names
+            for path in [self.file(self.root / "built" / name)]
+        }
+        with mock.patch.object(bundle, "checkout", return_value=source):
+            directory = bundle.stage(self.root, system, source, artifacts, parent=owner)
+        receipt = bundle.fingerprint(directory / "bundle.json")["sha256"]
+        return runner, directory, source, receipt, artifacts
+
+    def test_hosted_receipt_checks_the_exact_linux_and_windows_stage(self):
+        for system in ("Linux", "Windows"):
+            with self.subTest(system=system):
+                runner, directory, source, receipt, artifacts = self.hosted_fixture(system)
+                files = bundle.hosted_bundle_files(runner, directory, system, source, receipt)
+                self.assertEqual(set(files), {directory / path.name for path in artifacts})
+                for path, digest in artifacts.items():
+                    staged = directory / path.name
+                    self.assertEqual(bundle.verify_bundled_file(staged, files[staged]), digest["sha256"])
+                # Fixtures for the two platforms have independent build inputs.
+                for path in artifacts:
+                    path.unlink()
+                (self.root / "runner").rename(self.root / ("tested-" + system))
+
+    def test_hosted_receipt_rejects_stale_missing_or_tampered_pair(self):
+        runner, directory, source, receipt, _ = self.hosted_fixture("Linux")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            bundle.hosted_bundle_files(runner, directory, "Linux", (source[0], "c" * 40), receipt)
+        with self.assertRaisesRegex(ValueError, "owned"):
+            bundle.hosted_bundle_files(self.root, directory, "Linux", source, receipt)
+        with self.assertRaisesRegex(ValueError, "receipt digest"):
+            bundle.hosted_bundle_files(runner, directory, "Linux", source, "c" * 64)
+
+        receipt_path = directory / "bundle.json"
+        original_receipt = receipt_path.read_bytes()
+        for field, value in (("platform", "Windows"), ("profile", "release"), ("commit", "c" * 40)):
+            manifest = json.loads(original_receipt)
+            manifest[field] = value
+            receipt_path.write_text(json.dumps(manifest), encoding="utf-8")
+            wrong = bundle.fingerprint(receipt_path)["sha256"]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "identity"):
+                bundle.hosted_bundle_files(runner, directory, "Linux", source, wrong)
+        receipt_path.write_bytes(original_receipt)
+
+        files = bundle.hosted_bundle_files(runner, directory, "Linux", source, receipt)
+        host = directory / "aether-engine-host"
+        content = host.read_bytes()
+        host.write_bytes(b"x" * len(content))
+        with self.assertRaisesRegex(ValueError, "digest"):
+            bundle.verify_bundled_file(host, files[host])
+        host.unlink()
+        with self.assertRaisesRegex(ValueError, "files"):
+            bundle.hosted_bundle_files(runner, directory, "Linux", source, receipt)
+        host.write_bytes(content)
+        (directory / "bundle.json").unlink()
+        with self.assertRaisesRegex(ValueError, "files"):
+            bundle.hosted_bundle_files(runner, directory, "Linux", source, receipt)
+
+    def test_hosted_windows_stock_runner_uses_only_the_verified_pair(self):
+        proof_spec = importlib.util.spec_from_file_location(
+            "stock_ae02_preview_proof", Path(bundle.__file__).with_name("stock_ae02_preview_proof.py"),
+        )
+        proof = importlib.util.module_from_spec(proof_spec)
+        with mock.patch.dict(sys.modules, {proof_spec.name: proof}):
+            proof_spec.loader.exec_module(proof)
+        runner, directory, source, receipt, _ = self.hosted_fixture("Windows")
+        app, host = (directory / name for name in ("aether.exe", "aether-engine-host.exe"))
+        wgc = self.file(self.root / "target/debug/examples/owned_windows_sidebar_capture.exe")
+        argv = [
+            str(app), str(host), bundle.fingerprint(app)["sha256"], bundle.fingerprint(host)["sha256"],
+            "--wgc", str(wgc), "--staged-bundle", str(directory), receipt,
+        ]
+        helper = mock.Mock()
+        helper.exact_product.side_effect = lambda path: path.resolve(strict=True)
+        helper.digest.side_effect = lambda path: bundle.fingerprint(path)["sha256"]
+        env = {
+            "RUNNER_TEMP": str(runner), "GITHUB_SHA": source[0], "GITHUB_RUN_ID": "1",
+            "GITHUB_RUN_ATTEMPT": "1", "GITHUB_JOB": "native",
+        }
+        with (
+            mock.patch.object(proof.sys, "platform", "win32"),
+            mock.patch.object(proof.Path, "cwd", return_value=self.root),
+            mock.patch.object(proof.sp, "check_output", return_value="\n".join(source)),
+            mock.patch.object(proof, "existing_helpers", return_value=helper),
+            mock.patch.object(proof, "observe") as observe,
+            mock.patch.dict(proof.os.environ, env),
+        ):
+            proof.main(argv)
+            observe.assert_called_once()
+            self.assertEqual(observe.call_args.args[2:5], (app, host, wgc))
+            observe.reset_mock()
+            dll = directory / "libEGL.dll"
+            dll.write_bytes(b"x" * dll.stat().st_size)
+            with self.assertRaisesRegex(RuntimeError, "bundle file differs"):
+                proof.main(argv)
+            observe.assert_not_called()
 
     def test_checkout_rejects_dirty_source_before_running_any_builder(self):
         with mock.patch.object(bundle, "run", return_value="?? injected-source.rs\n") as calls:

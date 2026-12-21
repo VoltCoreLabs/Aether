@@ -81,8 +81,20 @@ def cargo_build(workspace, target, name, suffix, feature, *, manifest):
     return cargo_product(output, manifest, target, name, suffix, feature)
 
 
-def stage(root, system, source, products):
-    parent = root / "target/local-ae02-bundles"
+def bundle_identity(system, source):
+    return {
+        "format": "aether-local-ae02-dev-v1",
+        "platform": system,
+        "profile": "debug",
+        "commit": source[0],
+        "tree": source[1],
+        "host_feature": "split-v2",
+    }
+
+
+def stage(root, system, source, products, *, parent=None):
+    if parent is None:
+        parent = root / "target/local-ae02-bundles"
     if parent.resolve() != parent:
         raise ValueError("local AE02 staging directory must not be redirected")
     parent.mkdir(parents=True, exist_ok=True)
@@ -98,13 +110,7 @@ def stage(root, system, source, products):
                 raise ValueError(f"build file changed during staging: {path.name}")
         if checkout(root) != source:
             raise ValueError("local checkout changed during the AE02 bundle build")
-        receipt = {
-            "format": "aether-local-ae02-dev-v1",
-            "platform": system,
-            "profile": "debug",
-            "commit": source[0],
-            "tree": source[1],
-            "host_feature": "split-v2",
+        receipt = bundle_identity(system, source) | {
             "files": {path.name: info for path, info in products.items()},
         }
         with pending.open("x", encoding="utf-8", newline="\n") as file:
@@ -124,6 +130,71 @@ def stage(root, system, source, products):
             pass
         raise
     return destination
+
+
+def hosted_bundle_files(runner, directory, system, source, receipt_sha256):
+    """Read only a fresh private CI stage and its independently pinned receipt."""
+    if system not in {"Linux", "Windows"}:
+        raise ValueError("unexpected hosted bundle platform")
+    if (
+        directory.resolve(strict=True) != directory
+        or directory.parent.parent != runner
+        or not directory.parent.name.startswith("aether-stock-preview-bundle-")
+        or not directory.name.startswith(f"{source[0][:12]}-{system.lower()}-")
+    ):
+        raise ValueError("expected an owned hosted AE02 stage")
+
+    names = {"aether", "aether-engine-host"}
+    if system == "Windows":
+        names = {"aether.exe", "aether-engine-host.exe", "libEGL.dll", "libGLESv2.dll"}
+    receipt = directory / "bundle.json"
+    if {entry.name for entry in directory.iterdir()} != names | {receipt.name}:
+        raise ValueError("unexpected hosted bundle files")
+    info = receipt.lstat()
+    if (
+        receipt.resolve(strict=True) != receipt or not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("hosted bundle receipt must be a regular file")
+    with receipt.open("rb") as file:
+        raw = file.read(4097)
+    if len(raw) > 4096 or hashlib.sha256(raw).hexdigest() != receipt_sha256:
+        raise ValueError("unexpected hosted bundle receipt digest")
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate hosted bundle receipt field")
+        return fields
+
+    try:
+        manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid hosted bundle receipt") from None
+    if not isinstance(manifest, dict):
+        raise ValueError("invalid hosted bundle receipt")
+    files = manifest.pop("files", None)
+    if manifest != bundle_identity(system, source):
+        raise ValueError("hosted bundle identity does not match the checkout")
+    if not isinstance(files, dict) or set(files) != names:
+        raise ValueError("unexpected hosted bundle files")
+    for record in files.values():
+        if (
+            not isinstance(record, dict) or set(record) != {"sha256", "bytes"}
+            or not isinstance(record["sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            or type(record["bytes"]) is not int or record["bytes"] <= 0
+        ):
+            raise ValueError("invalid hosted bundle file receipt")
+    return {directory / name: record for name, record in files.items()}
+
+
+def verify_bundled_file(path, expected, cargo_digest=None):
+    if (
+        (cargo_digest is not None and expected["sha256"] != cargo_digest)
+        or fingerprint(path) != expected
+    ):
+        raise ValueError("hosted bundle file digest differs from its owned product")
+    return expected["sha256"]
 
 
 def build_bundle(root, system):
