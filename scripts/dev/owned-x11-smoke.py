@@ -986,6 +986,8 @@ def report_palette_child_failure(log, profile, phase):
 _KNOWN_BACK_STAGES = (
     "process-entry", "owned-window", "live-about-known-history",
     "palette-search-focused", "search-dispatch-returned", "enter-stage-reached",
+    "enter-palette-closed", "enter-search-focus-lost", "enter-surface-not-live",
+    "enter-loading", "enter-local-page-changed", "enter-history-changed",
     "before-checkpoint", "receipt-committed",
 )
 _KNOWN_BACK_MARKERS = {

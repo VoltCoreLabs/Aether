@@ -1,5 +1,5 @@
 //! Stock-only history through the real palette in an owned native GPUI window.
-use super::startup::capture::{KnownBackMark, Phase, WindowCapture};
+use super::startup::capture::{KnownBackEnterFailure, KnownBackMark, Phase, WindowCapture};
 use super::{
     ContentSurface, EngineLaunch, HistoryAvailability, StartPage, StreamRoute, TabId,
     bind_chrome_keys, history_press, toolbar,
@@ -282,6 +282,86 @@ fn live(page: &StartPage, address: &str, history: HistoryAvailability) -> bool {
         && page.history == history
 }
 
+fn require_known_back(
+    passes: bool,
+    otherwise: KnownBackEnterFailure,
+) -> Result<(), KnownBackEnterFailure> {
+    passes.then_some(()).ok_or(otherwise)
+}
+
+// Keep the predicate groups separate: the fixture asserts palette state before
+// looking at the committed page. Later predicates must not be evaluated early.
+fn known_back_palette_prerequisite(
+    open: bool,
+    focused: impl FnOnce() -> bool,
+) -> Result<(), KnownBackEnterFailure> {
+    require_known_back(open, KnownBackEnterFailure::PaletteClosed)?;
+    require_known_back(focused(), KnownBackEnterFailure::SearchFocusLost)
+}
+
+fn known_back_content_prerequisite(
+    live_surface: bool,
+    idle: impl FnOnce() -> bool,
+    exact_page: impl FnOnce() -> bool,
+    exact_history: impl FnOnce() -> bool,
+) -> Result<(), KnownBackEnterFailure> {
+    require_known_back(live_surface, KnownBackEnterFailure::SurfaceNotLive)?;
+    require_known_back(idle(), KnownBackEnterFailure::Loading)?;
+    require_known_back(exact_page(), KnownBackEnterFailure::LocalPageChanged)?;
+    require_known_back(exact_history(), KnownBackEnterFailure::HistoryChanged)
+}
+
+fn report_known_back_prerequisite(result: Result<(), KnownBackEnterFailure>) -> bool {
+    if let Err(reason) = result {
+        KnownBackMark::EnterRejected(reason).emit();
+    }
+    result.is_ok()
+}
+
+#[cfg(test)]
+mod known_back_prerequisite_tests {
+    use super::{
+        KnownBackEnterFailure, known_back_content_prerequisite, known_back_palette_prerequisite,
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn known_back_prerequisites_keep_the_old_gate_and_short_circuit_order() {
+        let failures = [
+            KnownBackEnterFailure::PaletteClosed,
+            KnownBackEnterFailure::SearchFocusLost,
+            KnownBackEnterFailure::SurfaceNotLive,
+            KnownBackEnterFailure::Loading,
+            KnownBackEnterFailure::LocalPageChanged,
+            KnownBackEnterFailure::HistoryChanged,
+        ];
+        for mask in 0_u8..64 {
+            let passed = |index: usize| mask & (1_u8 << index) != 0;
+            let order = Cell::new(0);
+            let check = |index| {
+                assert_eq!(order.get(), index, "predicate order for {mask:06b}");
+                order.set(index + 1);
+                passed(index)
+            };
+            let result = known_back_palette_prerequisite(check(0), || check(1)).and_then(|()| {
+                known_back_content_prerequisite(check(2), || check(3), || check(4), || check(5))
+            });
+            let expected = (0..failures.len()).find(|&index| !passed(index));
+            assert_eq!(
+                result,
+                expected.map_or(Ok(()), |index| Err(failures[index]))
+            );
+            let old_gate =
+                passed(0) && passed(1) && passed(2) && passed(3) && passed(4) && passed(5);
+            assert_eq!(result.is_ok(), old_gate);
+            assert_eq!(
+                order.get(),
+                expected.map_or(failures.len(), |index| index + 1)
+            );
+        }
+    }
+}
+
 fn has_aria_node(tree: &str, role: &str, label: &str, value: Option<&str>) -> bool {
     // Match the flat aria map of one GPUI 0.3.0 debug node. In particular,
     // a same-named toolbar button is not a palette ListBoxOption.
@@ -501,10 +581,10 @@ impl Probe {
                 self.stage = Stage::Enter(attempt);
             }
             Stage::Enter(attempt) => {
-                if !self.known_back_checkpoint_started
+                let first_known_back = !self.known_back_checkpoint_started
                     && matches!(attempt, Attempt::Reported(Direction::Back))
-                    && self.capture.is_some()
-                {
+                    && self.capture.is_some();
+                if first_known_back {
                     // Keep the focus/live assertions below as the next distinct checkpoint.
                     KnownBackMark::EnterStageReached.emit();
                 }
@@ -518,7 +598,19 @@ impl Probe {
                         return false;
                     }
                 }
-                assert!(page.command_palette.is_open() && page.command_palette.has_focus(window));
+                let classify = cfg!(windows) && first_known_back;
+                let palette_ready = if classify {
+                    report_known_back_prerequisite(known_back_palette_prerequisite(
+                        page.command_palette.is_open(),
+                        || page.command_palette.has_focus(window),
+                    ))
+                } else {
+                    page.command_palette.is_open() && page.command_palette.has_focus(window)
+                };
+                assert!(
+                    palette_ready,
+                    "assertion failed: page.command_palette.is_open() && page.command_palette.has_focus(window)"
+                );
                 if let (Some(capture), Attempt::Reported(direction)) = (&mut self.capture, attempt)
                 {
                     let (phase, address, history) = match direction {
@@ -533,7 +625,17 @@ impl Probe {
                             self.mode.history(false, true),
                         ),
                     };
-                    assert!(live(page, address, history));
+                    let page_ready = if classify {
+                        report_known_back_prerequisite(known_back_content_prerequisite(
+                            page.content_surface() == ContentSurface::Live,
+                            || !page.loading,
+                            || page.address == address.as_str(),
+                            || page.history == history,
+                        ))
+                    } else {
+                        live(page, address, history)
+                    };
+                    assert!(page_ready, "assertion failed: live(page, address, history)");
                     if phase == Phase::KnownBack && !self.known_back_checkpoint_started {
                         self.known_back_checkpoint_started = true;
                         KnownBackMark::BeforeCheckpoint.emit();

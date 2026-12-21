@@ -11,6 +11,16 @@ use std::{
     path::PathBuf,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KnownBackEnterFailure {
+    PaletteClosed,
+    SearchFocusLost,
+    SurfaceNotLive,
+    Loading,
+    LocalPageChanged,
+    HistoryChanged,
+}
+
 pub(crate) enum KnownBackMark {
     ProcessEntry,
     OwnedWindow,
@@ -18,6 +28,7 @@ pub(crate) enum KnownBackMark {
     PaletteSearchFocused,
     SearchDispatchReturned,
     EnterStageReached,
+    EnterRejected(KnownBackEnterFailure),
     BeforeCheckpoint,
     ReceiptCommitted,
 }
@@ -34,6 +45,14 @@ impl KnownBackMark {
             Self::PaletteSearchFocused => "palette-search-focused",
             Self::SearchDispatchReturned => "search-dispatch-returned",
             Self::EnterStageReached => "enter-stage-reached",
+            Self::EnterRejected(reason) => match reason {
+                KnownBackEnterFailure::PaletteClosed => "enter-palette-closed",
+                KnownBackEnterFailure::SearchFocusLost => "enter-search-focus-lost",
+                KnownBackEnterFailure::SurfaceNotLive => "enter-surface-not-live",
+                KnownBackEnterFailure::Loading => "enter-loading",
+                KnownBackEnterFailure::LocalPageChanged => "enter-local-page-changed",
+                KnownBackEnterFailure::HistoryChanged => "enter-history-changed",
+            },
             Self::BeforeCheckpoint => "before-checkpoint",
             Self::ReceiptCommitted => "receipt-committed",
         };
