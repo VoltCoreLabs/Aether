@@ -14,6 +14,11 @@
 //! A resize receipt confirms the request, not the document's final layout.
 //! Stamp only pixels actually captured for that surface/size, never pixels
 //! retagged from an earlier size. A later adapter must verify the live result.
+//!
+//! A matching host may answer an explicit ActivationFrame query with a typed
+//! prefix immediately followed by its exact F record in the same writer item.
+//! Absence, truncation or a different next record fails the compound read. This
+//! confirms producer readback only, not OS presentation or document layout.
 
 use crate::control::{Control, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM};
 use std::io::{self, Read, Write};
@@ -29,6 +34,7 @@ const FRAME_META_BYTES: usize = FRAME_TAG_BYTES + 4 + 4;
 const MAX_COMMAND_BYTES: usize = SURFACE_BYTES + 8 + 13; // routed input
 const MAX_PAGE_TEXT: usize = crate::MAX_EVENT_BYTES - VIEW_BYTES - 1;
 const HISTORY_PAGE_FIELD: u8 = 5;
+const ACTIVATION_PAGE_FIELD: u8 = 6;
 
 macro_rules! id {
     ($name:ident) => {
@@ -264,6 +270,13 @@ pub enum Command {
     /// Read the owning, visible selection's history on a matching host.
     /// One typed PageField::History report (or Rejected); never a subscription.
     QueryHistory(RequestId, Surface),
+    /// On a matching host, pull one fenced frame for an already applied
+    /// selection or close fallback. No reply is sent without this opt-in.
+    RequestActivationFrame {
+        request: RequestId,
+        activation: RequestId,
+        target: Surface,
+    },
     SetFocus(Focus),
     Input(RoutedInput),
     FrameAck(FrameTag),
@@ -306,12 +319,33 @@ pub struct HistoryReport {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivationFrame {
+    pub request: RequestId,
+    pub activation: RequestId,
+    pub size: SizeGeneration,
+    pub sequence: FrameSequence,
+}
+
+impl ActivationFrame {
+    pub fn frame_tag(self, view: View) -> FrameTag {
+        FrameTag {
+            surface: Surface {
+                view,
+                size: self.size,
+            },
+            sequence: self.sequence,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageField {
     Title,
     Url,
     Load,
     Cursor,
     History(HistoryReport),
+    ActivationFrame(ActivationFrame),
 }
 
 impl PageField {
@@ -322,6 +356,7 @@ impl PageField {
             Self::Load => 3,
             Self::Cursor => 4,
             Self::History(_) => HISTORY_PAGE_FIELD,
+            Self::ActivationFrame(_) => ACTIVATION_PAGE_FIELD,
         }
     }
 
@@ -346,10 +381,10 @@ pub struct PageEvent {
 
 impl PageEvent {
     pub fn new(view: View, field: PageField, text: String) -> io::Result<Self> {
-        if matches!(field, PageField::History(_)) {
+        if matches!(field, PageField::History(_) | PageField::ActivationFrame(_)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "use typed AE02 history report",
+                "use a typed AE02 report",
             ));
         }
         if text.len() > MAX_PAGE_TEXT {
@@ -372,6 +407,19 @@ impl PageEvent {
                 request,
                 size: target.size,
                 availability,
+            }),
+            text: Box::default(),
+        }
+    }
+
+    pub fn activation_frame(request: RequestId, activation: RequestId, tag: FrameTag) -> Self {
+        Self {
+            view: tag.surface.view,
+            field: PageField::ActivationFrame(ActivationFrame {
+                request,
+                activation,
+                size: tag.surface.size,
+                sequence: tag.sequence,
             }),
             text: Box::default(),
         }
@@ -523,6 +571,16 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
             push_surface(&mut body, *target);
             b'q'
         }
+        Command::RequestActivationFrame {
+            request,
+            activation,
+            target,
+        } => {
+            push_id(&mut body, request.get());
+            push_id(&mut body, activation.get());
+            push_surface(&mut body, *target);
+            b'v'
+        }
         Command::SetFocus(focus) => {
             push_focus(&mut body, *focus);
             b'g'
@@ -597,6 +655,11 @@ pub fn read_command(
             Command::Navigate(request, view, page)
         }
         b'q' => Command::QueryHistory(body.request()?, body.surface()?),
+        b'v' => Command::RequestActivationFrame {
+            request: body.request()?,
+            activation: body.request()?,
+            target: body.surface()?,
+        },
         b'g' => Command::SetFocus(body.focus()?),
         b'i' => Command::Input(RoutedInput {
             surface: body.surface()?,
@@ -645,6 +708,17 @@ pub fn write_event(out: &mut impl Write, packet: &Message<Event>) -> io::Result<
                 push_id(&mut body, report.request.get());
                 push_id(&mut body, report.size.get());
                 body.push(report.availability.wire());
+            } else if let PageField::ActivationFrame(report) = event.field {
+                if !event.text.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "activation frame report is not text",
+                    ));
+                }
+                push_id(&mut body, report.request.get());
+                push_id(&mut body, report.activation.get());
+                push_id(&mut body, report.size.get());
+                push_id(&mut body, report.sequence.get());
             } else {
                 body.extend_from_slice(event.text.as_bytes());
             }
@@ -712,6 +786,21 @@ pub fn read_host_packet(
                     Surface { view, size },
                     availability,
                 ))
+            } else if field == ACTIVATION_PAGE_FIELD {
+                let request = body.request()?;
+                let activation = body.request()?;
+                let size = SizeGeneration::new(body.number()?)
+                    .ok_or_else(|| invalid("zero AE02 size generation"))?;
+                let sequence = FrameSequence::new(body.number()?)
+                    .ok_or_else(|| invalid("zero AE02 frame sequence"))?;
+                Event::Page(PageEvent::activation_frame(
+                    request,
+                    activation,
+                    FrameTag {
+                        surface: Surface { view, size },
+                        sequence,
+                    },
+                ))
             } else {
                 let field = PageField::from_wire(field)?;
                 let text = std::str::from_utf8(std::mem::take(&mut body.0))
@@ -726,6 +815,42 @@ pub fn read_host_packet(
         session,
         body: event,
     })))
+}
+
+/// Consume the next F after a typed activation prefix. On error the caller
+/// must close the stream, without acknowledging an unvalidated frame.
+pub fn read_activation_pixels(
+    input: &mut impl Read,
+    credits: &mut FrameCredits,
+    prefix: &Message<Event>,
+) -> io::Result<Frame> {
+    let Event::Page(page) = &prefix.body else {
+        return Err(invalid("expected AE02 activation frame prefix"));
+    };
+    let PageField::ActivationFrame(report) = page.field else {
+        return Err(invalid("expected AE02 activation frame prefix"));
+    };
+    if prefix.session != credits.session {
+        return Err(invalid("unexpected AE02 activation session"));
+    }
+    let (tag, len) = read_header(input, credits.session)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "missing AE02 activation frame",
+        )
+    })?;
+    if tag != b'F' {
+        return Err(invalid(
+            "activation prefix was not followed by its AE02 frame",
+        ));
+    }
+    let frame = read_frame(input, credits, len)?;
+    if frame.key.tag != report.frame_tag(page.view) {
+        return Err(invalid(
+            "AE02 activation key differs from its following frame",
+        ));
+    }
+    Ok(frame)
 }
 
 fn read_frame(input: &mut impl Read, credits: &mut FrameCredits, len: usize) -> io::Result<Frame> {
