@@ -18,9 +18,16 @@ pub(super) struct RevealMark {
     pub(super) visibility: u64,
 }
 
-/// Keep a mark only while its exact surface is visible. A new mark requires a
-/// hidden-to-visible transition of a surface that has already published pixels.
+#[derive(Clone, Copy)]
+pub(super) enum RevealPolicy {
+    ReturningOnly,
+    FirstSplitPeer,
+}
+
+/// Keep a mark only while its exact surface is visible. First reveal of the
+/// newly enabled split peer uses the same fence as a previously shown view.
 pub(super) fn reveal_after_visibility_change(
+    policy: RevealPolicy,
     previous: Option<RevealMark>,
     before: Option<Binding>,
     visible: Option<Binding>,
@@ -30,7 +37,9 @@ pub(super) fn reveal_after_visibility_change(
     let Some(binding) = visible else {
         return Ok(None);
     };
-    if before.is_none() && published == Some(binding) {
+    let needs_fence = published == Some(binding)
+        || (matches!(policy, RevealPolicy::FirstSplitPeer) && published.is_none());
+    if before.is_none() && needs_fence {
         *visibility = visibility
             .checked_add(1)
             .ok_or_else(|| io::Error::other("AE02 visibility identity exhausted"))?;
@@ -246,21 +255,100 @@ mod tests {
         let mut visibility = 0;
         for previous in [None, Some(wrong_extent), Some(wrong_size), Some(wrong_view)] {
             assert!(
-                reveal_after_visibility_change(None, None, Some(a), previous, &mut visibility)
-                    .unwrap()
-                    .is_none()
+                reveal_after_visibility_change(
+                    RevealPolicy::ReturningOnly,
+                    None,
+                    None,
+                    Some(a),
+                    previous,
+                    &mut visibility
+                )
+                .unwrap()
+                .is_none()
             );
         }
         assert!(
-            reveal_after_visibility_change(None, Some(a), Some(a), Some(a), &mut visibility)
-                .unwrap()
-                .is_none()
+            reveal_after_visibility_change(
+                RevealPolicy::ReturningOnly,
+                None,
+                Some(a),
+                Some(a),
+                Some(a),
+                &mut visibility
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(visibility, 0);
-        let fresh =
-            reveal_after_visibility_change(None, None, Some(a), Some(a), &mut visibility).unwrap();
+        let fresh = reveal_after_visibility_change(
+            RevealPolicy::ReturningOnly,
+            None,
+            None,
+            Some(a),
+            Some(a),
+            &mut visibility,
+        )
+        .unwrap();
         assert!(fresh == Some(mark(Slot::A, 1)));
         assert_eq!(visibility, 1);
+    }
+
+    #[test]
+    fn first_split_peer_cannot_publish_ordinary_pixels_before_its_ready_callback() {
+        let a = mark(Slot::A, 1).binding;
+        let peer = mark(Slot::B, 1);
+        let mut visibility = 0;
+        let next = |before, published, visibility: &mut u64| {
+            reveal_after_visibility_change(
+                RevealPolicy::FirstSplitPeer,
+                None,
+                before,
+                Some(peer.binding),
+                published,
+                visibility,
+            )
+            .unwrap()
+        };
+        // Same pixels are not proof for a different surface, and an
+        // already-visible view must not start a second screenshot.
+        assert!(next(None, Some(a), &mut visibility).is_none());
+        assert!(next(Some(peer.binding), None, &mut visibility).is_none());
+        let mark = next(None, None, &mut visibility).expect("fence the first visible split peer");
+        assert!(mark == peer);
+
+        let now = Instant::now();
+        let reply = Reply::default();
+        let mut pending = [
+            None,
+            Some(Readback::new(
+                mark,
+                now,
+                Duration::from_secs(10),
+                Rc::clone(&reply),
+            )),
+        ];
+        let budget = 2 * peer.binding.extent.rgba_bytes();
+        assert!(blocks_frame(&pending, peer.binding, 0, budget));
+        assert!(!blocks_frame(&pending, a, 0, budget));
+
+        let readback = pending[1].as_mut().unwrap();
+        let paint = |current: bool| {
+            assert!(current);
+            Ok(())
+        };
+        assert!(matches!(
+            readback
+                .advance(now, Some(peer.binding), Some(mark), paint)
+                .unwrap(),
+            RevealStep::Pending,
+        ));
+        *reply.borrow_mut() = Some(17);
+        assert!(matches!(
+            readback
+                .advance(now, Some(peer.binding), Some(mark), paint)
+                .unwrap(),
+            RevealStep::Ready(17),
+        ));
     }
 
     #[test]
@@ -269,6 +357,7 @@ mod tests {
         let b = mark(Slot::B, 2);
         let mut visibility = 2;
         let hidden = reveal_after_visibility_change(
+            RevealPolicy::ReturningOnly,
             Some(a),
             Some(a.binding),
             None,
@@ -278,6 +367,7 @@ mod tests {
         .unwrap();
         assert!(hidden.is_none());
         let unchanged = reveal_after_visibility_change(
+            RevealPolicy::ReturningOnly,
             Some(b),
             Some(b.binding),
             Some(b.binding),
@@ -287,6 +377,7 @@ mod tests {
         .unwrap();
         assert!(unchanged == Some(b));
         let returned = reveal_after_visibility_change(
+            RevealPolicy::ReturningOnly,
             hidden,
             None,
             Some(a.binding),
@@ -330,6 +421,7 @@ mod tests {
             credits.reserve(key(1), a.binding.extent).unwrap();
             let mut visibility = 0;
             let selected = reveal_after_visibility_change(
+                RevealPolicy::ReturningOnly,
                 None,
                 None,
                 Some(a.binding),
