@@ -260,7 +260,9 @@ fn read_key_bits(value: ValueRef<'_>) -> Result<u128, WorkspaceSessionError> {
     Ok(u128::from_be_bytes(bits))
 }
 
-fn validate_catalog(catalog: &[WorkspaceCatalogEntry]) -> Result<(), WorkspaceSessionError> {
+pub(crate) fn validate_catalog(
+    catalog: &[WorkspaceCatalogEntry],
+) -> Result<(), WorkspaceSessionError> {
     use WorkspaceSessionError::InvalidCatalog;
     if catalog.len() > MAX_WORKSPACES {
         return Err(InvalidCatalog);
