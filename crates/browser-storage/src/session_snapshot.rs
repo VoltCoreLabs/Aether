@@ -42,10 +42,19 @@ const SCHEMA_V1: &str = "CREATE TABLE session_snapshot (
 ) STRICT";
 
 /// Payload bytes already encoded by the caller in the supported format.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SessionSnapshot {
     revision: i64,
     payload: Vec<u8>,
+}
+
+impl fmt::Debug for SessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSnapshot")
+            .field("revision", &self.revision)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
 }
 
 impl SessionSnapshot {

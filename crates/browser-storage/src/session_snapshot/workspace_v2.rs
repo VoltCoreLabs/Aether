@@ -39,17 +39,39 @@ const OBJECTS: &[(&str, &str, &str)] = &[
     ("index", "workspace_catalog_key", CATALOG_KEYS),
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct WorkspaceCatalogEntry {
     pub key: NonZeroU128,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct WorkspaceSession {
     catalog: Vec<WorkspaceCatalogEntry>,
     high_water: u128,
     snapshot: Option<SessionSnapshot>,
+}
+
+impl fmt::Debug for WorkspaceCatalogEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceCatalogEntry")
+            .field("name_bytes", &self.name.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for WorkspaceSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snapshot = self.snapshot.as_ref();
+        f.debug_struct("WorkspaceSession")
+            .field("workspace_count", &self.catalog.len())
+            .field("revision", &snapshot.map_or(0, SessionSnapshot::revision))
+            .field(
+                "payload_bytes",
+                &snapshot.map_or(0, |row| row.payload().len()),
+            )
+            .finish()
+    }
 }
 
 impl WorkspaceSession {
