@@ -630,6 +630,9 @@ dependencies = [
 [[package]]
 name = "browser-domain"
 version = "0.1.0-dev"
+dependencies = [
+ "url",
+]
 
 [[package]]
 name = "browser-platform"

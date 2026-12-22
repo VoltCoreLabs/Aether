@@ -6,6 +6,8 @@ mod activation_frame;
 #[path = "reveal_readback.rs"]
 mod reveal_readback;
 
+use super::viewport_budget::ViewportProfile;
+
 use crate::page_server::PageServer;
 use activation_frame::{Activation, Ticket};
 use browser_engine::BrowserEngine;
@@ -51,10 +53,6 @@ fn other(slot: Slot) -> Slot {
     }
 }
 
-fn initial_extent() -> Extent {
-    Extent::new(320, 180).expect("initial software viewport")
-}
-
 fn surface(view: View) -> Surface {
     Surface {
         view,
@@ -66,20 +64,23 @@ fn msg<T>(session: SessionId, body: T) -> Message<T> {
     Message { session, body }
 }
 
-pub(super) fn run() -> io::Result<()> {
+pub(super) fn run(profile: ViewportProfile) -> io::Result<()> {
     // This stage is intentionally software-only. Do not change the process's
     // environment or silently claim that the hardware interop path works.
     if std::env::var_os("AETHER_GPU").is_some_and(|gpu| gpu == "1") {
         return Err(io::Error::other("AE02 split requires software rendering"));
     }
+    // The host and writer use the same immutable two-slot cap. It covers
+    // pending readbacks and leased CPU pixels, not Servo's internal resources.
+    let bytes = profile
+        .frame_budget(SLOTS.len())
+        .ok_or_else(|| io::Error::other("invalid AE02 frame budget"))?;
     let mut input = InputPipe::start()?;
     let pages = PageServer::start(std::env::var("AETHER_THEME").ok())?;
     let engine = engine_servo::create();
     let writer_wake = Box::new(engine.notifier());
     let reader_wake = Box::new(engine.notifier());
-    // Resized slots still fit the original allocation for two RGBA payloads.
-    let bytes = NonZeroUsize::new(SLOTS.len() * initial_extent().rgba_bytes()).unwrap();
-    let mut host = Host::new(input.session, pages.port(), engine, bytes);
+    let mut host = Host::new(input.session, pages.port(), engine, profile, bytes);
     let output = OutputPipe::start(input.session, bytes, writer_wake);
 
     let result = match output {
@@ -680,6 +681,7 @@ struct Host {
     waiting_focus: Option<Focus>,
     credits: FrameCredits,
     frame_bytes: NonZeroUsize,
+    viewport_profile: ViewportProfile,
     leases: [Option<Lease>; 2],
     split: bool,
     resize: Option<PendingResize>,
@@ -690,7 +692,13 @@ struct Host {
 }
 
 impl Host {
-    fn new(session: SessionId, port: NonZeroU16, engine: Engine, bytes: NonZeroUsize) -> Self {
+    fn new(
+        session: SessionId,
+        port: NonZeroU16,
+        engine: Engine,
+        viewport_profile: ViewportProfile,
+        bytes: NonZeroUsize,
+    ) -> Self {
         Self {
             session,
             port,
@@ -705,6 +713,7 @@ impl Host {
             waiting_focus: None,
             credits: FrameCredits::new(session, bytes),
             frame_bytes: bytes,
+            viewport_profile,
             leases: [None, None],
             split: false,
             resize: None,
@@ -733,6 +742,12 @@ impl Host {
         {
             return Ok(false);
         }
+        // Both a staged peer and a reopened last slot inherit the established
+        // backing extent. Admit it before constructing another owned surface.
+        let (width, height) = self.views().engine().configured_extent();
+        let extent = Extent::new(width, height)
+            .filter(|extent| self.viewport_profile.admits_extent(*extent))
+            .ok_or_else(|| io::Error::other("AE02 inherited extent exceeds its slot budget"))?;
         let existing = self.views.take().expect("owned Servo");
         self.views = Some(match existing {
             Views::Single {
@@ -772,12 +787,9 @@ impl Host {
                 return Ok(false);
             }
         });
-        // A newly staged peer inherits the active context's size. An engine
-        // reopened after all views close also retains its backing extent.
-        let (width, height) = self.views().engine().configured_extent();
-        let extent = Extent::new(width, height)
-            .filter(|extent| extent.rgba_bytes() <= initial_extent().rgba_bytes())
-            .ok_or_else(|| io::Error::other("AE02 inherited extent exceeds its slot budget"))?;
+        if self.views().engine().configured_extent() != (width, height) {
+            return Err(io::Error::other("AE02 inherited backing extent changed"));
+        }
         self.bound[i] = Some(Binding {
             surface: surface(view),
             extent,
@@ -832,6 +844,9 @@ impl Host {
             return Ok(false);
         };
         let extent = viewport.extent();
+        if !self.viewport_profile.admits_resize(viewport) {
+            return Ok(false);
+        }
         if previous != binding.surface
             || (!self.split
                 && (self.views().selected() != Some(slot)
@@ -839,7 +854,6 @@ impl Host {
                         != Some((binding.extent.width(), binding.extent.height()))))
             || viewport.scale() != 1.
             || extent == binding.extent
-            || extent.rgba_bytes() > initial_extent().rgba_bytes()
             // Reject only a competing fenced operation, before it changes the
             // backing extent or focus and gains its own completion deadline.
             || self.pending_reveal.iter().any(Option::is_some)
@@ -898,6 +912,9 @@ impl Host {
                 Ok(true)
             }
             Change::SetSplit(split) => {
+                if !self.viewport_profile.admits_split(split) {
+                    return Ok(false);
+                }
                 let before = SLOTS.map(|slot| self.visible_binding(slot));
                 if let Views::Pair { pair, .. } = self.views_mut() {
                     pair.set_split(split).map_err(io::Error::other)?;
