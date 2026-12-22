@@ -1188,6 +1188,8 @@ async fn check_sidebar(
     let mut stage = "start";
     let mut retained: Option<StreamRoute> = None;
     let mut row_focus: Option<FocusHandle> = None;
+    let mut first_close = None;
+    let mut close_hit = None;
     let mut before_resize = None;
     let mut expected_viewport = None;
     let mut pointer_end = None;
@@ -1252,6 +1254,8 @@ async fn check_sidebar(
                         gpui::point(px(panel_x + 48.), bounds.origin.y + px(55. - inset));
                     assert!(page.viewport.pointer(bounds, row_point, scale).is_none());
                     hit = Some(row_point);
+                    close_hit = Some(gpui::point(px(panel_x + panel - 25.), row_point.y));
+                    first_close = Some(page.sidebar_close_focus.clone());
                     history_press(window, cx, "ctrl-l", None);
                     stage = "click";
                 }
@@ -1283,7 +1287,20 @@ async fn check_sidebar(
                     assert!(row_focus.as_ref().unwrap().is_focused(window));
                     history_press(window, cx, "enter", None);
                     assert!(web.is_focused(window), "Enter returns focus to WebContent");
-                    history_press(window, cx, "ctrl-w", None);
+                    let close = first_close.as_ref().unwrap();
+                    if side == PreviewSide::Left {
+                        let clicked = click_sidebar_probe(window, cx, close_hit.unwrap());
+                        assert_eq!(clicked.as_ref(), Some(close), "real row close button");
+                    } else {
+                        assert!(
+                            (0..16).any(|_| {
+                                history_press(window, cx, "tab", None);
+                                close.is_focused(window)
+                            }),
+                            "Tab must reach the row close button"
+                        );
+                        history_press(window, cx, "space", None);
+                    }
                     stage = "closed";
                 }
                 "closed" => {
@@ -1296,6 +1313,7 @@ async fn check_sidebar(
                         (0..16).any(|_| {
                             history_press(window, cx, "tab", None);
                             assert!(!old_row.is_focused(window), "closed row remains a Tab stop");
+                            assert!(!first_close.as_ref().unwrap().is_focused(window));
                             address.is_focused(window)
                         }),
                         "closed toolbar focus cycle"
@@ -1307,6 +1325,14 @@ async fn check_sidebar(
                     assert!(!page.closed);
                     assert_eq!(row, Some(page.tab));
                     assert!(page.sidebar_layout(window).is_some());
+                    let old_close = first_close.as_ref().unwrap();
+                    assert_ne!(old_close, &page.sidebar_close_focus);
+                    let route = retained.expect("same retained route");
+                    assert!(
+                        !page.can_close_sidebar_tab(old_close, route, window),
+                        "stale action may not close a restored opening with the same binding"
+                    );
+                    assert!(page.can_close_sidebar_tab(&page.sidebar_close_focus, route, window));
                     let web = page.focus.clone();
                     let address = page.address_focus.clone();
                     before_resize = page.frame.as_ref().map(|frame| frame.id);

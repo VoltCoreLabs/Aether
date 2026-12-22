@@ -9,6 +9,9 @@ use std::{
     },
 };
 
+mod https_origin;
+pub use https_origin::{HttpsNavigationScope, HttpsScopeError};
+
 id_type!(ViewId);
 id_type!(NavigationId);
 
