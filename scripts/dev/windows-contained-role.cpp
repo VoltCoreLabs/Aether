@@ -45,6 +45,7 @@ public:
     Socket() : s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) {
         if (s == INVALID_SOCKET) fail("socket", WSAGetLastError());
     }
+    explicit Socket(SOCKET value) : s(value) {}
     ~Socket() { closesocket(s); }
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
@@ -228,6 +229,25 @@ unsigned short server_port(Socket& server) {
     if (peer == INVALID_SOCKET) fail("parent accept", WSAGetLastError());
     closesocket(peer); return ntohs(addr.sin_port);
 }
+int finite_connect(SOCKET socket, sockaddr_in& addr) {
+    u_long nonblocking = 1;
+    if (ioctlsocket(socket, FIONBIO, &nonblocking)) fail("set nonblocking test socket", WSAGetLastError());
+    if (!connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) return 0;
+    int error = WSAGetLastError();
+    if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEALREADY) return error;
+    fd_set written{}, failed{};
+    FD_ZERO(&written); FD_SET(socket, &written);
+    FD_ZERO(&failed); FD_SET(socket, &failed);
+    timeval one_second{1, 0};
+    const int ready = select(0, nullptr, &written, &failed, &one_second);
+    if (ready == SOCKET_ERROR) fail("wait for test socket", WSAGetLastError());
+    if (!ready) return WSAETIMEDOUT; // Lack of completion is not an access denial.
+    int n = sizeof(error);
+    if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &n) == SOCKET_ERROR)
+        fail("get test connection result", WSAGetLastError());
+    if (n != sizeof(error)) fail("test connection result length", ERROR_INVALID_DATA);
+    return error;
+}
 void write_exact(HANDLE to, const void* data, DWORD size) {
     DWORD n = 0; check(WriteFile(to, data, size, &n, nullptr) && n == size, "bounded write");
 }
@@ -336,8 +356,8 @@ int child_checked(const wchar_t* pipe_arg, const wchar_t* port_arg, ChildStep& s
     if (s == INVALID_SOCKET) { reply.net_error = WSAGetLastError(); reply.net_stage = NetStage::socket_create; }
     else {
         reply.net_stage = NetStage::loopback_connect;
-        reply.net_error = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ? WSAGetLastError() : 0;
-        closesocket(s);
+        Socket owner(s);
+        reply.net_error = finite_connect(s, addr);
     }
     step = ChildStep::reply;
     write_exact(channel.get(), &reply, sizeof(reply)); return 0;
@@ -402,16 +422,46 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
         GUID nonce{}; hr(CoCreateGuid(&nonce), "channel challenge");
         write_exact(server.get(), &nonce, sizeof(nonce));
         if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) fail("resume contained child");
-        if (WaitForSingleObject(process.get(), 10000) != WAIT_OBJECT_0) fail("contained child deadline", WAIT_TIMEOUT);
+        // A synchronous child write must not be left waiting for a parent that
+        // is itself waiting for the writer to exit. There is one reader and
+        // one small message. Keep the existing ten-second total child budget.
+        const auto started = GetTickCount64();
+        Reply reply{}; bool received = false;
+        for (;;) {
+            const DWORD state = WaitForSingleObject(process.get(), 0);
+            if (state != WAIT_OBJECT_0 && state != WAIT_TIMEOUT) fail("child state");
+            DWORD available = 0;
+            if (PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, nullptr)) {
+                if (available) {
+                    if (received || available != sizeof(reply)) fail("unexpected private response", ERROR_INVALID_DATA);
+                    read_exact(server.get(), &reply, sizeof(reply)); received = true;
+                }
+            } else {
+                const auto e = GetLastError();
+                if (e != ERROR_BROKEN_PIPE && e != ERROR_PIPE_NOT_CONNECTED && e != ERROR_NO_DATA)
+                    fail("private response state", e);
+            }
+            if (state == WAIT_OBJECT_0) break;
+            const auto elapsed = GetTickCount64() - started;
+            if (elapsed >= 10000) {
+                std::puts(received ? "deadline: fixed_reply_seen=true" : "deadline: fixed_reply_seen=false");
+                fail("contained child deadline", WAIT_TIMEOUT);
+            }
+            const auto wait_ms = static_cast<DWORD>((10000 - elapsed) < 10 ? (10000 - elapsed) : 10);
+            if (WaitForSingleObject(process.get(), wait_ms) == WAIT_FAILED) fail("wait for contained child");
+        }
         DWORD code{}; check(GetExitCodeProcess(process.get(), &code), "child exit status");
         if (code != 0) { report_child_failure(code); fail("contained child result", ERROR_PROCESS_ABORTED); }
-        DWORD available{}; check(PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, nullptr), "private response size");
-        if (available != sizeof(Reply)) fail("unexpected private response", ERROR_INVALID_DATA);
-        Reply reply{}; read_exact(server.get(), &reply, sizeof(reply));
+        if (!received) fail("missing private response", ERROR_INVALID_DATA);
         if (std::memcmp(&reply.challenge, &nonce, sizeof(nonce))) fail("private channel mismatch", ERROR_INVALID_DATA);
         // ENOENT, reset, timeout and missing listener are not evidence of a denied capability.
         if (reply.file_error != ERROR_ACCESS_DENIED) fail("expected synthetic file denial", reply.file_error);
-        if (reply.net_error != WSAEACCES) fail("expected own loopback denial", static_cast<DWORD>(reply.net_error));
+        if (reply.net_error != WSAEACCES) {
+            const char* outcome = reply.net_error == WSAETIMEDOUT ? "timeout" :
+                reply.net_error == 0 ? "connected" : "other_failure";
+            std::printf("contained-child: one_ipc_roundtrip=true file_access_denied=true network_not_proven_denied=%s\n", outcome);
+            fail("expected own loopback denial", ERROR_INVALID_DATA);
+        }
         const char* denied_at = nullptr;
         switch (reply.net_stage) {
             case NetStage::socket_create: denied_at = "socket_create"; break;
