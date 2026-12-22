@@ -13,6 +13,8 @@ mod tab_context_smoke;
 
 #[path = "toolbar_smoke/appearance_focus.rs"]
 mod appearance_focus;
+#[path = "toolbar_smoke/appearance_theme.rs"]
+mod appearance_theme_smoke;
 
 use std::time::{Duration, Instant};
 

@@ -1,7 +1,8 @@
-//! An in-window disclosure for the existing navigation density profiles.
+//! The in-window appearance controls: real density profiles and session-local chrome themes.
 
 use super::{
-    StartPage,
+    StartPage, Theme,
+    appearance_themes::WindowThemes,
     density::{ToolbarDensity, ToolbarMetrics},
 };
 use aether::theme::Palette;
@@ -28,10 +29,37 @@ fn requests_outside_dismissal(
     expanded && !palette_open && !appearance_focused && plain_escape
 }
 
+pub(super) fn control(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    focus: &FocusHandle,
+    colors: Palette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .track_focus(focus)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .min_h(px(40.))
+        .px(px(8.))
+        .rounded(px(10.))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(colors.hover)))
+        .active(|style| style.bg(rgb(colors.active)))
+        .focus_visible(|style| style.border_color(rgb(colors.accent)))
+}
+
 pub(super) struct ToolbarAppearance {
     pub(super) expanded: bool,
     pub(super) trigger: FocusHandle,
     options: [FocusHandle; OPTIONS.len()],
+    pub(super) themes: WindowThemes,
 }
 
 impl ToolbarAppearance {
@@ -40,6 +68,7 @@ impl ToolbarAppearance {
             expanded: false,
             trigger: cx.focus_handle().tab_stop(true),
             options: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            themes: WindowThemes::new(cx),
         }
     }
 
@@ -104,6 +133,8 @@ impl ToolbarAppearance {
     pub(super) fn panel(
         &self,
         current: ToolbarDensity,
+        theme: Theme,
+        system_dark: bool,
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> impl IntoElement + use<> {
@@ -112,32 +143,15 @@ impl ToolbarAppearance {
             .zip(&self.options)
             .map(|((id, label, density), focus)| {
                 let selected = density == current;
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(label)
+                control(id, label, focus, colors)
                     .aria_toggled(if selected {
                         Toggled::True
                     } else {
                         Toggled::False
                     })
-                    .track_focus(focus)
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .min_h(px(40.))
-                    .px(px(8.))
-                    .rounded(px(10.))
-                    .border_2()
-                    .border_color(gpui::transparent_black())
-                    .cursor_pointer()
-                    .when(selected, |option| option.bg(rgb(colors.active)))
-                    .hover(|style| style.bg(rgb(colors.hover)))
-                    .active(|style| style.bg(rgb(colors.active)))
-                    .focus_visible(|style| style.border_color(rgb(colors.accent)))
+                    .when(selected, |row| row.bg(rgb(colors.active)))
                     .on_click(cx.listener(move |page, _, window, cx| {
-                        if page.appearance.expanded {
+                        if page.appearance.expanded && !page.appearance.themes.is_open() {
                             page.toolbar_density = density;
                             Self::close(page, window, cx);
                         }
@@ -152,10 +166,10 @@ impl ToolbarAppearance {
             })
             .collect();
 
-        div()
+        let panel = div()
             .id("appearance-panel")
             .role(Role::Group)
-            .aria_label("Плотность панели навигации")
+            .aria_label("Настройки вида")
             .flex_none()
             .flex()
             .flex_col()
@@ -168,9 +182,18 @@ impl ToolbarAppearance {
             .border_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.surface))
-            .on_key_down(cx.listener(Self::on_escape))
-            .child("Плотность панели навигации")
-            .child(div().flex().flex_wrap().gap(px(4.)).children(options))
+            .on_key_down(cx.listener(Self::on_escape));
+        if self.themes.is_open() {
+            return panel.child(self.themes.panel(theme, system_dark, colors, cx));
+        }
+        panel.child("Плотность панели навигации").child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(options)
+                .child(self.themes.trigger(theme, colors, cx)),
+        )
     }
 
     pub(super) fn dismiss_outside_key(
@@ -181,6 +204,7 @@ impl ToolbarAppearance {
     ) {
         let appearance = &page.appearance;
         let own_focus = appearance.trigger.is_focused(window)
+            || appearance.themes.owns_focus(window)
             || appearance
                 .options
                 .iter()
@@ -198,6 +222,7 @@ impl ToolbarAppearance {
             // Nonmodal: dismiss without taking focus or consuming the focused
             // control's Escape (for example, canceling an address draft).
             page.appearance.expanded = false;
+            page.appearance.themes.retire();
             cx.notify();
         }
     }
@@ -217,8 +242,9 @@ impl ToolbarAppearance {
         }
     }
 
-    fn close(page: &mut StartPage, window: &mut Window, cx: &mut Context<StartPage>) {
+    pub(super) fn close(page: &mut StartPage, window: &mut Window, cx: &mut Context<StartPage>) {
         page.appearance.expanded = false;
+        page.appearance.themes.retire();
         window.focus(&page.appearance.trigger, cx);
         cx.notify();
     }

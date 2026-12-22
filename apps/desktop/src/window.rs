@@ -42,6 +42,8 @@ use toolbar::Action;
 
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "appearance_themes.rs"]
+mod appearance_themes;
 #[path = "density.rs"]
 mod density;
 
@@ -401,10 +403,11 @@ impl Render for StartPage {
         {
             self.sidebar_grab.cancel_motion();
         }
-        let colors = self.theme.palette(matches!(
+        let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        ));
+        );
+        let colors = self.theme.palette(system_dark);
         if let Some(trace) = self.frame_trace.upgrade()
             && let Some(id) =
                 trace.schedule(!self.closed && self.frame.is_some() && window.is_visible())
@@ -601,7 +604,13 @@ impl Render for StartPage {
                     }),
             )
             .when(self.appearance.expanded, |root| {
-                root.child(self.appearance.panel(self.toolbar_density, colors, cx))
+                root.child(self.appearance.panel(
+                    self.toolbar_density,
+                    self.theme,
+                    system_dark,
+                    colors,
+                    cx,
+                ))
             })
             .when(
                 content != ContentSurface::Unavailable && !self.status.is_empty(),

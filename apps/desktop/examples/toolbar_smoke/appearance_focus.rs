@@ -92,6 +92,7 @@ pub(super) fn try_run() -> bool {
                                 return false;
                             }
                             exercise(&page, window, cx);
+                            super::appearance_theme_smoke::exercise(&page, window, cx);
                         }
                         window.remove_window();
                         true
