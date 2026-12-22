@@ -10,6 +10,28 @@ import unittest
 
 from host import BODY, CONNECT, NAME, RESPONSE, Fixture, _certificate_chain, check_http
 
+from inner import NativeEvidence, safe_guest_failure
+
+
+class FixedEvidence(unittest.TestCase):
+    def test_only_exact_driver_stages_survive(self):
+        e = NativeEvidence()
+        for line in (b"fixture-stage entry", b"fixture-stage document unsafe suffix",
+                     b"Servo HTTPS: contained synthetic fixture failed: not an allowlisted reason"):
+            e.record(line)
+        self.assertEqual(e.phase, b"entry")
+        self.assertEqual(e.failure, b"unavailable")
+        e.record(b"fixture-stage request")
+        e.record(b"Servo HTTPS: contained synthetic fixture failed: software surface unavailable")
+        result = e.report("nonzero", 0, [])
+        self.assertEqual(result, "guest failure: native rc=nonzero phase=request cause=surface ok=none ancillary=none")
+        self.assertTrue(safe_guest_failure(result.encode()))
+        for suffix in (b" unsafe suffix", b"\x00", b"\n", b"\r"):
+            self.assertFalse(safe_guest_failure(result.encode() + suffix))
+        self.assertFalse(safe_guest_failure(result.encode().replace(b"nonzero", b"91")))
+        self.assertTrue(safe_guest_failure(e.report("zero", 2, [1 << 32]).encode()))
+        self.assertTrue(safe_guest_failure(NativeEvidence().report("timeout", 1, [1, 2]).encode()))
+
 
 class FixedRequest(unittest.TestCase):
     def test_exact_anonymous_get(self):

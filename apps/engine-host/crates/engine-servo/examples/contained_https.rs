@@ -108,6 +108,7 @@ impl WebViewDelegate for Policy {
             && target == &self.url
         {
             self.started.set(true);
+            println!("fixture-stage request");
             // Dropping ONLY this checked request tells Servo to perform its
             // actual HTTPS load. No synthetic response is supplied.
             return;
@@ -155,7 +156,9 @@ fn markers(image: &RgbaImage) -> bool {
 }
 
 fn run() -> Result<u32, &'static str> {
+    println!("fixture-stage entry");
     guard()?;
+    println!("fixture-stage guarded");
     let policy = Rc::new(Policy {
         url: Url::parse(FIXTURE).expect("fixed fixture URL"),
         view: Cell::new(None),
@@ -179,6 +182,7 @@ fn run() -> Result<u32, &'static str> {
             ..Opts::default()
         })
         .build();
+    println!("fixture-stage servo");
     servo.set_delegate(policy.clone());
     let surface = Rc::new(
         SoftwareRenderingContext::new(SIZE.into()).map_err(|_| "software surface unavailable")?,
@@ -186,11 +190,13 @@ fn run() -> Result<u32, &'static str> {
     surface
         .make_current()
         .map_err(|_| "software surface unavailable")?;
+    println!("fixture-stage surface");
     let view = WebViewBuilder::new(&servo, surface)
         .delegate(policy.clone())
         .url(policy.url.clone())
         .build();
     policy.view.set(Some(view.id()));
+    println!("fixture-stage view");
     view.show();
 
     let result = Rc::new(RefCell::new(None));
@@ -208,8 +214,10 @@ fn run() -> Result<u32, &'static str> {
         {
             if !waiting {
                 waiting = true;
+                println!("fixture-stage document");
                 let result = result.clone();
                 view.take_screenshot(None, move |image| {
+                    println!("fixture-stage screenshot");
                     result.replace(Some(image.as_ref().is_ok_and(markers)));
                 });
             }
@@ -236,7 +244,7 @@ fn main() -> std::process::ExitCode {
         }
         Err(stage) => {
             // Fixed diagnostics only; never print request/headers, certs or paths.
-            eprintln!("Servo HTTPS: contained synthetic fixture failed: {stage}");
+            println!("Servo HTTPS: contained synthetic fixture failed: {stage}");
             std::process::ExitCode::FAILURE
         }
     }

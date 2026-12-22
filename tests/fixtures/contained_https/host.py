@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from inner import copy_limited
+from inner import copy_limited, count_class, safe_guest_failure
 from local_https import _certificate_chain
 
 NAME = "aether-fixture.invalid"
@@ -113,7 +113,7 @@ def docker(env, *args, timeout=15):
     if result.returncode or len(result.stdout) > 65536:
         if args[0] == "start" and len(result.stdout) <= 4096:
             for marker in result.stdout.splitlines():
-                if re.fullmatch(rb"guest failure: (isolation|adapter|native|receipt)", marker):
+                if safe_guest_failure(marker):
                     print(marker.decode("ascii"), flush=True)
         raise RuntimeError("Docker control step failed: " + args[0])
     return result.stdout.strip()
@@ -183,9 +183,19 @@ async def qualify(tmp, image_id):
                 if fixture.failed or (fixture.connects, fixture.sni, fixture.gets) != (1, 1, 1):
                     raise RuntimeError("synthetic transfer not proven")
                 print(f"synthetic: ancillary_cancelled={int(counts[0][1])}")
+            except Exception:
+                # Attempts are not validated requests; this is a snapshot while
+                # teardown is starting, never the successful fixture receipt.
+                print(f"synthetic failure snapshot: CONNECT_attempts={count_class(fixture.connects)} "
+                      f"SNI_calls={count_class(fixture.sni)} HTTP_attempts={count_class(fixture.gets)} "
+                      f"page_receipt={int(fixture.page_ok.is_set())} handler_error={int(fixture.failed)}",
+                      flush=True)
+                raise
             finally:
-                if cid is not None and docker(env, "rm", "-f", cid) != cid.encode():
-                    raise RuntimeError("owned container removal unconfirmed")
+                if cid is not None:
+                    if docker(env, "rm", "-f", cid) != cid.encode():
+                        raise RuntimeError("owned container removal unconfirmed")
+                    print("synthetic: removal of owned guest confirmed", flush=True)
 
 
 def main():
