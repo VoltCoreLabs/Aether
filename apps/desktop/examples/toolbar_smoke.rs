@@ -348,6 +348,9 @@ impl KeyboardProbe {
     }
 }
 
+#[path = "toolbar_smoke/address_queue_audit.rs"]
+mod address_queue_audit;
+
 // Drive the production address field inside this example's own hidden window.
 async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
     use omnibox::clipboard::Fixture;
@@ -515,25 +518,44 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
                     origin.join("aoutx").unwrap().to_string()
                 });
             }
-            // Observe the actual paste event at the existing stream boundary
-            // without letting a regression send any command to the live host.
+            // Intercept the whole dispatch. Only a measured resize caused by
+            // the policy notice may be handed back to the real host below.
             let disconnected = (stage == 30).then(|| {
                 entity.update(cx, |page, _| page.input.take().expect("retain the owned live sender"))
             });
             let observed = matches!(stage, 25 | 29).then(|| {
                 let (send, receive) = std::sync::mpsc::sync_channel(2);
-                let live = entity.update(cx, |page, _| page.input.replace(send));
-                (live, receive)
+                entity.update(cx, |page, _| {
+                    let route = StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("bound local tab"),
+                        epoch: page.registry.engine_epoch(),
+                    };
+                    let live = page.input.replace(send).expect("connected local host");
+                    (live, receive, route, page.last_size.get())
+                })
             });
             window.dispatch_keystroke(keystroke.clone(), cx);
             window.dispatch_event(
                 gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
                 cx,
             );
-            if let Some((live, receive)) = observed {
-                let emitted = receive.try_recv();
-                entity.update(cx, |page, _| page.input = live);
-                assert!(matches!(emitted, Err(std::sync::mpsc::TryRecvError::Empty)));
+            if let Some((live, receive, route, before)) = observed {
+                let page = entity.read(cx);
+                assert!(route.current(&page.registry, page.tab));
+                let area = page.bounds.get().size;
+                let after = SurfaceMeasurement::from_logical(
+                    area.width.into(), area.height.into(), window.scale_factor(),
+                ).expect("current measured WebContent").key();
+                assert_eq!(after, page.last_size.get());
+                let resize = address_queue_audit::inspect(before, after, stage == 29, &receive)
+                    .unwrap_or_else(|reason| panic!("address FIFO audit, stage {stage}: {reason}"));
+                if let Some(resize) = resize {
+                    assert!(live.try_send(resize).is_ok(), "live host refused measured resize");
+                }
+                entity.update(cx, |page, cx| {
+                    assert!(page.input.replace(live).is_some());
+                    cx.notify();
+                });
             }
             if let Some(sender) = disconnected {
                 entity.update(cx, |page, _| assert!(page.input.replace(sender).is_none()));
