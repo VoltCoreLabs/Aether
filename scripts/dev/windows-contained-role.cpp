@@ -305,8 +305,18 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; // All three null; the private handle is not stdio.
     PROCESS_INFORMATION pi{};
     // No parent environment (tokens, credentials, proxy settings) is inherited.
-    const std::wstring system_root = checked_env(L"SystemRoot");
-    std::wstring env = L"SystemRoot=" + system_root; env.push_back(0); env.push_back(0);
+    // The AppContainer launch path also needs LocalAppData. Resolve it for
+    // this newly created SID, rather than copying the runner user's directory.
+    PWSTR folder = nullptr;
+    hr(GetAppContainerFolderPath(sid_text(profile.sid).c_str(), &folder), "owned profile folder");
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder_owner(folder, &CoTaskMemFree);
+    if (!folder || !*folder) fail("owned profile folder", ERROR_INVALID_DATA);
+    const auto attributes = GetFileAttributesW(folder);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        fail("owned profile directory", ERROR_PATH_NOT_FOUND);
+    // Sorted, double-NUL-terminated Unicode block. No PATH, credentials or proxy variables.
+    std::wstring env = std::wstring(L"LOCALAPPDATA=") + folder; env.push_back(0);
+    env += L"SystemRoot=" + checked_env(L"SystemRoot"); env.append(2, 0);
     std::wstring cmd = L"\""+stage.exe+L"\" --child "+std::to_wstring(reinterpret_cast<uintptr_t>(allowed))+L" "+std::to_wstring(port);
     check(CreateProcessW(stage.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT |
         CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW, env.data(), stage.dir.c_str(),
