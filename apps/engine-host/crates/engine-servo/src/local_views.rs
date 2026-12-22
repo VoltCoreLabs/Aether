@@ -50,7 +50,59 @@ pub struct LocalViewPair {
     split: bool,
 }
 
+/// Held only by the AE02 owner on the Servo thread. The delegate holds a
+/// weak reference so revocation needs neither a callback queue nor native IDs
+/// on the wire. Dropping this receipt does not cancel the underlying traversal.
+pub struct TraversalReceipt(Rc<NativeTraversal>);
+
+pub(super) struct NativeTraversal {
+    view: servo::WebViewId,
+    id: servo::TraversalId,
+    observed: std::cell::Cell<bool>,
+}
+
+impl NativeTraversal {
+    pub(super) fn observe(&self, view: servo::WebViewId, id: servo::TraversalId) {
+        if self.view == view && self.id == id {
+            self.observed.set(true);
+        }
+    }
+}
+
+impl TraversalReceipt {
+    pub fn processed(&self) -> bool {
+        self.0.observed.get()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Back,
+    Forward,
+}
+
 impl Engine {
+    pub fn traverse_and_observe(&self, direction: Direction) -> Option<TraversalReceipt> {
+        let view = self.visible_view()?;
+        // Never displace an existing owner. The Constellation response is
+        // delivered later by spin_event_loop, not reentrantly by go_back.
+        if self.probe.traversal.borrow().upgrade().is_some() {
+            return None;
+        }
+        let id = match direction {
+            Direction::Back if view.can_go_back() => view.go_back(1),
+            Direction::Forward if view.can_go_forward() => view.go_forward(1),
+            _ => return None,
+        };
+        let wait = Rc::new(NativeTraversal {
+            view: view.id(),
+            id,
+            observed: std::cell::Cell::new(false),
+        });
+        self.probe.traversal.replace(Rc::downgrade(&wait));
+        Some(TraversalReceipt(wait))
+    }
+
     /// Backing extent only when the local WebView can actually be painted.
     pub fn visible_local_extent(&self) -> Option<(u32, u32)> {
         self.visible_view().map(|_| self.size)

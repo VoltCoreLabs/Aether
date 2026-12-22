@@ -51,6 +51,8 @@ struct Probe {
     events: RefCell<Vec<Event>>,
     local_port: Cell<Option<u16>>,
     blocked_popups: Cell<u32>,
+    #[cfg(feature = "local-views")]
+    traversal: RefCell<std::rc::Weak<local_views::NativeTraversal>>,
 }
 
 #[derive(Debug)]
@@ -95,6 +97,13 @@ impl Probe {
 }
 
 impl WebViewDelegate for Probe {
+    #[cfg(feature = "local-views")]
+    fn notify_traversal_complete(&self, view: WebView, id: servo::TraversalId) {
+        if let Some(wait) = self.traversal.borrow().upgrade() {
+            wait.observe(view.id(), id);
+        }
+    }
+
     fn notify_history_changed(&self, view: WebView, _: Vec<url::Url>, _: usize) {
         self.history.set(Some(HistoryAvailability {
             back: view.can_go_back(),
