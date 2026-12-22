@@ -372,11 +372,21 @@ impl PageField {
 }
 
 /// Display metadata, not permission to navigate or trust an origin.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PageEvent {
     pub view: View,
     pub field: PageField,
     text: Box<str>,
+}
+
+impl std::fmt::Debug for PageEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A URL or title may contain private browsing data.
+        f.debug_struct("PageEvent")
+            .field("view", &self.view)
+            .field("field", &self.field)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PageEvent {
@@ -446,11 +456,20 @@ pub struct Message<T> {
     pub body: T,
 }
 
-#[derive(Debug)]
 pub struct Frame {
     key: FrameKey,
     extent: Extent,
     rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A diagnostic needs the route and dimensions, never page pixels.
+        f.debug_struct("Frame")
+            .field("key", &self.key)
+            .field("extent", &self.extent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Frame {
