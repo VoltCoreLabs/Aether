@@ -9,4 +9,6 @@ pub use session_snapshot::workspace_v2::{
     WorkspaceCatalogEntry, WorkspaceSession, WorkspaceSessionError, WorkspaceSessionStore,
 };
 pub use session_snapshot::{MAX_SESSION_PAYLOAD, SessionSnapshot, SessionStore, SessionStoreError};
-pub use session_worker::{SessionWriter, SessionWriterError};
+pub use session_worker::{
+    SessionWriter, SessionWriterError, WorkspaceSessionWriter, WorkspaceSessionWriterError,
+};
