@@ -3,6 +3,8 @@ mod local_pages;
 mod page_server;
 #[cfg(feature = "split-v2")]
 mod split_stream;
+#[cfg(feature = "split-v2")]
+mod viewport_budget;
 
 use ae01_resize::{Output, Pixels, ResizePaint};
 use browser_engine::BrowserEngine;
@@ -32,7 +34,9 @@ fn main() {
 
 #[cfg(feature = "split-v2")]
 fn run_split_stream() {
-    if let Err(error) = split_stream::run() {
+    let run = viewport_budget::ViewportProfile::from_split_tail(std::env::args_os().skip(3))
+        .and_then(split_stream::run);
+    if let Err(error) = run {
         eprintln!("AE02 host: {error}");
         std::process::exit(1);
     }
@@ -128,6 +132,9 @@ fn stream() {
                 }
                 Control::Navigate(value) => {
                     let accepted = url::Url::parse(&value).is_ok_and(|url| engine.navigate(url));
+                    if accepted {
+                        resize.note_navigation();
+                    }
                     if !accepted
                         && write_event(
                             "AETHER_ERROR=Доступны только страницы локального сервера Aether"
@@ -217,8 +224,8 @@ fn stream_frame(engine: &engine_servo::Engine, resize: &mut ResizePaint) -> io::
             "could not request the current resize paint",
         ));
     }
-    if resize.can_pump(Instant::now()) {
-        engine.paint_pending_screenshot();
+    if resize.can_pump(Instant::now()) && engine.paint_pending_screenshot() {
+        resize.note_ready_paint_called();
     }
     match resize.output(Instant::now()).map_err(io::Error::other)? {
         Output::Waiting => Ok(()),

@@ -5,6 +5,8 @@ mod page_server;
 mod split_stream;
 #[path = "../../src/local_pages.rs"]
 mod stock_pages;
+#[path = "../../src/viewport_budget.rs"]
+mod viewport_budget;
 
 mod local_pages;
 
@@ -14,5 +16,8 @@ fn main() -> std::io::Result<()> {
             "AE02 visual fixture requires --stream --split-v2",
         ));
     }
-    split_stream::run()
+    // The fixture only accepts the legacy split arguments above; it must
+    // retain the corresponding preview budget even if the host offers more.
+    let profile = viewport_budget::ViewportProfile::from_split_tail(std::iter::empty())?;
+    split_stream::run(profile)
 }

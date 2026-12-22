@@ -1,7 +1,8 @@
 //! Keep AE01's first frame after a resize on Servo's ready-screenshot path.
 //! The local serial associates replies; it is not a Servo layout epoch.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -42,14 +43,61 @@ pub enum Output {
     Painted(Pixels),
 }
 
-type Completion = Cell<Option<Option<Pixels>>>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Callback {
+    Pending,
+    ImageRecorded,
+    EmptyRecorded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeoutProgress {
+    pending_is_current: bool,
+    ready_paint_called: bool,
+    callback: Callback,
+    accepted_navigate_before_pending_screenshot: bool,
+    accepted_navigate_while_pending: bool,
+}
+
+#[derive(Debug)]
+pub enum OutputError {
+    TimedOut(TimeoutProgress),
+    ReadFailed,
+    ExtentMismatch,
+}
+
+impl fmt::Display for OutputError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut(progress) => write!(
+                out,
+                "timed out waiting for Servo's resize paint: pending_is_current={} \
+                 ready_paint_called={} callback={:?} \
+                 accepted_navigate_before_pending_screenshot={} accepted_navigate_while_pending={}",
+                progress.pending_is_current,
+                progress.ready_paint_called,
+                progress.callback,
+                progress.accepted_navigate_before_pending_screenshot,
+                progress.accepted_navigate_while_pending,
+            ),
+            Self::ReadFailed => out.write_str("Servo could not read the resize paint"),
+            Self::ExtentMismatch => {
+                out.write_str("Servo's resize paint did not match the requested extent")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutputError {}
+
+type Completion = RefCell<Option<Option<Pixels>>>;
 
 pub struct Reply(Weak<Completion>);
 
 impl Reply {
     pub fn complete(self, pixels: Option<Pixels>) {
         if let Some(completion) = self.0.upgrade() {
-            completion.set(Some(pixels));
+            *completion.borrow_mut() = Some(pixels);
         }
     }
 }
@@ -63,6 +111,9 @@ struct Pending {
     serial: u64,
     deadline: Deadline,
     completion: Rc<Completion>,
+    ready_paint_called: bool,
+    accepted_navigate_before_pending_screenshot: bool,
+    accepted_navigate_while_pending: bool,
 }
 
 pub struct ResizePaint {
@@ -71,6 +122,7 @@ pub struct ResizePaint {
     serial: u64,
     released: u64,
     visible: bool,
+    accepted_navigate_before_pending_screenshot: bool,
     pending: Option<Pending>,
 }
 
@@ -82,6 +134,7 @@ impl Default for ResizePaint {
             serial: 0,
             released: 0,
             visible: true,
+            accepted_navigate_before_pending_screenshot: false,
             pending: None,
         }
     }
@@ -93,6 +146,7 @@ impl ResizePaint {
             .serial
             .checked_add(1)
             .ok_or("resize serial exhausted")?;
+        self.accepted_navigate_before_pending_screenshot = false;
         Ok(())
     }
 
@@ -150,14 +204,41 @@ impl ResizePaint {
         }
         // One screenshot per WebView: Servo's readiness reply is per view,
         // not per call. A superseded callback must drain before another starts.
-        let completion = Rc::new(Cell::new(None));
+        let completion = Rc::new(RefCell::new(None));
         let reply = Reply(Rc::downgrade(&completion));
+        let accepted_navigate_before_pending_screenshot =
+            std::mem::take(&mut self.accepted_navigate_before_pending_screenshot);
         self.pending = Some(Pending {
             serial: self.serial,
             deadline: Deadline::Visible(now + PAINT_LIMIT),
             completion,
+            ready_paint_called: false,
+            accepted_navigate_before_pending_screenshot,
+            accepted_navigate_while_pending: false,
         });
         Some(reply)
+    }
+
+    pub fn note_ready_paint_called(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.ready_paint_called = true;
+        }
+    }
+
+    /// The caller reports only an accepted Navigate command, never its URL.
+    pub fn note_navigation(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.accepted_navigate_while_pending = true;
+        }
+        // An older request may be draining while the new size awaits install.
+        if self.serial != self.released
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.serial != self.serial)
+        {
+            self.accepted_navigate_before_pending_screenshot = true;
+        }
     }
 
     pub fn can_pump(&self, now: Instant) -> bool {
@@ -166,21 +247,35 @@ impl ResizePaint {
         )
     }
 
-    pub fn output(&mut self, now: Instant) -> Result<Output, &'static str> {
+    pub fn output(&mut self, now: Instant) -> Result<Output, OutputError> {
         if let Some(pending) = &self.pending {
             if matches!(pending.deadline, Deadline::Visible(until) if now >= until) {
-                return Err("timed out waiting for Servo's resize paint");
+                // Peek only. The existing deadline still wins even if the
+                // callback was recorded before we entered this poll.
+                let callback = match pending.completion.borrow().as_ref() {
+                    None => Callback::Pending,
+                    Some(Some(_)) => Callback::ImageRecorded,
+                    Some(None) => Callback::EmptyRecorded,
+                };
+                return Err(OutputError::TimedOut(TimeoutProgress {
+                    pending_is_current: pending.serial == self.serial,
+                    ready_paint_called: pending.ready_paint_called,
+                    callback,
+                    accepted_navigate_before_pending_screenshot: pending
+                        .accepted_navigate_before_pending_screenshot,
+                    accepted_navigate_while_pending: pending.accepted_navigate_while_pending,
+                }));
             }
             if let Some(reply) = pending.completion.take() {
                 let serial = pending.serial;
                 self.pending = None;
                 if self.visible && serial == self.serial {
-                    let pixels = reply.ok_or("Servo could not read the resize paint")?;
+                    let pixels = reply.ok_or(OutputError::ReadFailed)?;
                     let view = self.requested;
                     if (pixels.width, pixels.height) != (view.width, view.height)
                         || pixels.rgba.len() != view.width as usize * view.height as usize * 4
                     {
-                        return Err("Servo's resize paint did not match the requested extent");
+                        return Err(OutputError::ExtentMismatch);
                     }
                     self.released = serial;
                     return Ok(Output::Painted(pixels));
@@ -310,6 +405,128 @@ mod tests {
         fresh.complete(Some(image(6, 2)));
         assert!(
             matches!(paint.output(now + IDLE_WAIT), Ok(Output::Painted(pixels)) if pixels.rgba[0] == 2)
+        );
+    }
+
+    fn timeout_progress(paint: &mut ResizePaint, now: Instant) -> TimeoutProgress {
+        let OutputError::TimedOut(progress) = paint.output(now).unwrap_err() else {
+            panic!("expected an exact resize timeout");
+        };
+        progress
+    }
+
+    #[test]
+    fn timeout_progress_distinguishes_a_ready_paint_call() {
+        let now = Instant::now();
+        for ready_paint_called in [false, true] {
+            let mut paint = ResizePaint::default();
+            paint.note_navigation();
+            size(&mut paint, 6, 1.);
+            let _reply = paint.begin(now).unwrap();
+            if ready_paint_called {
+                paint.note_ready_paint_called();
+                paint.note_ready_paint_called(); // A second paint does not grow the summary.
+            }
+            assert_eq!(
+                timeout_progress(&mut paint, now + PAINT_LIMIT),
+                TimeoutProgress {
+                    pending_is_current: true,
+                    ready_paint_called,
+                    callback: Callback::Pending,
+                    accepted_navigate_before_pending_screenshot: false,
+                    accepted_navigate_while_pending: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_marks_a_superseded_callback_as_not_current() {
+        let now = Instant::now();
+        let mut paint = ResizePaint::default();
+        size(&mut paint, 6, 1.);
+        let _old = paint.begin(now).unwrap();
+        paint.note_ready_paint_called();
+        size(&mut paint, 7, 1.);
+        paint.note_navigation();
+        assert_eq!(
+            timeout_progress(&mut paint, now + PAINT_LIMIT),
+            TimeoutProgress {
+                pending_is_current: false,
+                ready_paint_called: true,
+                callback: Callback::Pending,
+                accepted_navigate_before_pending_screenshot: false,
+                accepted_navigate_while_pending: true,
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_reports_a_recorded_callback_without_consuming_it_or_releasing_pixels() {
+        let now = Instant::now();
+        for (reply, callback) in [
+            (Some(image(6, 23)), Callback::ImageRecorded),
+            (None, Callback::EmptyRecorded),
+        ] {
+            let mut paint = ResizePaint::default();
+            size(&mut paint, 6, 1.);
+            paint.note_navigation();
+            let producer = paint.begin(now).unwrap();
+            paint.note_ready_paint_called();
+            paint.note_navigation();
+            producer.complete(reply);
+
+            let expected = TimeoutProgress {
+                pending_is_current: true,
+                ready_paint_called: true,
+                callback,
+                accepted_navigate_before_pending_screenshot: true,
+                accepted_navigate_while_pending: true,
+            };
+            assert_eq!(timeout_progress(&mut paint, now + PAINT_LIMIT), expected);
+            assert_eq!(timeout_progress(&mut paint, now + PAINT_LIMIT), expected);
+            let line = OutputError::TimedOut(expected).to_string();
+            assert_eq!(line.lines().count(), 1);
+            assert_eq!(
+                line,
+                format!(
+                    "timed out waiting for Servo's resize paint: pending_is_current=true \
+                     ready_paint_called=true callback={callback:?} \
+                     accepted_navigate_before_pending_screenshot=true \
+                     accepted_navigate_while_pending=true"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_old_callback_drains_without_leaking_its_progress_into_the_new_serial() {
+        let now = Instant::now();
+        let hidden = now + Duration::from_secs(2);
+        let shown = hidden + IDLE_WAIT;
+        let mut paint = ResizePaint::default();
+        size(&mut paint, 6, 1.);
+        let old = paint.begin(now).unwrap();
+        paint.note_ready_paint_called();
+        paint.set_visible(false, hidden).unwrap();
+        paint.note_navigation();
+        assert!(matches!(paint.output(shown), Ok(Output::Waiting)));
+        paint.set_visible(true, shown).unwrap();
+        let time_left = PAINT_LIMIT - Duration::from_secs(2);
+        assert_eq!(paint.wait_for_event(shown), time_left);
+        old.complete(Some(image(6, 23)));
+        assert!(matches!(paint.output(shown), Ok(Output::Waiting)));
+
+        let _current = paint.begin(shown).unwrap();
+        assert_eq!(
+            timeout_progress(&mut paint, shown + PAINT_LIMIT),
+            TimeoutProgress {
+                pending_is_current: true,
+                ready_paint_called: false,
+                callback: Callback::Pending,
+                accepted_navigate_before_pending_screenshot: true,
+                accepted_navigate_while_pending: false,
+            }
         );
     }
 
