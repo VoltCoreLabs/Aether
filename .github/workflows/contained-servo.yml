@@ -44,8 +44,8 @@ jobs:
           umask 077
           dir="$(mktemp -d)"
           mkdir "$dir/image" "$dir/out"
-          install -m 0555 apps/engine-host/target/debug/examples/contained_https "$dir/image/contained_https"
-          strip --strip-debug "$dir/image/contained_https"
+          bash tests/fixtures/contained_https/stage-driver.sh \
+            apps/engine-host/target/debug/examples/contained_https "$dir/image/contained_https"
           cp tests/fixtures/contained_https/{Dockerfile,inner.py} "$dir/image/"
           docker build --iidfile "$dir/id" "$dir/image"
           image_id="$(cat "$dir/id")"
