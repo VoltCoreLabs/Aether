@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
 
 OK = b"Servo HTTPS: contained synthetic GET rendered exact fixture"
@@ -92,6 +93,11 @@ def check_guest():
         raise RuntimeError("unexpected guest environment")
     if any(Path(p).exists() for p in ("/var/run/docker.sock", "/home/runner", "/github", "/workspace")):
         raise RuntimeError("unexpected host mount")
+    # The image supplies a searchable sealed parent, the host only the exact socket.
+    parent, endpoint = Path(UDS).parent.lstat(), Path(UDS).lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o555
+            or not stat.S_ISSOCK(endpoint.st_mode) or stat.S_IMODE(endpoint.st_mode) != 0o666):
+        raise RuntimeError("unexpected fixture endpoint")
     # UDP connect is route selection only: never send(2) or write even one byte.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:

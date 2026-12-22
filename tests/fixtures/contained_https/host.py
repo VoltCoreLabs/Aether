@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 
-from inner import copy_limited, count_class, safe_guest_failure
+from inner import UDS, copy_limited, count_class, safe_guest_failure
 from local_https import _certificate_chain
 
 NAME = "aether-fixture.invalid"
@@ -119,7 +120,17 @@ def docker(env, *args, timeout=15):
     return result.stdout.strip()
 
 
-def check_config(cfg, channel, ca, image_id):
+def owned_socket_id(sock):
+    # The controller creates this private directory and is the only writer there.
+    parent, endpoint = sock.parent.lstat(), sock.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o700
+            or parent.st_uid != os.getuid() or not stat.S_ISSOCK(endpoint.st_mode)
+            or endpoint.st_uid != os.getuid() or endpoint.st_nlink != 1):
+        raise RuntimeError("invalid owned fixture socket")
+    return endpoint.st_dev, endpoint.st_ino
+
+
+def check_config(cfg, sock, ca, image_id):
     opts = cfg["HostConfig"]
     mounts = {(m["Destination"], m["Source"], m["Type"], m["RW"]) for m in cfg["Mounts"]}
     if not (cfg["Image"] == image_id and cfg["Config"]["User"] == "65534:65534"
@@ -127,7 +138,7 @@ def check_config(cfg, channel, ca, image_id):
             and not opts["Privileged"] and not opts.get("Devices") and not opts.get("CapAdd")
             and {x.upper() for x in opts["CapDrop"]} == {"ALL"}
             and "no-new-privileges" in opts["SecurityOpt"]
-            and mounts == {("/fixture/channel", str(channel), "bind", False),
+            and len(cfg["Mounts"]) == 2 and mounts == {(UDS, str(sock), "bind", False),
                            ("/fixture/ca.pem", str(ca), "bind", False)}):
         raise RuntimeError("container does not match fixture isolation contract")
 
@@ -141,7 +152,7 @@ async def qualify(tmp, image_id):
     public.write_bytes(ca.read_bytes())
     public.chmod(0o444)
     channel = tmp / "channel"
-    channel.mkdir(mode=0o755)
+    channel.mkdir(mode=0o700)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
     ctx.set_servername_callback(fixture.tls_name)
@@ -154,20 +165,25 @@ async def qualify(tmp, image_id):
         sock = channel / "relay.sock"
         async with await asyncio.start_unix_server(fixture.track(fixture.connect),
                                                     str(sock), limit=1024) as relay:
-            sock.chmod(0o666)  # Only this socket is mounted. Parent tmp is 0700 on the host.
+            identity = owned_socket_id(sock)
+            sock.chmod(0o666)  # Parent stays private; only the endpoint is shared.
+            if owned_socket_id(sock) != identity:
+                raise RuntimeError("replaced fixture socket")
             try:
                 cid = docker(env, "create", "--pull=never", "--network=none", "--read-only",
                              "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
                              "--pids-limit=384", "--memory=2g", "--cpus=2", "--ipc=private",
                              "--shm-size=96m", "--hostname=aether-fixture",
                              "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=192m,mode=1777",
-                             f"--mount=type=bind,src={channel},dst=/fixture/channel,readonly",
+                             f"--mount=type=bind,src={sock},dst={UDS},readonly",
                              f"--mount=type=bind,src={public},dst=/fixture/ca.pem,readonly",
                              image_id).decode()
                 if not re.fullmatch(r"[a-f0-9]{64}", cid):
                     cid = None
                     raise RuntimeError("invalid owned container id")
-                check_config(json.loads(docker(env, "inspect", cid))[0], channel, public, image_id)
+                check_config(json.loads(docker(env, "inspect", cid))[0], sock, public, image_id)
+                if owned_socket_id(sock) != identity:
+                    raise RuntimeError("replaced fixture socket")
                 result = await asyncio.to_thread(docker, env, "start", "-a", cid, timeout=32)
                 if (docker(env, "inspect", "--format={{.State.ExitCode}}", cid) != b"0"
                         or result.splitlines().count(GUEST_OK) != 1):

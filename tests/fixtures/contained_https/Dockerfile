@@ -8,7 +8,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libxkbcommon-x11-0 libxmu6 libasound2t64 && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0555 contained_https /fixture/contained_https
 COPY --chmod=0444 inner.py /fixture/inner.py
-RUN mkdir /fixture/channel && touch /fixture/ca.pem && ldd /fixture/contained_https >/tmp/libs \
+RUN mkdir /fixture/channel && touch /fixture/channel/relay.sock /fixture/ca.pem \
+    && chmod 0555 /fixture/channel && chmod 0444 /fixture/channel/relay.sock /fixture/ca.pem \
+    && ldd /fixture/contained_https >/tmp/libs \
     && ! grep -F 'not found' /tmp/libs && rm /tmp/libs
 USER 65534:65534
 ENTRYPOINT ["/usr/bin/env","-i","HOME=/tmp/owned-home","PATH=/usr/bin:/bin","/usr/bin/python3","-I","-B","/fixture/inner.py"]

@@ -5,12 +5,13 @@ import subprocess
 import sys
 from pathlib import Path
 import ssl
+import stat
 import tempfile
 import unittest
 
-from host import BODY, CONNECT, NAME, RESPONSE, Fixture, _certificate_chain, check_http
+from host import BODY, CONNECT, NAME, RESPONSE, Fixture, _certificate_chain, check_config, check_http, owned_socket_id
 
-from inner import NativeEvidence, safe_guest_failure
+from inner import UDS, NativeEvidence, safe_guest_failure
 
 
 class FixedEvidence(unittest.TestCase):
@@ -31,6 +32,42 @@ class FixedEvidence(unittest.TestCase):
         self.assertFalse(safe_guest_failure(result.encode().replace(b"nonzero", b"91")))
         self.assertTrue(safe_guest_failure(e.report("zero", 2, [1 << 32]).encode()))
         self.assertTrue(safe_guest_failure(NativeEvidence().report("timeout", 1, [1, 2]).encode()))
+
+
+class FixedMounts(unittest.TestCase):
+    def test_only_socket_and_ca_files_may_be_mounted(self):
+        sock, ca = Path("channel/relay.sock"), Path("ca.pem")
+        endpoint = {"Destination": UDS, "Source": str(sock), "Type": "bind", "RW": False}
+        public = {**endpoint, "Destination": "/fixture/ca.pem", "Source": str(ca)}
+        cfg = {"Image": "test", "Config": {"User": "65534:65534"}, "Mounts": [endpoint, public],
+               "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+                              "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"]}}
+        check_config(cfg, sock, ca, "test")
+        for bad in ([{**endpoint, "Source": str(sock.parent), "Destination": "/fixture/channel"}, public],
+                    [{**endpoint, "RW": True}, public], [endpoint, public, public]):
+            with self.assertRaises(RuntimeError):
+                check_config({**cfg, "Mounts": bad}, sock, ca, "test")
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX directory modes and owner")
+    def test_umask_keeps_host_parent_private_and_nonsockets_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "channel"
+            mask = os.umask(0o077)
+            try:
+                parent.mkdir(mode=0o755)  # Former host directory never permitted guest traversal.
+            finally:
+                os.umask(mask)
+            self.assertEqual(stat.S_IMODE(parent.lstat().st_mode), 0o700)
+            sock = parent / "relay.sock"
+            with self.assertRaises(FileNotFoundError):
+                owned_socket_id(sock)
+            sock.touch()
+            with self.assertRaises(RuntimeError):
+                owned_socket_id(sock)
+            link = parent / "link"
+            link.symlink_to(sock)
+            with self.assertRaises(RuntimeError):
+                owned_socket_id(link)
 
 
 class FixedRequest(unittest.TestCase):
