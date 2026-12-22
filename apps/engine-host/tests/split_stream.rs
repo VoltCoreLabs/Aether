@@ -620,6 +620,7 @@ mod split {
     mod tab_history;
     mod tab_reload;
     mod tab_zoom;
+    mod windowed_viewport;
 
     use super::*;
     use render_bridge::control::Control;
@@ -639,17 +640,25 @@ mod split {
     }
 
     impl Pipe {
-        fn open(mut input: ChildStdin, mut output: BufReader<ChildStdout>) -> Self {
+        fn open(input: ChildStdin, output: BufReader<ChildStdout>) -> Self {
+            let per_slot = Extent::new(FIXED.0, FIXED.1).unwrap().rgba_bytes();
+            Self::with_budget(input, output, NonZeroUsize::new(2 * per_slot).unwrap())
+        }
+
+        fn with_budget(
+            mut input: ChildStdin,
+            mut output: BufReader<ChildStdout>,
+            bytes: NonZeroUsize,
+        ) -> Self {
             let session = SessionId::new(1).unwrap();
             split::write_hello(&mut input, session).unwrap();
             input.flush().unwrap();
             assert_eq!(split::read_hello(&mut output).unwrap(), session);
-            let per_slot = Extent::new(FIXED.0, FIXED.1).unwrap().rgba_bytes();
             Self {
                 input,
                 output,
                 session,
-                credits: FrameCredits::new(session, NonZeroUsize::new(2 * per_slot).unwrap()),
+                credits: FrameCredits::new(session, bytes),
                 titles: [None, None],
             }
         }
