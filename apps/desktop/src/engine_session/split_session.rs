@@ -1,5 +1,5 @@
-//! Owned child and bounded pipes for the fixed local AE02 pair.
-//! No launch policy, UI, AE01 fallback, resize, or per-pane close.
+//! Owned child and bounded pipes for local AE02 at a fixed extent.
+//! No launch policy, UI, AE01 fallback, or resize.
 use std::{
     io::{self, BufReader, Read, Write},
     num::NonZeroUsize,
@@ -25,6 +25,23 @@ pub(crate) const LANE_CAPACITY: usize = 16;
 const HELLO_LIMIT: Duration = Duration::from_secs(20);
 const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+pub(crate) struct PipeMode {
+    pub(crate) session: SessionId,
+    // The single-selection adapter validates which opening may use a frame.
+    // Preview callers still require the original fixed A/B generations.
+    pub(crate) selected_tabs: bool,
+}
+
+impl From<SessionId> for PipeMode {
+    fn from(session: SessionId) -> Self {
+        Self {
+            session,
+            selected_tabs: false,
+        }
+    }
+}
 
 pub(crate) fn index(slot: Slot) -> usize {
     match slot {
@@ -88,6 +105,7 @@ pub(crate) struct Client {
     commands: Sender<WriteRequest>,
     stopping: Arc<AtomicBool>,
     wake: SyncSender<Signal>,
+    selected_tabs: bool,
 }
 
 impl Client {
@@ -95,13 +113,16 @@ impl Client {
         if matches!(command, Command::FrameAck(_)) {
             return Err(io::Error::other("only the received lease can ACK a frame"));
         }
-        if matches!(
-            command,
-            Command::Change(_, Change::Resize(..) | Change::Close(_))
-        ) {
+        let unsupported = match command {
+            Command::Change(_, Change::Resize(..)) => true,
+            Command::Change(_, Change::Close(_)) => !self.selected_tabs,
+            Command::Change(_, Change::SetSplit(true)) => self.selected_tabs,
+            _ => false,
+        };
+        if unsupported {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "fixed AE02 session does not resize or close one pane",
+                "change not supported by this bounded AE02 pipe mode",
             ));
         }
         if self.is_stopping() {
@@ -171,13 +192,17 @@ fn wait_receipt(rx: Receiver<()>, stopping: &AtomicBool, reason: &'static str) -
 }
 
 fn read_records(
-    session: SessionId,
+    mode: PipeMode,
     mut source: impl Read,
     notices: &Sender<Notice>,
     commands: &Sender<WriteRequest>,
     stopping: &AtomicBool,
     hello: impl FnOnce(),
 ) -> io::Result<()> {
+    let PipeMode {
+        session,
+        selected_tabs,
+    } = mode;
     if split::read_hello(&mut source)? != session {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -197,7 +222,10 @@ fn read_records(
             Some(HostPacket::Frame(frame)) => {
                 let key = frame.key();
                 let expected = surface(key.tag.surface.view.slot);
-                if key.tag.surface != expected || frame.extent() != extent() {
+                if frame.extent() != extent()
+                    || key.tag.surface.size != expected.size
+                    || !selected_tabs && key.tag.surface != expected
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected AE02 surface or extent",
@@ -368,22 +396,22 @@ pub(crate) struct SplitSession {
 impl SplitSession {
     /// Transfer an already spawned, owned local AE02 child with piped stdio.
     /// The caller selects the executable and supplies the unique session ID.
-    pub(crate) fn attach(child: Child, session: SessionId) -> io::Result<Self> {
+    pub(crate) fn attach(child: Child, mode: impl Into<PipeMode>) -> io::Result<Self> {
         let mut host = OwnedHost(child);
         let source = BufReader::new(host.0.stdout.take().ok_or_else(closed)?);
         let sink = host.0.stdin.take().ok_or_else(closed)?;
-        Ok(Self::with_pipes(session, source, sink, move || {
-            host.finish()
-        }))
+        Ok(Self::with_pipes(mode, source, sink, move || host.finish()))
     }
 
     /// The process adapter and scripted tests run exactly the same pipe worker.
     pub(crate) fn with_pipes(
-        session: SessionId,
+        mode: impl Into<PipeMode>,
         source: impl Read + Send + 'static,
         sink: impl Write + Send + 'static,
         finish: impl FnOnce() -> Reap + Send + 'static,
     ) -> Self {
+        let mode = mode.into();
+        let session = mode.session;
         let (commands, to_host) = async_channel::bounded(LANE_CAPACITY);
         let (from_host, notices) = async_channel::bounded(LANE_CAPACITY);
         // Each worker reports once; at most Hello + Read + Wrote + Stop.
@@ -392,6 +420,7 @@ impl SplitSession {
             commands,
             stopping: Arc::new(AtomicBool::new(false)),
             wake,
+            selected_tabs: mode.selected_tabs,
         };
         let owner = client.clone();
         let joined = thread::spawn(move || {
@@ -407,7 +436,7 @@ impl SplitSession {
                 let from_host = from_host.clone();
                 thread::spawn(move || {
                     let result = read_records(
-                        session,
+                        mode,
                         source,
                         &from_host,
                         &owner.commands,

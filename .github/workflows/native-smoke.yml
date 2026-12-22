@@ -872,7 +872,7 @@ jobs:
                 --message-format=json-render-diagnostics
             fi
           ) | tee "$evidence/aether-ae02-fixture.jsonl" | show_cargo_diagnostics
-          "$py" -X utf8 -u - <<'PY'
+          "$py" -B -X utf8 -u - <<'PY'
           import hashlib
           import json
           import os
@@ -946,7 +946,7 @@ jobs:
           print(f"Aether AE02 stock_host_sha256={digest(host)} visual_fixture_sha256={digest(fixture)} "
                 f"example_sha256={digest(smoke)}")
 
-          def stage_windows(host, stage, host_data):
+          def angle_sources(host_data):
               out = [Path(r["out_dir"]).resolve(strict=True) for r in host_data
                      if r.get("reason") == "build-script-executed" and r["package_id"] ==
                      "registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1"]
@@ -956,7 +956,10 @@ jobs:
               pair = [(out[0] / name).resolve(strict=True) for name in ("libEGL.dll", "libGLESv2.dll")]
               if any(dll.parent != out[0] or not dll.is_file() or dll.stat().st_size == 0 for dll in pair):
                   raise SystemExit("Both matching ANGLE DLLs are required")
-              for source in [host, *pair]:
+              return pair
+
+          def stage_windows(host, stage, host_data):
+              for source in [host, *angle_sources(host_data)]:
                   destination = stage / source.name
                   expected = digest(source)
                   shutil.copyfile(source, destination)
@@ -1144,6 +1147,45 @@ jobs:
                                        dict(owned_pid=pid, owned_hwnd_hex=hwnd), "x86_64-pc-windows-msvc",
                                        helper.png_extent(png))
                   print("Aether: captured the full owned AE02 final split window (Windows WGC)")
+
+          # In addition to the unchanged demo gates, verify the literal stock binary.
+          records_name = "aether-stock-local-ae02-desktop.jsonl"
+          with (temp / records_name).open("x", encoding="utf-8") as stock_records:
+              subprocess.run(["cargo", "build", "--locked", "-p", "aether", "--features", "native-ui",
+                              "--bin", "aether", "--message-format=json-render-diagnostics"],
+                             stdout=stock_records, check=True)
+          desktop = product(records(records_name), "aether", "bin", "native-ui", "apps/desktop/Cargo.toml")
+          runner = root / "scripts/dev/stock_ae02_preview_proof.py"
+          if desktop != root / f"target/debug/aether{suffix}" or runner.resolve(strict=True) != runner:
+              raise SystemExit("Expected the literal stock preview executable and checked proof runner")
+          bundle_spec = spec_from_file_location(
+              "aether_hosted_bundle", root / "scripts/dev/build-local-ae02-bundle.py")
+          bundle_tool = module_from_spec(bundle_spec)
+          bundle_spec.loader.exec_module(bundle_tool)
+          source = bundle_tool.checkout(root)
+          if source[0] != checkout or checkout != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Matching AE02 products require the exact clean test checkout")
+          products = {path: bundle_tool.fingerprint(path) for path in
+                      [desktop, host, *(angle_sources(host_data) if windows else ())]}
+          stock_stage = tempfile.TemporaryDirectory(prefix="aether-stock-preview-bundle-", dir=temp)
+          try:
+              bundle = bundle_tool.stage(root, "Windows" if windows else "Linux", source, products,
+                                         parent=Path(stock_stage.name))
+              command = [sys.executable, "-B", "-u", str(runner), str(bundle / desktop.name),
+                         str(bundle / host.name), products[desktop]["sha256"], products[host]["sha256"],
+                         "--staged-bundle", str(bundle), digest(bundle / "bundle.json")]
+              if windows:
+                  command.extend(["--wgc", str(capturer)])
+              subprocess.run(command, timeout=80, check=True)
+          except BaseException:
+              try:
+                  stock_stage.cleanup()
+              except OSError as cleanup:
+                  code = getattr(cleanup, "winerror", None) or cleanup.errno
+                  print(f"Aether stock AE02 secondary staging cleanup: os_code={code}", flush=True)
+              raise
+          else:
+              stock_stage.cleanup()
           PY
       - name: Upload the owned AE02 final split capture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1152,5 +1194,15 @@ jobs:
           path: |
             ${{ runner.temp }}/aether-owned-ae02-split/ae02-final-split.png
             ${{ runner.temp }}/aether-owned-ae02-split/evidence.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload the owned stock AE02 before and after captures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aether-stock-local-ae02-${{ matrix.host }}
+          path: |
+            ${{ runner.temp }}/aether-stock-local-ae02-proof/stock-before.png
+            ${{ runner.temp }}/aether-stock-local-ae02-proof/stock-after.png
+            ${{ runner.temp }}/aether-stock-local-ae02-proof/evidence.json
           retention-days: 7
           if-no-files-found: error

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Release)
+param([switch]$Release, [switch]$LocalAe02)
 
 function Get-AetherBuildPath {
     param([string]$Path, [switch]$Directory)
@@ -27,7 +27,10 @@ function Assert-AetherBuildPathUnderTarget {
 }
 
 function Resolve-AetherEngineBuildOutputs {
-    param([string[]]$Records, [string]$TargetDirectory, [string]$ExpectedHost, [string]$ExpectedManifest)
+    param(
+        [string[]]$Records, [string]$TargetDirectory, [string]$ExpectedHost,
+        [string]$ExpectedManifest, [switch]$RequireSplitV2
+    )
     $hostArtifacts = [Collections.Generic.List[object]]::new()
     $angleOutputs = [Collections.Generic.List[string]]::new()
     $finished = [Collections.Generic.List[object]]::new()
@@ -56,6 +59,9 @@ function Resolve-AetherEngineBuildOutputs {
         throw 'Expected one successful Cargo build-finished record.'
     }
     if ($hostArtifacts.Count -ne 1) { throw 'Expected one host executable Cargo artifact.' }
+    if ($RequireSplitV2 -and $hostArtifacts[0].features -cnotcontains 'split-v2') {
+        throw 'The expected local AE02 host artifact lacks split-v2.'
+    }
     if ($angleOutputs.Count -ne 1) { throw 'Expected one mozangle 0.7.1 Cargo build-script out_dir.' }
     $target = Get-AetherBuildPath $TargetDirectory -Directory
     $manifest = Get-AetherBuildPath $hostArtifacts[0].manifest_path
@@ -99,10 +105,19 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The Servo ANGLE bundle builder requires Windows.' }
 $workspace = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../apps/engine-host')).Path
-$targetDirectory = Join-Path $workspace 'target'
+# Keep the feature host outside the ordinary AE01 profile directory.
+$targetDirectory = Join-Path $workspace $(if ($LocalAe02) { 'target/local-ae02' } else { 'target' })
 $manifest = Join-Path $workspace 'Cargo.toml'
 $profileDirectory = if ($Release) { 'release' } else { 'debug' }
 $expectedHost = Join-Path $targetDirectory "$profileDirectory/aether-engine-host.exe"
+if ($LocalAe02) {
+    # Refuse pre-existing redirected directories before Cargo can write through them.
+    foreach ($directory in @($workspace, (Join-Path $workspace 'target'), $targetDirectory,
+            (Join-Path $targetDirectory $profileDirectory))) {
+        if (Test-Path -LiteralPath $directory) { Get-AetherBuildPath $directory -Directory | Out-Null }
+    }
+    if (Test-Path -LiteralPath $expectedHost) { Get-AetherBuildPath $expectedHost | Out-Null }
+}
 $wrapper = Join-Path $PSScriptRoot 'engine-cargo-v143.cmd'
 $toolchainToml = Get-Content -Raw -LiteralPath (Join-Path $workspace 'rust-toolchain.toml')
 $channel = [regex]::Matches($toolchainToml, '(?m)^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$')
@@ -119,10 +134,12 @@ try {
     $env:CARGO_TARGET_DIR = $targetDirectory
     $cargoArguments = @($toolchain, 'build', '--locked', '-p', 'aether-engine-host',
         '--bin', 'aether-engine-host', '--message-format=json-render-diagnostics')
+    if ($LocalAe02) { $cargoArguments += @('--features', 'split-v2') }
     if ($Release) { $cargoArguments += '--release' }
     $records = @(& $wrapper @cargoArguments)
     if ($LASTEXITCODE -ne 0) { throw 'The ordinary Windows Servo build failed.' }
-    $outputs = Resolve-AetherEngineBuildOutputs $records $targetDirectory $expectedHost $manifest
+    $outputs = Resolve-AetherEngineBuildOutputs $records $targetDirectory $expectedHost $manifest `
+        -RequireSplitV2:$LocalAe02
     Install-AetherAngleRuntime $outputs
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget

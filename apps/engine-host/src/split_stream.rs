@@ -1,10 +1,15 @@
 //! Experimental AE02 host transport. It owns a bounded software pair on
 //! the Servo thread. The two pipe workers move only bounded wire data; no
 //! WebView or rendering context leaves its owner.
+#[path = "activation_frame.rs"]
+mod activation_frame;
 #[path = "reveal_readback.rs"]
 mod reveal_readback;
 
+use super::viewport_budget::ViewportProfile;
+
 use crate::page_server::PageServer;
+use activation_frame::{Activation, Ticket};
 use browser_engine::BrowserEngine;
 use engine_servo::local_views::{LocalViewPair, PeerOpenError, Slot as EngineSlot};
 use engine_servo::{Action, Engine, Event as ServoEvent};
@@ -15,8 +20,8 @@ use render_bridge::split::{
     SessionId, SizeGeneration, Slot, Surface, View, Viewport,
 };
 use reveal_readback::{
-    Binding, Readback, Reply, RevealMark, RevealStep, blocks_frame, retain_reveal_on_close,
-    reveal_after_visibility_change,
+    Binding, Readback, Reply, RevealMark, RevealPolicy, RevealStep, blocks_frame,
+    retain_reveal_on_close, reveal_after_visibility_change,
 };
 use std::io::{self, BufReader, Read, Write};
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -48,10 +53,6 @@ fn other(slot: Slot) -> Slot {
     }
 }
 
-fn initial_extent() -> Extent {
-    Extent::new(320, 180).expect("initial software viewport")
-}
-
 fn surface(view: View) -> Surface {
     Surface {
         view,
@@ -63,20 +64,23 @@ fn msg<T>(session: SessionId, body: T) -> Message<T> {
     Message { session, body }
 }
 
-pub(super) fn run() -> io::Result<()> {
+pub(super) fn run(profile: ViewportProfile) -> io::Result<()> {
     // This stage is intentionally software-only. Do not change the process's
     // environment or silently claim that the hardware interop path works.
     if std::env::var_os("AETHER_GPU").is_some_and(|gpu| gpu == "1") {
         return Err(io::Error::other("AE02 split requires software rendering"));
     }
+    // The host and writer use the same immutable two-slot cap. It covers
+    // pending readbacks and leased CPU pixels, not Servo's internal resources.
+    let bytes = profile
+        .frame_budget(SLOTS.len())
+        .ok_or_else(|| io::Error::other("invalid AE02 frame budget"))?;
     let mut input = InputPipe::start()?;
     let pages = PageServer::start(std::env::var("AETHER_THEME").ok())?;
     let engine = engine_servo::create();
     let writer_wake = Box::new(engine.notifier());
     let reader_wake = Box::new(engine.notifier());
-    // Resized slots still fit the original allocation for two RGBA payloads.
-    let bytes = NonZeroUsize::new(SLOTS.len() * initial_extent().rgba_bytes()).unwrap();
-    let mut host = Host::new(input.session, pages.port(), engine, bytes);
+    let mut host = Host::new(input.session, pages.port(), engine, profile, bytes);
     let output = OutputPipe::start(input.session, bytes, writer_wake);
 
     let result = match output {
@@ -236,6 +240,28 @@ struct Captured {
     key: FrameKey,
     extent: Extent,
     pixels: Vec<u8>,
+    activation: Option<(RequestId, RequestId)>,
+}
+
+fn write_captured(
+    out: &mut impl Write,
+    encoder: &mut FrameCredits,
+    frame: &Captured,
+) -> io::Result<()> {
+    if let Some((request, activation)) = frame.activation {
+        split::write_event(
+            out,
+            &msg(
+                frame.key.session,
+                Event::Page(PageEvent::activation_frame(
+                    request,
+                    activation,
+                    frame.key.tag,
+                )),
+            ),
+        )?;
+    }
+    split::write_frame(out, encoder, frame.key, frame.extent, &frame.pixels)
 }
 
 type FrameReply = Reply<io::Result<Captured>>;
@@ -430,7 +456,8 @@ fn write_records(
         for lane in &frames {
             if let Ok(frame) = lane.try_recv() {
                 let key = frame.key;
-                split::write_frame(&mut out, &mut encoder, key, frame.extent, &frame.pixels)?;
+                // Optional typed prefix and its frame are one writer item.
+                write_captured(&mut out, &mut encoder, &frame)?;
                 out.flush()?;
                 drop(frame);
                 // Only the encoder's local accounting is released here.
@@ -554,6 +581,7 @@ impl Views {
                     key,
                     extent,
                     pixels,
+                    activation: None,
                 })
                 .ok_or_else(|| io::Error::other("invalid AE02 resize screenshot"));
             sink.replace(Some(frame));
@@ -665,11 +693,13 @@ struct Host {
     generation: [Option<BindingGeneration>; 2],
     sequence: [u64; 2],
     request: Option<RequestId>,
+    activation: Activation,
     focused: FocusGate,
     focus_valid: bool,
     waiting_focus: Option<Focus>,
     credits: FrameCredits,
     frame_bytes: NonZeroUsize,
+    viewport_profile: ViewportProfile,
     leases: [Option<Lease>; 2],
     split: bool,
     resize: Option<PendingResize>,
@@ -680,7 +710,13 @@ struct Host {
 }
 
 impl Host {
-    fn new(session: SessionId, port: NonZeroU16, engine: Engine, bytes: NonZeroUsize) -> Self {
+    fn new(
+        session: SessionId,
+        port: NonZeroU16,
+        engine: Engine,
+        viewport_profile: ViewportProfile,
+        bytes: NonZeroUsize,
+    ) -> Self {
         Self {
             session,
             port,
@@ -689,11 +725,13 @@ impl Host {
             generation: [None; 2],
             sequence: [0; 2],
             request: None,
+            activation: Activation::default(),
             focused: FocusGate::new(session),
             focus_valid: false,
             waiting_focus: None,
             credits: FrameCredits::new(session, bytes),
             frame_bytes: bytes,
+            viewport_profile,
             leases: [None, None],
             split: false,
             resize: None,
@@ -722,6 +760,12 @@ impl Host {
         {
             return Ok(false);
         }
+        // Both a staged peer and a reopened last slot inherit the established
+        // backing extent. Admit it before constructing another owned surface.
+        let (width, height) = self.views().engine().configured_extent();
+        let extent = Extent::new(width, height)
+            .filter(|extent| self.viewport_profile.admits_extent(*extent))
+            .ok_or_else(|| io::Error::other("AE02 inherited extent exceeds its slot budget"))?;
         let existing = self.views.take().expect("owned Servo");
         self.views = Some(match existing {
             Views::Single {
@@ -761,12 +805,9 @@ impl Host {
                 return Ok(false);
             }
         });
-        // A newly staged peer inherits the active context's size. An engine
-        // reopened after all views close also retains its backing extent.
-        let (width, height) = self.views().engine().configured_extent();
-        let extent = Extent::new(width, height)
-            .filter(|extent| extent.rgba_bytes() <= initial_extent().rgba_bytes())
-            .ok_or_else(|| io::Error::other("AE02 inherited extent exceeds its slot budget"))?;
+        if self.views().engine().configured_extent() != (width, height) {
+            return Err(io::Error::other("AE02 inherited backing extent changed"));
+        }
         self.bound[i] = Some(Binding {
             surface: surface(view),
             extent,
@@ -821,6 +862,9 @@ impl Host {
             return Ok(false);
         };
         let extent = viewport.extent();
+        if !self.viewport_profile.admits_resize(viewport) {
+            return Ok(false);
+        }
         let Some(previous_scale) = self.views().visible_scale(slot) else {
             return Ok(false);
         };
@@ -830,7 +874,6 @@ impl Host {
                     || self.views().visible_extent(slot)
                         != Some((binding.extent.width(), binding.extent.height()))))
             || (extent == binding.extent && viewport.scale() == previous_scale)
-            || extent.rgba_bytes() > initial_extent().rgba_bytes()
             // Reject only a competing fenced operation, before it changes the
             // backing extent or focus and gains its own completion deadline.
             || self.pending_reveal.iter().any(Option::is_some)
@@ -889,12 +932,15 @@ impl Host {
                 Ok(true)
             }
             Change::SetSplit(split) => {
+                if !self.viewport_profile.admits_split(split) {
+                    return Ok(false);
+                }
                 let before = SLOTS.map(|slot| self.visible_binding(slot));
                 if let Views::Pair { pair, .. } = self.views_mut() {
                     pair.set_split(split).map_err(io::Error::other)?;
                     if self.split != split {
                         self.split = split;
-                        self.update_reveals(before)?;
+                        self.update_reveals(before, split)?;
                     }
                     Ok(true)
                 } else {
@@ -940,13 +986,27 @@ impl Host {
     fn select(&mut self, slot: Slot) -> io::Result<()> {
         let before = SLOTS.map(|slot| self.visible_binding(slot));
         self.views_mut().select(slot)?;
-        self.update_reveals(before)
+        self.update_reveals(before, false)
     }
 
-    fn update_reveals(&mut self, before: [Option<Binding>; 2]) -> io::Result<()> {
+    fn update_reveals(
+        &mut self,
+        before: [Option<Binding>; 2],
+        split_just_enabled: bool,
+    ) -> io::Result<()> {
+        let selected_slot = self.views().selected();
         for (slot, before) in SLOTS.into_iter().zip(before) {
             let i = index(slot);
+            // The first newly visible peer is not ready merely because the
+            // renderer produced some pixels before its document finished.
+            let policy = if split_just_enabled && selected_slot.is_some_and(|active| active != slot)
+            {
+                RevealPolicy::FirstSplitPeer
+            } else {
+                RevealPolicy::ReturningOnly
+            };
             self.reveal[i] = reveal_after_visibility_change(
+                policy,
                 self.reveal[i],
                 before,
                 self.visible_binding(slot),
@@ -1046,11 +1106,63 @@ impl Host {
         self.views().engine().navigate(url)
     }
 
+    fn selected_surface(&self) -> Option<Surface> {
+        if self.split {
+            return None;
+        }
+        self.visible_binding(self.views().selected()?)
+            .map(|binding| binding.surface)
+    }
+
+    fn retire_activation(&mut self, ticket: Ticket) {
+        let mark = &mut self.reveal[index(ticket.mark.binding.surface.view.slot)];
+        if *mark == Some(ticket.mark) {
+            *mark = None;
+        }
+    }
+
+    fn expire_activation(&mut self, now: Instant, output: &OutputPipe) -> io::Result<()> {
+        if let Some(ticket) = self.activation.expire(now) {
+            self.retire_activation(ticket);
+            output.event(msg(self.session, Event::Rejected(ticket.request)))?;
+        }
+        Ok(())
+    }
+
+    fn request_activation_frame(
+        &mut self,
+        request: RequestId,
+        activation: RequestId,
+        target: Surface,
+    ) -> io::Result<bool> {
+        if self.resize.is_some()
+            || self.selected_surface() != Some(target)
+            || !self.activation.accepts(activation, target)
+        {
+            return Ok(false);
+        }
+        let slot = index(target.view.slot);
+        let binding = self.bound[slot].expect("selected exact binding");
+        self.visibility = self
+            .visibility
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("AE02 visibility identity exhausted"))?;
+        let mark = RevealMark {
+            binding,
+            visibility: self.visibility,
+        };
+        self.activation
+            .begin(request, activation, mark, Instant::now(), RESIZE_LIMIT);
+        self.reveal[slot] = Some(mark);
+        Ok(true)
+    }
+
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
         if let Command::Change(request, _)
         | Command::History(request, ..)
         | Command::Navigate(request, ..)
-        | Command::QueryHistory(request, _) = &packet.body
+        | Command::QueryHistory(request, _)
+        | Command::RequestActivationFrame { request, .. } = &packet.body
         {
             if self.request.is_some_and(|previous| previous >= *request) {
                 return output.event(msg(self.session, Event::Rejected(*request)));
@@ -1060,11 +1172,27 @@ impl Host {
 
         let event = match packet.body {
             Command::Change(request, change) => {
+                let before = self.selected_surface();
                 if self.change(change)? {
+                    let after = self.selected_surface();
+                    if let Some(ticket) = self.activation.changed(request, change, before, after) {
+                        self.retire_activation(ticket);
+                    }
                     Event::Applied(request)
                 } else {
                     Event::Rejected(request)
                 }
+            }
+            Command::RequestActivationFrame {
+                request,
+                activation,
+                target,
+            } => {
+                if self.request_activation_frame(request, activation, target)? {
+                    // The typed prefix and matching F are the only successful answer.
+                    return Ok(());
+                }
+                Event::Rejected(request)
             }
             Command::History(request, view, direction) => {
                 // A toolbar action targets the visible selection, not the
@@ -1114,8 +1242,13 @@ impl Host {
                 }
             }
             Command::SetFocus(focus) => {
+                let before = self.selected_surface();
                 let event = self.focus(focus)?;
                 if let Event::FocusConfirmed(focus) = event {
+                    let after = self.selected_surface();
+                    if let Some(ticket) = self.activation.focus_changed(before, after) {
+                        self.retire_activation(ticket);
+                    }
                     self.waiting_focus = Some(focus);
                 }
                 event
@@ -1264,6 +1397,8 @@ impl Host {
     }
 
     fn progress_reveal(&mut self, output: &OutputPipe, slot: Slot) -> io::Result<()> {
+        let now = Instant::now();
+        self.expire_activation(now, output)?;
         let i = index(slot);
         let Some(mut pending) = self.pending_reveal[i].take() else {
             return Ok(());
@@ -1271,7 +1406,7 @@ impl Host {
         let binding = pending.mark.binding;
         let retained = self.bound[i] == Some(binding);
         let visible = self.visible_binding(slot);
-        match pending.advance(Instant::now(), visible, self.reveal[i], |publishing| {
+        match pending.advance(now, visible, self.reveal[i], |publishing| {
             if publishing {
                 self.views().paint_pending_screenshot(slot)
             } else if retained {
@@ -1283,7 +1418,22 @@ impl Host {
             }
         })? {
             RevealStep::Ready(frame) => {
-                let frame = frame?;
+                self.expire_activation(Instant::now(), output)?;
+                if self.reveal[i] != Some(pending.mark) {
+                    return Ok(());
+                }
+                let mut frame = frame?;
+                if let Some(ticket) = self.activation.complete(pending.mark) {
+                    if frame.key.session != self.session
+                        || frame.key.tag.surface != pending.mark.binding.surface
+                        || frame.extent != pending.mark.binding.extent
+                    {
+                        return Err(io::Error::other(
+                            "AE02 activation readback changed its exact binding",
+                        ));
+                    }
+                    frame.activation = Some((ticket.request, ticket.activation));
+                }
                 self.credits.reserve(frame.key, frame.extent)?;
                 self.publish(output, frame)?;
                 self.reveal[i] = None;
@@ -1364,6 +1514,7 @@ impl Host {
                 key,
                 extent,
                 pixels,
+                activation: None,
             },
         )
     }
@@ -1441,6 +1592,9 @@ impl Host {
                 wait = wait.min(resize.remaining()?);
             }
             let now = Instant::now();
+            if let Some(remaining) = self.activation.remaining(now) {
+                wait = wait.min(remaining);
+            }
             if let Some(remaining) = self
                 .pending_reveal
                 .iter()

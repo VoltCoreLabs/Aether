@@ -47,6 +47,18 @@ try {
         $gles = New-AetherFixtureFile (Join-Path $outDir 'libGLESv2.dll') "GLES fixture $profile"
         $records = New-AetherCargoArtifacts $exe $manifest $outDir
         $selection = Resolve-AetherEngineBuildOutputs $records $target $exe $manifest
+        Assert-AetherBundleFailure {
+            Resolve-AetherEngineBuildOutputs $records $target $exe $manifest -RequireSplitV2
+        } 'split-v2'
+        $featureArtifact = $records[1] | ConvertFrom-Json -AsHashtable
+        $featureArtifact.features = @('split-v2')
+        $featureRecord = $featureArtifact | ConvertTo-Json -Depth 4 -Compress
+        $featureSelection = Resolve-AetherEngineBuildOutputs (
+            $records[0..0] + $featureRecord + $records[2..3]
+        ) $target $exe $manifest -RequireSplitV2
+        if ($featureSelection.EngineHost -cne $selection.EngineHost -or $featureSelection.AngleDir -cne $selection.AngleDir) {
+            throw 'The feature host must use the same exact artifact and ANGLE guards.'
+        }
         Install-AetherAngleRuntime $selection
         foreach ($source in @($egl, $gles)) {
             $destination = Join-Path $profileDir (Split-Path -Leaf $source)
