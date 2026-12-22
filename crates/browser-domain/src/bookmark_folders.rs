@@ -313,6 +313,37 @@ impl BookmarkFolders {
         Ok(())
     }
 
+    /// Place a saved page before a page or folder in the same sibling list.
+    /// No anchor appends the page; using itself is a validated no-op. Folder
+    /// order, parent links, titles and targets do not change.
+    pub fn reorder_page(
+        &mut self,
+        state: &BrowserState,
+        id: BookmarkId,
+        expected_parent: Option<BookmarkFolderId>,
+        before: Option<BookmarkItem>,
+    ) -> Result<(), BookmarkFolderError> {
+        let order = self.items(state, expected_parent)?;
+        let position = |item: BookmarkItem| {
+            order
+                .iter()
+                .position(|&sibling| sibling == item)
+                .ok_or_else(|| match item {
+                    BookmarkItem::Page(id) if !self.pages.contains_key(&id) => {
+                        BookmarkFolderError::PageNotFound
+                    }
+                    BookmarkItem::Folder(id) if !self.folders.contains_key(&id) => {
+                        BookmarkFolderError::FolderNotFound
+                    }
+                    _ => BookmarkFolderError::DifferentParent,
+                })
+        };
+        let from = position(BookmarkItem::Page(id))?;
+        let to = before.map(position).transpose()?.unwrap_or(order.len());
+        move_before(&mut self.order_mut(expected_parent)?.items, from, to);
+        Ok(())
+    }
+
     /// Move a folder and its descendants to the end of another sibling list.
     /// None selects the root list. A stale expected parent is rejected even
     /// when the requested parent equals it; a verified same-parent move is a
