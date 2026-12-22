@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+pub mod controlled_get;
 mod https_origin;
 pub use https_origin::{HttpsNavigationScope, HttpsScopeError};
 
