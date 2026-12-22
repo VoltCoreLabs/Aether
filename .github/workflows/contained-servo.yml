@@ -1,0 +1,107 @@
+name: Contained native Servo HTTPS (synthetic only)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/contained-servo.yml'
+      - 'apps/engine-host/crates/engine-servo/examples/contained_https.rs'
+      - 'tests/fixtures/contained_https/**'
+      - 'tests/fixtures/local_https.py'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build sealed fixture image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      bundle_hash: ${{ steps.package.outputs.bundle_hash }}
+      image_hash: ${{ steps.package.outputs.image_hash }}
+      image_id: ${{ steps.package.outputs.image_id }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the real synthetic driver
+        run: |
+          sudo bash scripts/dev/bootstrap-linux.sh --install
+          cd apps/engine-host
+          cargo build --locked -p engine-servo --example contained_https
+      - name: Package only the driver, fixture and fresh image
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d)"
+          mkdir "$dir/image" "$dir/out"
+          install -m 0555 apps/engine-host/target/debug/examples/contained_https "$dir/image/contained_https"
+          strip --strip-debug "$dir/image/contained_https"
+          cp tests/fixtures/contained_https/{Dockerfile,inner.py} "$dir/image/"
+          docker build --iidfile "$dir/id" "$dir/image"
+          image_id="$(cat "$dir/id")"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker image save "$image_id" -o "$dir/out/image.tar"
+          cp tests/fixtures/contained_https/{host.py,inner.py,test_fixture.py} "$dir/out/"
+          cp tests/fixtures/local_https.py "$dir/out/"
+          (cd "$dir/out" && python3 -B -m unittest -v test_fixture)
+          archive="$RUNNER_TEMP/contained-servo.tgz"
+          tar -C "$dir/out" -czf "$archive" image.tar host.py inner.py local_https.py
+          {
+            echo "bundle_hash=$(sha256sum "$archive" | cut -d' ' -f1)"
+            echo "image_hash=$(sha256sum "$dir/out/image.tar" | cut -d' ' -f1)"
+            echo "image_id=$image_id"
+          } >> "$GITHUB_OUTPUT"
+      - name: Transfer the immutable fixture bundle
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contained-servo-synthetic
+          path: ${{ runner.temp }}/contained-servo.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  synthetic:
+    name: One native GET to the owned isolated fixture
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions: {}
+    steps:
+      # No source checkout, repository token in the guest, cache or credentials.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/contained-input
+          merge-multiple: true
+      - name: Verify the build identity and run the fixed synthetic topology
+        shell: bash
+        env:
+          BUNDLE_HASH: ${{ needs.build.outputs.bundle_hash }}
+          IMAGE_HASH: ${{ needs.build.outputs.image_hash }}
+          IMAGE_ID: ${{ needs.build.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$BUNDLE_HASH" =~ ^[0-9a-f]{64}$ && "$IMAGE_HASH" =~ ^[0-9a-f]{64}$ && "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          archive="$RUNNER_TEMP/contained-input/contained-servo.tgz"
+          printf '%s  %s\n' "$BUNDLE_HASH" "$archive" | sha256sum --check --status
+          stage="$(mktemp -d)"
+          tar -xzf "$archive" -C "$stage" -- image.tar host.py inner.py local_https.py
+          cd "$stage"
+          printf '%s  image.tar\n' "$IMAGE_HASH" | sha256sum --check --status
+          docker image load --input image.tar >/dev/null
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE_ID")" = "$IMAGE_ID"
+          env -i PATH=/usr/bin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_OS="$RUNNER_OS" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            python3 -B host.py "$IMAGE_ID" "$IMAGE_HASH"

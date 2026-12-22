@@ -1,0 +1,70 @@
+"""Controller component checks; not a Servo, namespace or public-network result."""
+import asyncio
+from pathlib import Path
+import ssl
+import tempfile
+import unittest
+
+from host import BODY, CONNECT, NAME, RESPONSE, Fixture, _certificate_chain, check_http
+
+
+class FixedRequest(unittest.TestCase):
+    def test_exact_anonymous_get(self):
+        check_http(f"GET / HTTP/1.1\r\nHost: {NAME}\r\nAccept: text/html\r\n\r\n".encode())
+
+    def test_other_inputs_refused(self):
+        for first, host, header in (
+            ("POST / HTTP/1.1", NAME, ""), ("GET /other HTTP/1.1", NAME, ""),
+            ("GET / HTTP/1.1", "other.invalid", ""),
+            ("GET / HTTP/1.1", NAME, "Cookie: fixture=1\r\n"),
+            ("GET / HTTP/1.1", NAME, "Authorization: fixture\r\n"),
+            ("GET / HTTP/1.1", NAME, "Host: other.invalid\r\n"),
+            ("GET / HTTP/1.1", NAME, "Transfer-Encoding: chunked\r\n"),
+        ):
+            with self.subTest(first=first, host=host, header=header), self.assertRaises(ValueError):
+                check_http(f"{first}\r\nHost: {host}\r\n{header}\r\n".encode())
+
+
+class Transfer(unittest.IsolatedAsyncioTestCase):
+    async def test_native_tls_through_the_one_fixture_connect(self):
+        # The transport counterpart is real TLS on owned loopback; the client
+        # here is the Python standard library, NOT the browser qualification.
+        f = Fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            ca, cert, key = _certificate_chain(Path(tmp), contained_servo=True)
+            server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ssl.load_cert_chain(cert, key)
+            server_ssl.set_servername_callback(f.tls_name)
+            client_ssl = ssl.create_default_context(cafile=str(ca))
+            async with await asyncio.start_server(f.track(f.page), "127.0.0.1", 0, ssl=server_ssl) as page:
+                f.port = page.sockets[0].getsockname()[1]
+                async with await asyncio.start_server(f.track(f.connect), "127.0.0.1", 0) as proxy:
+                    async with asyncio.timeout(7):
+                        reader, writer = await asyncio.open_connection("127.0.0.1", proxy.sockets[0].getsockname()[1])
+                        writer.write(CONNECT)
+                        await writer.drain()
+                        self.assertEqual(await reader.readuntil(b"\r\n\r\n"), b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        await writer.start_tls(client_ssl, server_hostname=NAME)
+                        writer.write(f"GET / HTTP/1.1\r\nHost: {NAME}\r\n\r\n".encode())
+                        await writer.drain()
+                        self.assertEqual(await reader.readexactly(len(RESPONSE)), RESPONSE)
+                        self.assertIn(b"Aether Contained HTTPS", BODY)
+                        writer.close()
+                        await writer.wait_closed()
+                        await f.page_ok.wait()
+                        if f.active:
+                            await asyncio.gather(*f.active)
+                        self.assertFalse(f.failed)
+                        self.assertEqual((f.connects, f.sni, f.gets), (1, 1, 1))
+
+    async def test_another_authority_does_not_open_any_origin(self):
+        f = Fixture()  # No origin is even created.
+        async with await asyncio.start_server(f.track(f.connect), "127.0.0.1", 0) as proxy:
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.sockets[0].getsockname()[1])
+            writer.write(CONNECT.replace(b"aether-fixture", b"second-fixture"))
+            await writer.drain()
+            self.assertEqual(await asyncio.wait_for(reader.read(1), timeout=1), b"")
+            writer.close()
+            await writer.wait_closed()
+            self.assertTrue(f.failed)
+            self.assertEqual((f.sni, f.gets), (0, 0))
