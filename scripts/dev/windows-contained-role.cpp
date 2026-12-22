@@ -174,7 +174,7 @@ public:
     const std::wstring dir, exe, sentinel;
     bool copied = false, seeded = false;
     Stage(const std::wstring& d, SECURITY_ATTRIBUTES* sa)
-        : dir(d), exe(d + L"\\role.exe"), sentinel(d + L"\\denied.fixture") {
+        : dir(d), exe(d + L"\\role-child.exe"), sentinel(d + L"\\denied.fixture") {
         // CREATE_NEW directory, never reuse or modify an existing directory.
         check(CreateDirectoryW(d.c_str(), sa), "create unique stage");
     }
@@ -392,7 +392,7 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
     env += L"SystemRoot=" + checked_env(L"SystemRoot"); env.append(2, 0);
     std::wstring cmd = L"\""+stage.exe+L"\" --child "+std::to_wstring(reinterpret_cast<uintptr_t>(allowed))+L" "+std::to_wstring(port);
     check(CreateProcessW(stage.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT |
-        CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW, env.data(), stage.dir.c_str(),
+        CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(), stage.dir.c_str(),
         &si.StartupInfo, &pi), "create contained child");
     Handle process(pi.hProcess), thread(pi.hThread);
     try {
@@ -428,7 +428,14 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
 }
 void scenario(Stage& s, const Profile& profile, const std::wstring& run_id,
               Descriptor& allowed, Descriptor& owner_only) {
-    check(CopyFileW(this_exe().c_str(), s.exe.c_str(), TRUE), "stage owned child executable");
+    // A console PE can be supplied standard handles by Windows itself. Stage the
+    // GUI-subsystem link of exactly the same object; it creates no window/console.
+    const auto parent = this_exe();
+    const auto pos = parent.find_last_of(L"\\/");
+    if (pos == std::wstring::npos || parent.substr(pos + 1) != L"role.exe")
+        fail("owned launcher name", ERROR_INVALID_NAME);
+    const auto child_image = parent.substr(0, pos + 1) + L"role-child.exe";
+    check(CopyFileW(child_image.c_str(), s.exe.c_str(), TRUE), "stage owned child executable");
     s.copied = true; allowed.apply_to_owned_copy(s.exe);
     constexpr char marker[] = "AETHER-G3-FIXTURE";
     {
