@@ -632,7 +632,7 @@ impl Probe {
         }
         match self.stage {
             Stage::Startup => {
-                let Some(origin) = page.local_origin.as_ref() else {
+                let Some(origin) = page.local_address.origin() else {
                     return false;
                 };
                 if !live(page, origin.as_str(), self.mode.history(false, false)) {

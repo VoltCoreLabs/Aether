@@ -87,7 +87,7 @@ pub(super) fn try_run() -> bool {
                         } else {
                             if !window.is_visible()
                                 || page.read(cx).content_surface() != ContentSurface::Live
-                                || page.read(cx).local_origin.is_none()
+                                || page.read(cx).local_address.origin().is_none()
                             {
                                 return false;
                             }
@@ -136,7 +136,7 @@ impl FocusCapture {
             let initial = page.read(cx);
             if !window.is_visible()
                 || initial.content_surface() != ContentSurface::Live
-                || initial.local_origin.is_none()
+                || initial.local_address.origin().is_none()
             {
                 return false;
             }

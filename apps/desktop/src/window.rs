@@ -9,6 +9,8 @@ mod frame_trace;
 mod retained_tab;
 #[path = "split_preview.rs"]
 mod split_preview;
+#[path = "stock_address.rs"]
+mod stock_address;
 #[path = "tab_context.rs"]
 mod tab_context;
 #[path = "toolbar.rs"]
@@ -95,7 +97,7 @@ struct StartPage {
     address_input: Editor,
     history: HistoryAvailability,
     page_scroll_route: Option<StreamRoute>,
-    local_origin: Option<url::Url>,
+    local_address: stock_address::LocalAddress,
     page_title: String,
     title_changed: bool,
     viewport: Viewport,
@@ -330,6 +332,24 @@ enum AddressQueueError {
     Invalid,
     Busy,
     Disconnected,
+    AwaitingOrigin,
+    UnconfirmedOrigin,
+    Policy,
+}
+
+const INVALID_ADDRESS_STATUS: &str = "Проверьте адрес и повторите попытку";
+
+impl AddressQueueError {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Invalid => INVALID_ADDRESS_STATUS,
+            Self::Busy => "Браузер занят. Попробуйте ещё раз.",
+            Self::Disconnected => "Нет связи с Servo",
+            Self::AwaitingOrigin => "Servo запускается. Попробуйте перейти чуть позже.",
+            Self::UnconfirmedOrigin => "Не удалось подтвердить адрес встроенного сервера.",
+            Self::Policy => "Внешняя навигация отключена до проверки изоляции",
+        }
+    }
 }
 
 fn enqueue_address(
@@ -1381,6 +1401,7 @@ impl StartPage {
         }
 
         let selection = self.address_input.selection(&self.address);
+        let head = self.address_input.selection_head(&self.address);
         gpui::canvas(
             move |_, window, _| {
                 let style = window.text_style();
@@ -1394,17 +1415,18 @@ impl StartPage {
                     .shape_line(text.into(), font_size, &[run], None)
             },
             move |bounds, line, window, cx| {
-                let caret = line.x_for_index(selection.end);
+                let caret = line.x_for_index(head);
                 let scroll = (caret + px(2.) - bounds.size.width).max(px(0.));
                 let origin = bounds.origin - gpui::point(scroll, px(0.));
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     let x = origin.x + caret;
                     if !selection.is_empty() {
                         let start = origin.x + line.x_for_index(selection.start);
+                        let end = origin.x + line.x_for_index(selection.end);
                         window.paint_quad(gpui::fill(
                             Bounds::new(
-                                gpui::point(start.min(x), bounds.top()),
-                                size((x - start).abs(), bounds.size.height),
+                                gpui::point(start.min(end), bounds.top()),
+                                size((end - start).abs(), bounds.size.height),
                             ),
                             rgb(colors.active),
                         ));
@@ -1472,6 +1494,10 @@ impl StartPage {
             ("right", false) => Some(EditKey::Right),
             ("home", false) => Some(EditKey::Home),
             ("end", false) => Some(EditKey::End),
+            ("left", true) => Some(EditKey::SelectLeft),
+            ("right", true) => Some(EditKey::SelectRight),
+            ("home", true) => Some(EditKey::SelectHome),
+            ("end", true) => Some(EditKey::SelectEnd),
             ("backspace", false) => Some(EditKey::Backspace),
             ("delete", false) => Some(EditKey::Delete),
             _ => None,
@@ -1531,7 +1557,6 @@ impl StartPage {
     }
 
     fn submit_address(&mut self, cx: &mut Context<Self>) {
-        const INVALID_ADDRESS_STATUS: &str = "Проверьте адрес и повторите попытку";
         if self.closed {
             self.status = "Сначала восстановите закрытую вкладку".into();
             cx.notify();
@@ -1539,26 +1564,18 @@ impl StartPage {
         }
         match omnibox::parse(self.address_value()) {
             Ok(Intent::Navigate(url)) => {
-                let same_origin = self
-                    .local_origin
-                    .as_ref()
-                    .is_some_and(|current| allows_local_navigation(current, &url));
-                if same_origin {
-                    // Only the engine's URL event confirms a new page address.
-                    match enqueue_address(self.input.as_ref(), &url, &mut self.address_input) {
-                        Ok(()) => self.status.clear(),
-                        Err(AddressQueueError::Invalid) => {
-                            self.status = INVALID_ADDRESS_STATUS.into();
-                        }
-                        Err(AddressQueueError::Busy) => {
-                            self.status = "Браузер занят. Попробуйте ещё раз.".into();
-                        }
-                        Err(AddressQueueError::Disconnected) => {
-                            self.status = "Нет связи с Servo".into();
-                        }
-                    }
-                } else {
-                    self.status = "Внешняя навигация отключена до проверки изоляции".into();
+                let live = self.registry.for_tab(self.tab).map(|binding| StreamRoute {
+                    binding,
+                    epoch: self.registry.engine_epoch(),
+                });
+                match self.local_address.submit(
+                    live,
+                    self.input.as_ref(),
+                    &url,
+                    &mut self.address_input,
+                ) {
+                    Ok(()) => self.status.clear(),
+                    Err(error) => self.status = error.status().into(),
                 }
             }
             Ok(Intent::Search(_)) => {
@@ -1845,7 +1862,7 @@ impl StartPage {
             address_input: Editor::default(),
             history: HistoryAvailability::default(),
             page_scroll_route: None,
-            local_origin: None,
+            local_address: stock_address::LocalAddress::default(),
             page_title: String::new(),
             title_changed: true,
             viewport: Viewport::from_preference(std::env::var("AETHER_VIEWPORT").ok().as_deref()),
@@ -1898,6 +1915,7 @@ impl StartPage {
             return;
         };
         let report_history = engine_host.report_history;
+        self.local_address = stock_address::LocalAddress::connected(route);
         let page_scroll_keys = engine_host.requests_page_scroll_keys();
         self.history = HistoryAvailability::Unknown;
         self.page_scroll_route = None;
@@ -1924,16 +1942,12 @@ impl StartPage {
                         match packet {
                             Packet::Event(s) => {
                                 if let Some(value) = s.strip_prefix("AETHER_URL=") {
-                                    if let Ok(url) = url::Url::parse(value) {
-                                        confirm_address(
-                                            &mut this.address,
-                                            &mut this.address_input,
-                                            &url,
-                                        );
-                                        if this.local_origin.is_none() {
-                                            this.local_origin = Some(url);
-                                        }
-                                    }
+                                    this.local_address.report(
+                                        route,
+                                        value,
+                                        &mut this.address,
+                                        &mut this.address_input,
+                                    );
                                 } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
                                     this.page_title = title.to_owned();
                                     this.title_changed = true;
@@ -1995,7 +2009,7 @@ impl StartPage {
                     this.history = HistoryAvailability::Unknown;
                     this.page_scroll_route = None;
                     this.restart_ready = false;
-                    this.local_origin = None;
+                    this.local_address = stock_address::LocalAddress::default();
                     this.address.clear();
                     this.page_title.clear();
                     this.title_changed = true;
