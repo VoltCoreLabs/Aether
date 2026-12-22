@@ -172,6 +172,9 @@ async def qualify(tmp, image_id):
                 if (docker(env, "inspect", "--format={{.State.ExitCode}}", cid) != b"0"
                         or result.splitlines().count(GUEST_OK) != 1):
                     raise RuntimeError("missing successful guest evidence")
+                counts = [n for line in result.splitlines() if (n := re.fullmatch(rb"guest: ancillary_cancelled=([0-9]{1,10})", line))]
+                if len(counts) != 1 or int(counts[0][1]) > 0xFFFFFFFF:
+                    raise RuntimeError("missing bounded cancellation counter")
                 await asyncio.wait_for(fixture.page_ok.wait(), timeout=3)
                 relay.close()
                 origin.close()
@@ -179,6 +182,7 @@ async def qualify(tmp, image_id):
                     await asyncio.wait_for(asyncio.gather(*fixture.active), timeout=3)
                 if fixture.failed or (fixture.connects, fixture.sni, fixture.gets) != (1, 1, 1):
                     raise RuntimeError("synthetic transfer not proven")
+                print(f"synthetic: ancillary_cancelled={int(counts[0][1])}")
             finally:
                 if cid is not None and docker(env, "rm", "-f", cid) != cid.encode():
                     raise RuntimeError("owned container removal unconfirmed")

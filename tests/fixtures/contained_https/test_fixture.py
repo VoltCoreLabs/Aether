@@ -1,5 +1,8 @@
 """Controller component checks; not a Servo, namespace or public-network result."""
 import asyncio
+import os
+import subprocess
+import sys
 from pathlib import Path
 import ssl
 import tempfile
@@ -23,6 +26,26 @@ class FixedRequest(unittest.TestCase):
         ):
             with self.subTest(first=first, host=host, header=header), self.assertRaises(ValueError):
                 check_http(f"{first}\r\nHost: {host}\r\n{header}\r\n".encode())
+
+
+@unittest.skipUnless(sys.platform == "linux", "only Linux exposes the guest descriptor table")
+class Inheritance(unittest.TestCase):
+    def test_check_is_before_loop_and_rejects_an_owned_inherited_fd(self):
+        cwd = Path(__file__).parent
+        check = "from inner import check_inherited_fds; check_inherited_fds()"
+        self.assertEqual(subprocess.run([sys.executable, "-B", "-c", check], cwd=cwd,
+                                        close_fds=True, capture_output=True).returncode, 0)
+        read, write = os.pipe()
+        try:
+            self.assertNotEqual(subprocess.run([sys.executable, "-B", "-c", check], cwd=cwd,
+                                               pass_fds=(read,), capture_output=True).returncode, 0)
+        finally:
+            os.close(read)
+            os.close(write)
+        loop = ("import asyncio\nfrom inner import check_inherited_fds\n"
+                "async def runtime():\n    check_inherited_fds()\nasyncio.run(runtime())")
+        self.assertNotEqual(subprocess.run([sys.executable, "-B", "-c", loop], cwd=cwd,
+                                           close_fds=True, capture_output=True).returncode, 0)
 
 
 class Transfer(unittest.IsolatedAsyncioTestCase):

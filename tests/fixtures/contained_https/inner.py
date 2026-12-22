@@ -4,6 +4,7 @@ import contextlib
 import errno
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 
@@ -13,7 +14,21 @@ PORT = 18443
 MAX_BYTES = 192 * 1024
 
 
+def check_inherited_fds():
+    # Run before asyncio creates epoll and its own wakeup socketpair. The FD used
+    # by listdir itself is already closed; readlink avoids printing any target.
+    for fd in os.listdir("/proc/self/fd"):
+        if int(fd) <= 2:
+            continue
+        try:
+            os.readlink(f"/proc/self/fd/{fd}")
+        except FileNotFoundError:
+            continue
+        raise RuntimeError("unexpected inherited descriptor")
+
+
 def check_guest():
+    check_inherited_fds()
     if os.getuid() == 0 or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise RuntimeError("guest identity or namespace")
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
@@ -23,9 +38,6 @@ def check_guest():
         raise RuntimeError("guest capabilities")
     if set(os.environ) - {"HOME", "PATH", "LC_CTYPE"} or os.environ["HOME"] != "/tmp/owned-home":
         raise RuntimeError("unexpected guest environment")
-    for fd in os.listdir("/proc/self/fd"):
-        if int(fd) > 2 and os.path.exists(f"/proc/self/fd/{fd}"):
-            raise RuntimeError("unexpected inherited descriptor")
     if any(Path(p).exists() for p in ("/var/run/docker.sock", "/home/runner", "/github", "/workspace")):
         raise RuntimeError("unexpected host mount")
     # UDP connect is route selection only: never send(2) or write even one byte.
@@ -52,11 +64,6 @@ async def copy_limited(reader, writer):
 
 
 async def main():
-    try:
-        check_guest()
-    except (OSError, RuntimeError, KeyError):
-        print("guest failure: isolation", flush=True)
-        raise
     Path(os.environ["HOME"]).mkdir(mode=0o700)
     runtime = Path("/tmp/owned-xdg")
     runtime.mkdir(mode=0o700)
@@ -106,11 +113,15 @@ async def main():
             async with asyncio.timeout(24):
                 total = 0
                 markers = 0
+                ancillary = []
                 while line := await process.stdout.readline():
                     total += len(line)
                     if total > 4096:
                         raise RuntimeError("unbounded guest output")
-                    markers += line.rstrip(b"\r\n") == OK
+                    line = line.rstrip(b"\r\n")
+                    markers += line == OK
+                    if match := re.fullmatch(rb"Servo HTTPS: ancillary cancelled=([0-9]{1,10})", line):
+                        ancillary.append(int(match[1]))
                 rc = await process.wait()
                 server.close()
                 if handlers:
@@ -120,16 +131,22 @@ async def main():
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
-        if rc != 0 or markers != 1:
+        if rc != 0 or markers != 1 or len(ancillary) != 1 or ancillary[0] > 0xFFFFFFFF:
             print("guest failure: native", flush=True)
             raise RuntimeError("native fixture failed")
         if admitted != 1 or failures:
             print("guest failure: receipt", flush=True)
             raise RuntimeError("single-channel check failed")
+    print(f"guest: ancillary_cancelled={ancillary[0]}")
     print("guest: uid_nonroot caps_zero nnp lo_only no_direct_route single_fixture_socket title_pixels")
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 1:
         raise SystemExit(2)
+    try:
+        check_guest()
+    except (OSError, RuntimeError, KeyError):
+        print("guest failure: isolation", flush=True)
+        raise SystemExit(1) from None
     asyncio.run(main())
