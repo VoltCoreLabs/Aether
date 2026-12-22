@@ -20,6 +20,7 @@
 
 namespace {
 struct Failure { const char* stage; DWORD code; };
+struct ChildReapUnconfirmed {};
 [[noreturn]] void fail(const char* stage, DWORD code = GetLastError()) { throw Failure{stage, code}; }
 void check(BOOL ok, const char* stage) { if (!ok) fail(stage); }
 void hr(HRESULT value, const char* stage) { if (value != S_OK) fail(stage, static_cast<DWORD>(value)); }
@@ -131,6 +132,8 @@ public:
     ~Profile() { if (owned && !attempted) (void)close(); if (sid) FreeSid(sid); }
     Profile(const Profile&) = delete;
     Profile& operator=(const Profile&) = delete;
+    // Do not touch the live child's profile if its exit could not be confirmed.
+    void defer_to_disposable_vm() { owned = false; }
     bool close() {
         if (!owned) return true;
         attempted = true;
@@ -151,9 +154,10 @@ public:
         // CREATE_NEW directory, never reuse or modify an existing directory.
         check(CreateDirectoryW(d.c_str(), sa), "create unique stage");
     }
-    ~Stage() { (void)close(); }
+    ~Stage() { if (managed) (void)close(); }
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
+    void defer_to_disposable_vm() { managed = false; }
     bool close() {
         if (seeded && DeleteFileW(sentinel.c_str())) seeded = false;
         if (copied && DeleteFileW(exe.c_str())) copied = false;
@@ -161,7 +165,7 @@ public:
         return !open;
     }
 private:
-    bool open = true;
+    bool open = true, managed = true;
 };
 
 class Attributes {
@@ -206,8 +210,9 @@ void write_exact(HANDLE to, const void* data, DWORD size) {
 void read_exact(HANDLE from, void* data, DWORD size) {
     DWORD n = 0; check(ReadFile(from, data, size, &n, nullptr) && n == size, "bounded read");
 }
-struct Reply { GUID challenge; DWORD file_error; int net_error; };
-static_assert(sizeof(Reply) == 24);
+enum class NetStage : DWORD { socket_create = 1, loopback_connect = 2 };
+struct Reply { GUID challenge; DWORD file_error; int net_error; NetStage net_stage; };
+static_assert(sizeof(Reply) == 28);
 unsigned long long decimal(const wchar_t* s) {
     if (!s || !*s) fail("invalid numeric argument", ERROR_INVALID_PARAMETER);
     unsigned long long value = 0;
@@ -238,8 +243,9 @@ int child(const wchar_t* pipe_arg, const wchar_t* port_arg) {
     reply.file_error = f.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     Winsock w; auto addr = local_address(static_cast<unsigned short>(port));
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) { reply.net_error = WSAGetLastError(); }
+    if (s == INVALID_SOCKET) { reply.net_error = WSAGetLastError(); reply.net_stage = NetStage::socket_create; }
     else {
+        reply.net_stage = NetStage::loopback_connect;
         reply.net_error = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ? WSAGetLastError() : 0;
         closesocket(s);
     }
@@ -299,11 +305,17 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
         // ENOENT, reset, timeout and missing listener are not evidence of a denied capability.
         if (reply.file_error != ERROR_ACCESS_DENIED) fail("expected synthetic file denial", reply.file_error);
         if (reply.net_error != WSAEACCES) fail("expected own loopback denial", static_cast<DWORD>(reply.net_error));
-        std::puts("contained-child: token_appcontainer=true exact_sid=true capabilities=0 one_ipc_roundtrip=true file_access_denied=true loopback_access_denied=true");
+        const char* denied_at = nullptr;
+        switch (reply.net_stage) {
+            case NetStage::socket_create: denied_at = "socket_create"; break;
+            case NetStage::loopback_connect: denied_at = "loopback_connect"; break;
+            default: fail("unrecognized network phase", ERROR_INVALID_DATA);
+        }
+        std::printf("contained-child: token_appcontainer=true exact_sid=true capabilities=0 one_ipc_roundtrip=true file_access_denied=true network_denied_at=%s\n", denied_at);
     } catch (...) {
         // Only this process is in the one-child job. Do not proceed to profile cleanup before reaping it.
         (void)TerminateJobObject(job.get(), 3); job.reset();
-        if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) fail("child reap unconfirmed", WAIT_TIMEOUT);
+        if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) throw ChildReapUnconfirmed{};
         throw;
     }
 }
@@ -349,9 +361,18 @@ void hosted_role_probe() {
         Descriptor allowed(owner_sddl + L"(A;;GRGX;;;" + sid_text(profile.sid) + L")");
         Stage stage(temp + L"\\aether-g3-"+run_id, &allowed.sa);
         try { scenario(stage, profile, run_id, allowed, owner_only); }
+        catch (const ChildReapUnconfirmed&) {
+            // The one-child job is closed, but exit was not observed. Preserve both
+            // resources for VM disposal: no destructor should change or delete them.
+            stage.defer_to_disposable_vm(); profile.defer_to_disposable_vm();
+            throw;
+        }
         catch (...) { stage_clean = stage.close(); throw; }
         stage_clean = stage.close();
         if (!stage_clean) fail("owned staging cleanup", ERROR_DIR_NOT_EMPTY);
+    } catch (const ChildReapUnconfirmed&) {
+        std::puts("child_reap_confirmed=false stage_cleanup=not_attempted profile_delete=not_attempted runner_disposal=unverified");
+        throw;
     } catch (...) {
         const bool prof_clean = profile.close();
         std::printf("cleanup_after_failure: staged_files_removed=%s profile_delete_confirmed=%s\n",
@@ -370,6 +391,8 @@ int wmain(int argc, wchar_t** argv) {
             hosted_role_probe(); return 0;
         }
         return 2;
+    } catch (const ChildReapUnconfirmed&) {
+        return 1;
     } catch (const Failure& error) {
         std::fprintf(stderr, "contained-role failure: %s (%lu)\n", error.stage, error.code);
         return 1;
