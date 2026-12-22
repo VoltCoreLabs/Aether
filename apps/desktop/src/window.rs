@@ -104,6 +104,7 @@ struct StartPage {
     sidebar_resize_focus: FocusHandle,
     sidebar_toggle_focus: FocusHandle,
     sidebar_tab_focus: FocusHandle,
+    sidebar_close_focus: FocusHandle,
     sidebar_restore_splitter: bool,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
@@ -933,6 +934,8 @@ impl StartPage {
                 && !presentation.is_some_and(|(_, mode)| mode.can_toggle()))
             || (self.sidebar_tab_focus.is_focused(window)
                 && (presentation.is_none() || !self.sidebar_interactive()))
+            || (self.sidebar_close_focus.is_focused(window)
+                && (self.sidebar_layout(window).is_none() || self.sidebar_close_route().is_none()))
     }
 
     fn can_toggle_sidebar_rail(&self, window: &Window) -> bool {
@@ -954,7 +957,7 @@ impl StartPage {
         }
         if collapsing {
             self.sidebar_restore_splitter = self.sidebar_resize_focus.is_focused(window);
-            if self.sidebar_restore_splitter {
+            if self.sidebar_restore_splitter || self.sidebar_close_focus.is_focused(window) {
                 window.focus(&self.sidebar_toggle_focus, cx);
             }
         } else {
@@ -1188,7 +1191,6 @@ impl StartPage {
         colors: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab);
         let interactive = self.sidebar_interactive();
         let rail = presentation.is_rail();
         let toggle =
@@ -1220,63 +1222,7 @@ impl StartPage {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("stock-tabs-preview")
-                    .role(gpui::Role::TabList)
-                    .aria_orientation(gpui::Orientation::Vertical)
-                    .aria_label("Вертикальные вкладки")
-                    .flex()
-                    .flex_col()
-                    .when_some(active, |panel, tab| {
-                        let title = sidebar::confirmed_tab_title(&self.page_title);
-                        let mark = rail.then(|| sidebar::rail_tab_mark(&title));
-                        panel.child(
-                            sidebar::tab_row(
-                                "stock-preview-tab",
-                                title.into(),
-                                TabRowStyle {
-                                    selected: true,
-                                    interactive,
-                                    show_title: !rail,
-                                    height: sidebar::STANDARD_ROW_HEIGHT,
-                                    icon: None,
-                                },
-                                colors,
-                            )
-                            .when_some(mark, |row, mark| {
-                                row.justify_center()
-                                    .child(div().min_w_0().truncate().child(mark))
-                            })
-                            .when(interactive, |row| {
-                                // GPUI routes Enter and Space on a focused
-                                // clickable row through this same listener.
-                                row.track_focus(&self.sidebar_tab_focus)
-                                    .on_click(cx.listener(move |page, _, window, cx| {
-                                        if page.sidebar_presentation(window).is_some()
-                                            && sidebar::single_preview_tab(
-                                                &page.browser,
-                                                page.window_id,
-                                                page.tab,
-                                            ) == Some(tab)
-                                            && !page.command_palette.is_open()
-                                            && page.content_surface() == ContentSurface::Live
-                                        {
-                                            window.focus(&page.focus, cx);
-                                        }
-                                    }))
-                            }),
-                        )
-                    })
-                    .when(active.is_none() && !rail, |panel| {
-                        panel.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(colors.secondary))
-                                .child("Нет открытых вкладок"),
-                        )
-                    }),
-            )
+            .child(self.sidebar_tabs(rail, colors, cx))
             .when_some(
                 match presentation {
                     SidebarPresentation::Expanded(widths) if interactive => Some(widths),
@@ -1284,6 +1230,104 @@ impl StartPage {
                 },
                 |panel, widths| panel.child(self.sidebar_splitter(side, widths, colors, cx)),
             )
+    }
+
+    fn sidebar_close_route(&self) -> Option<StreamRoute> {
+        // Closing metadata and hiding the retained view do not require a painted frame.
+        if self.command_palette.is_open() || self.input.is_none() {
+            return None;
+        }
+        let tab = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab)?;
+        Some(StreamRoute {
+            binding: self.registry.for_tab(tab)?,
+            epoch: self.registry.engine_epoch(),
+        })
+    }
+
+    fn can_close_sidebar_tab(
+        &self,
+        opening: &FocusHandle,
+        route: StreamRoute,
+        window: &Window,
+    ) -> bool {
+        opening == &self.sidebar_close_focus
+            && self.sidebar_layout(window).is_some()
+            && !self.sidebar_grab.blocks_pointer()
+            && self.sidebar_close_route() == Some(route)
+    }
+
+    fn sidebar_tabs(&self, rail: bool, colors: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        // Keep the action beside the tab list, not nested in an activatable tab.
+        let group = div().flex().w_full().items_center();
+        let list = div()
+            .id("stock-tabs-preview")
+            .role(gpui::Role::TabList)
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_label("Вертикальные вкладки")
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col();
+        let Some(tab) = sidebar::single_preview_tab(&self.browser, self.window_id, self.tab) else {
+            return group.child(list.when(!rail, |list| {
+                list.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(colors.secondary))
+                        .child("Нет открытых вкладок"),
+                )
+            }));
+        };
+        let title = sidebar::confirmed_tab_title(&self.page_title);
+        let mark = rail.then(|| sidebar::rail_tab_mark(&title));
+        let interactive = self.sidebar_interactive();
+        let row = sidebar::tab_row(
+            "stock-preview-tab",
+            title.clone().into(),
+            TabRowStyle {
+                selected: true,
+                interactive,
+                show_title: !rail,
+                height: sidebar::STANDARD_ROW_HEIGHT,
+                icon: None,
+            },
+            colors,
+        )
+        .when_some(mark, |row, mark| {
+            row.justify_center()
+                .child(div().min_w_0().truncate().child(mark))
+        })
+        .when(interactive, |row| {
+            row.track_focus(&self.sidebar_tab_focus)
+                .on_click(cx.listener(move |page, _, window, cx| {
+                    if page.sidebar_presentation(window).is_some()
+                        && sidebar::single_preview_tab(&page.browser, page.window_id, page.tab)
+                            == Some(tab)
+                        && page.sidebar_interactive()
+                    {
+                        window.focus(&page.focus, cx);
+                    }
+                }))
+        });
+        let Some(route) = self.sidebar_close_route().filter(|_| !rail) else {
+            return group.child(list.child(row));
+        };
+        let opening = self.sidebar_close_focus.clone();
+        let close = sidebar::close_button(&opening, &title, colors).on_click(cx.listener(
+            move |page, _, window, cx| {
+                if page.can_close_sidebar_tab(&opening, route, window) {
+                    page.close_tab(cx);
+                    if page.closed {
+                        window.focus(&page.address_focus, cx);
+                    }
+                }
+            },
+        ));
+        group
+            .rounded(px(12.))
+            .bg(rgb(colors.active))
+            .child(list.child(row))
+            .child(close)
     }
 
     fn address_value(&self) -> &str {
@@ -1541,6 +1585,9 @@ impl StartPage {
             retained_tab::restore_retained_tab(&mut self.browser, self.window_id, self.tab, show);
         if result.is_ok() {
             self.closed = false;
+            // A retained AE01 view and TabId survive restore. Its old button
+            // and any mouse-down remembered for its element must not.
+            self.sidebar_close_focus = cx.focus_handle().tab_stop(true);
             self.restore_offer = None;
             self.title_changed = true;
         }
@@ -1684,6 +1731,7 @@ impl StartPage {
         };
 
         // This is a new local start page, not a replay into the new process.
+        self.sidebar_close_focus = cx.focus_handle().tab_stop(true);
         self.address_input.cancel();
         self.requested_zoom = 100;
         self.page_zoom = 100;
@@ -1783,6 +1831,7 @@ impl StartPage {
             sidebar_resize_focus: cx.focus_handle().tab_stop(true),
             sidebar_toggle_focus: cx.focus_handle().tab_stop(true),
             sidebar_tab_focus: cx.focus_handle().tab_stop(true),
+            sidebar_close_focus: cx.focus_handle().tab_stop(true),
             sidebar_restore_splitter: false,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
@@ -1965,7 +2014,7 @@ impl StartPage {
 
 /// AE01 carries a single WebView per child stream. The desktop, not the
 /// incoming packet, owns the route. A retained hidden tab keeps its binding.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StreamRoute {
     binding: Binding,
     epoch: EngineEpoch,

@@ -371,7 +371,7 @@ pub fn confirmed_tab_title(title: &str) -> String {
 }
 
 #[cfg(feature = "native-ui")]
-pub use native::{TabRowStyle, column, rail_tab_mark, rail_toggle, tab_row};
+pub use native::{TabRowStyle, close_button, column, rail_tab_mark, rail_toggle, tab_row};
 
 #[cfg(feature = "native-ui")]
 mod native {
@@ -459,6 +459,39 @@ mod native {
                     } else {
                         colors.secondary
                     })),
+            )
+    }
+
+    /// One independently focusable action for this specific opening.
+    pub fn close_button(focus: &gpui::FocusHandle, title: &str, colors: Palette) -> Stateful<Div> {
+        let label = SharedString::from(format!("Закрыть вкладку «{title}»"));
+        div()
+            .id(focus)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .when(cfg!(any(windows, target_os = "linux")), |button| {
+                button.aria_keyshortcuts("Control+W")
+            })
+            .track_focus(focus)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(30.))
+            .mr(px(2.))
+            .rounded(px(10.))
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(colors.hover)))
+            .active(|style| style.bg(rgb(colors.border)))
+            .focus_visible(|style| style.border_color(rgb(colors.accent)))
+            .tooltip(move |_, cx| cx.new(|_| TitleHint(label.clone(), colors)).into())
+            .child(
+                svg()
+                    .data(include_bytes!("../../../assets/icons/x.svg").as_slice())
+                    .size(px(16.))
+                    .text_color(rgb(colors.text)),
             )
     }
 
