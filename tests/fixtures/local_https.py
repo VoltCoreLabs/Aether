@@ -64,9 +64,12 @@ def _openssl(*args: str) -> None:
         raise RuntimeError(f"OpenSSL could not create the local test chain: {result.stderr}")
 
 
-def _certificate_chain(directory: Path) -> tuple[Path, Path, Path]:
+def _certificate_chain(directory: Path, *, contained_servo: bool = False) -> tuple[Path, Path, Path]:
     config = directory / "cert.cnf"
-    config.write_text(_CERT_CONFIG, encoding="ascii")
+    config_text = _CERT_CONFIG
+    if contained_servo:
+        config_text = config_text.replace("IP:127.0.0.1", "DNS:aether-fixture.invalid")
+    config.write_text(config_text, encoding="ascii")
     ca_pem, ca_key = directory / "ca.pem", directory / "ca.key"
     leaf_pem, leaf_key, leaf_req = (
         directory / "leaf.pem",
