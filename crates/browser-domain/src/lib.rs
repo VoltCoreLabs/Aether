@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod network_destination;
 pub mod profile_catalog;
 use profile_storage_id::ProfileStorageId;
 mod sidebar_tabs;
