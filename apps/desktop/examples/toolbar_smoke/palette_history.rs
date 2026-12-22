@@ -272,6 +272,7 @@ struct Probe {
     unknown_wait_logged: Option<UnknownCheckpoint>,
     unknown_capture_started: bool,
     known_back_checkpoint_started: bool,
+    known_back_waited_for_load: bool,
     capture: Option<WindowCapture>,
 }
 
@@ -359,6 +360,167 @@ mod known_back_prerequisite_tests {
                 expected.map_or(failures.len(), |index| index + 1)
             );
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KnownBackCaptureProgress {
+    Ready,
+    AwaitIdle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KnownBackCaptureFault {
+    StaleRoute,
+    EngineStatus,
+    Prerequisite(KnownBackEnterFailure),
+}
+
+struct KnownBackCaptureState {
+    route_current: bool,
+    live_surface: bool,
+    loading: bool,
+    exact_page: bool,
+    exact_history: bool,
+    status_clear: bool,
+    checkpoint_started: bool,
+}
+
+impl KnownBackCaptureState {
+    fn progress(&self) -> Result<KnownBackCaptureProgress, KnownBackCaptureFault> {
+        use KnownBackCaptureFault::{EngineStatus, Prerequisite, StaleRoute};
+        use KnownBackCaptureProgress::{AwaitIdle, Ready};
+        use KnownBackEnterFailure::{HistoryChanged, Loading, LocalPageChanged};
+
+        if !self.route_current {
+            return Err(StaleRoute);
+        }
+        // AE01 also clears loading when it reports an error. A nonempty
+        // engine status cannot be the idle observation that releases capture.
+        if !self.status_clear {
+            return Err(EngineStatus);
+        }
+        let current = known_back_content_prerequisite(
+            self.live_surface,
+            || !self.loading,
+            || self.exact_page,
+            || self.exact_history,
+        );
+        match current {
+            Ok(()) => Ok(Ready),
+            Err(Loading) if !self.checkpoint_started => {
+                // Loading short-circuited these in the strict gate. Waiting
+                // is allowed only on exactly the same committed subject.
+                require_known_back(self.exact_page, LocalPageChanged).map_err(Prerequisite)?;
+                require_known_back(self.exact_history, HistoryChanged).map_err(Prerequisite)?;
+                Ok(AwaitIdle)
+            }
+            Err(reason) => Err(Prerequisite(reason)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod known_back_capture_tests {
+    use super::{
+        KnownBackCaptureFault, KnownBackCaptureProgress, KnownBackCaptureState,
+        KnownBackEnterFailure, known_back_palette_prerequisite,
+    };
+    use KnownBackCaptureFault::{EngineStatus, Prerequisite, StaleRoute};
+    use KnownBackCaptureProgress::{AwaitIdle, Ready};
+    use KnownBackEnterFailure::{
+        HistoryChanged, Loading, LocalPageChanged, PaletteClosed, SearchFocusLost, SurfaceNotLive,
+    };
+
+    const LOADING_ABOUT: KnownBackCaptureState = KnownBackCaptureState {
+        route_current: true,
+        live_surface: true,
+        loading: true,
+        exact_page: true,
+        exact_history: true,
+        status_clear: true,
+        checkpoint_started: false,
+    };
+
+    #[test]
+    fn only_a_settled_same_page_can_proceed_to_the_first_checkpoint() {
+        let mut state = LOADING_ABOUT;
+        for _ in 0..3 {
+            assert_eq!(state.progress(), Ok(AwaitIdle));
+        }
+        state.loading = false;
+        assert_eq!(state.progress(), Ok(Ready));
+    }
+
+    #[test]
+    fn new_binding_closed_palette_lost_focus_eof_and_changed_page_or_history_cannot_wait() {
+        for (mut state, reason) in [
+            (
+                KnownBackCaptureState {
+                    route_current: false,
+                    ..LOADING_ABOUT
+                },
+                StaleRoute,
+            ),
+            (
+                KnownBackCaptureState {
+                    live_surface: false,
+                    ..LOADING_ABOUT
+                },
+                Prerequisite(SurfaceNotLive),
+            ),
+            (
+                KnownBackCaptureState {
+                    exact_page: false,
+                    ..LOADING_ABOUT
+                },
+                Prerequisite(LocalPageChanged),
+            ),
+            (
+                KnownBackCaptureState {
+                    exact_history: false,
+                    ..LOADING_ABOUT
+                },
+                Prerequisite(HistoryChanged),
+            ),
+        ] {
+            assert_eq!(state.progress(), Err(reason));
+            state.loading = false;
+            assert_eq!(state.progress(), Err(reason));
+        }
+        for (open, focused, error) in [(false, true, PaletteClosed), (true, false, SearchFocusLost)]
+        {
+            let result = known_back_palette_prerequisite(open, || focused)
+                .map_err(Prerequisite)
+                .and_then(|()| LOADING_ABOUT.progress());
+            assert_eq!(result, Err(Prerequisite(error)));
+        }
+    }
+
+    #[test]
+    fn same_tick_engine_error_clearing_loading_does_not_authorize_capture() {
+        assert_eq!(LOADING_ABOUT.progress(), Ok(AwaitIdle));
+        for (loading, checkpoint_started) in [(true, false), (false, false), (false, true)] {
+            let state = KnownBackCaptureState {
+                loading,
+                status_clear: false,
+                checkpoint_started,
+                ..LOADING_ABOUT
+            };
+            assert_eq!(state.progress(), Err(EngineStatus));
+        }
+    }
+
+    #[test]
+    fn loading_after_the_first_checkpoint_attempt_is_not_retried() {
+        let mut state = KnownBackCaptureState {
+            loading: false,
+            checkpoint_started: true,
+            ..LOADING_ABOUT
+        };
+        assert_eq!(state.progress(), Ok(Ready));
+        state.loading = true;
+        assert_eq!(state.progress(), Err(Prerequisite(Loading)));
     }
 }
 
@@ -584,7 +746,7 @@ impl Probe {
                 let first_known_back = !self.known_back_checkpoint_started
                     && matches!(attempt, Attempt::Reported(Direction::Back))
                     && self.capture.is_some();
-                if first_known_back {
+                if first_known_back && !self.known_back_waited_for_load {
                     // Keep the focus/live assertions below as the next distinct checkpoint.
                     KnownBackMark::EnterStageReached.emit();
                 }
@@ -625,13 +787,32 @@ impl Probe {
                             self.mode.history(false, true),
                         ),
                     };
-                    let page_ready = if classify {
-                        report_known_back_prerequisite(known_back_content_prerequisite(
-                            page.content_surface() == ContentSurface::Live,
-                            || !page.loading,
-                            || page.address == address.as_str(),
-                            || page.history == history,
-                        ))
+                    let page_ready = if phase == Phase::KnownBack {
+                        let same_route = self
+                            .route
+                            .is_some_and(|route| route.current(&page.registry, page.tab));
+                        let state = KnownBackCaptureState {
+                            route_current: same_route,
+                            live_surface: page.content_surface() == ContentSurface::Live,
+                            loading: page.loading,
+                            exact_page: page.address == address.as_str(),
+                            exact_history: page.history == history,
+                            status_clear: page.status.is_empty(),
+                            checkpoint_started: self.known_back_checkpoint_started,
+                        };
+                        match state.progress() {
+                            Ok(KnownBackCaptureProgress::Ready) => true,
+                            Ok(KnownBackCaptureProgress::AwaitIdle) => {
+                                // Revalidate in the existing loop without advancing
+                                // this stage, starting capture, or sending Enter.
+                                self.known_back_waited_for_load = true;
+                                return false;
+                            }
+                            Err(KnownBackCaptureFault::Prerequisite(reason)) if classify => {
+                                report_known_back_prerequisite(Err(reason))
+                            }
+                            Err(_) => false,
+                        }
                     } else {
                         live(page, address, history)
                     };
@@ -775,6 +956,7 @@ async fn check(
         unknown_wait_logged: None,
         unknown_capture_started: false,
         known_back_checkpoint_started: false,
+        known_back_waited_for_load: false,
         capture,
     };
     while Instant::now() < deadline {
