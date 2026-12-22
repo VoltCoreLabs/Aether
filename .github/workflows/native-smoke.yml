@@ -782,6 +782,20 @@ jobs:
             sha256sum "$probe"
             xvfb-run -a python3 -B ../../scripts/dev/servo-loopback-https.py --binary "$probe"
           fi
+      - name: Verify actual Servo history traversal identity on owned local documents
+        working-directory: apps/engine-host
+        timeout-minutes: 8
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="$PWD/target/debug:$PATH"
+            MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+              run --locked -p engine-servo --features servo/no-wgl --example history_traversal_receipt
+          else
+            xvfb-run -a cargo run --locked -p engine-servo --example history_traversal_receipt
+          fi
       - name: Verify the default AE01 host and opt-in AE02 host
         working-directory: apps/engine-host
         env:
