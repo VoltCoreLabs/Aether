@@ -11,6 +11,8 @@ mod retained_tab;
 mod split_preview;
 #[path = "stock_address.rs"]
 mod stock_address;
+#[path = "tab_context.rs"]
+mod tab_context;
 #[path = "toolbar.rs"]
 mod toolbar;
 #[path = "viewport.rs"]
@@ -107,6 +109,7 @@ struct StartPage {
     sidebar_toggle_focus: FocusHandle,
     sidebar_tab_focus: FocusHandle,
     sidebar_close_focus: FocusHandle,
+    tab_context: tab_context::TabContext,
     sidebar_restore_splitter: bool,
     appearance: appearance::ToolbarAppearance,
     command_palette: command_palette::CommandPalette,
@@ -390,6 +393,7 @@ impl Render for StartPage {
         let viewport = self
             .viewport
             .for_window(window.is_fullscreen() || window.is_simple_fullscreen());
+        tab_context::reconcile(self, window, cx);
         let sidebar = self.sidebar_presentation(window);
         if self.sidebar_layout(window).is_none()
             || !self.sidebar_interactive()
@@ -426,18 +430,22 @@ impl Render for StartPage {
         let chrome = div()
             .id("browser")
             .relative()
-            .when(ae01_chrome, |root| {
+            .when(ae01_chrome && !self.tab_context.is_open(), |root| {
                 root.capture_key_down(cx.listener(command_palette::CommandPalette::capture_key))
             })
             .on_action(cx.listener(|this, _: &NextControl, window, cx| {
-                if this.command_palette.is_open() {
+                if this.tab_context.is_open() {
+                    tab_context::traverse(this, false, window, cx);
+                } else if this.command_palette.is_open() {
                     this.command_palette.keep_focus(window, cx);
                 } else {
                     window.focus_next(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &PreviousControl, window, cx| {
-                if this.command_palette.is_open() {
+                if this.tab_context.is_open() {
+                    tab_context::traverse(this, true, window, cx);
+                } else if this.command_palette.is_open() {
                     this.command_palette.keep_focus(window, cx);
                 } else {
                     window.focus_prev(cx);
@@ -772,26 +780,39 @@ impl Render for StartPage {
             render_page(chrome, cx)
         };
         chrome
-            .when(self.sidebar_preview.is_some(), |root| {
-                root.capture_key_down(cx.listener(Self::sidebar_rail_key_down))
-                    .capture_key_up(cx.listener(Self::sidebar_rail_key_up))
-                    .capture_any_mouse_down(cx.listener(Self::sidebar_new_press))
-                    .capture_any_mouse_up(cx.listener(Self::sidebar_release))
-                    .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::sidebar_release))
-                    .on_mouse_move(cx.listener(Self::sidebar_move))
-                    .when(self.sidebar_grab.is_resizing(), |root| {
-                        root.cursor(gpui::CursorStyle::ResizeColumn)
-                    })
-            })
-            .when(self.appearance.expanded, |root| {
-                root.capture_key_down(
-                    cx.listener(appearance::ToolbarAppearance::dismiss_outside_key),
-                )
-            })
+            .when(
+                self.sidebar_preview.is_some() && !self.tab_context.is_open(),
+                |root| {
+                    root.capture_key_down(cx.listener(Self::sidebar_rail_key_down))
+                        .capture_key_up(cx.listener(Self::sidebar_rail_key_up))
+                        .capture_any_mouse_down(cx.listener(Self::sidebar_new_press))
+                        .capture_any_mouse_up(cx.listener(Self::sidebar_release))
+                        .on_mouse_up_out(
+                            gpui::MouseButton::Left,
+                            cx.listener(Self::sidebar_release),
+                        )
+                        .on_mouse_move(cx.listener(Self::sidebar_move))
+                        .when(self.sidebar_grab.is_resizing(), |root| {
+                            root.cursor(gpui::CursorStyle::ResizeColumn)
+                        })
+                },
+            )
+            .when(
+                self.appearance.expanded && !self.tab_context.is_open(),
+                |root| {
+                    root.capture_key_down(
+                        cx.listener(appearance::ToolbarAppearance::dismiss_outside_key),
+                    )
+                },
+            )
             .when(self.command_palette.is_open(), |root| {
                 root.child(command_palette::CommandPalette::overlay(
                     self, colors, toolbar, window, cx,
                 ))
+            })
+            .when(self.tab_context.is_open(), |root| {
+                root.capture_key_down(cx.listener(tab_context::key))
+                    .child(tab_context::overlay(self, colors, window, cx))
             })
     }
 }
@@ -953,7 +974,7 @@ impl StartPage {
             || (self.sidebar_toggle_focus.is_focused(window)
                 && !presentation.is_some_and(|(_, mode)| mode.can_toggle()))
             || (self.sidebar_tab_focus.is_focused(window)
-                && (presentation.is_none() || !self.sidebar_interactive()))
+                && (presentation.is_none() || self.sidebar_close_route().is_none()))
             || (self.sidebar_close_focus.is_focused(window)
                 && (self.sidebar_layout(window).is_none() || self.sidebar_close_route().is_none()))
     }
@@ -1279,7 +1300,9 @@ impl StartPage {
     fn sidebar_tabs(&self, rail: bool, colors: Palette, cx: &mut Context<Self>) -> gpui::Div {
         // Keep the action beside the tab list, not nested in an activatable tab.
         let group = div().flex().w_full().items_center();
+        let row_bounds = self.tab_context.row.clone();
         let list = div()
+            .on_children_prepainted(move |children, _, _| row_bounds.set(children.first().copied()))
             .id("stock-tabs-preview")
             .role(gpui::Role::TabList)
             .aria_orientation(gpui::Orientation::Vertical)
@@ -1318,18 +1341,22 @@ impl StartPage {
                 .child(div().min_w_0().truncate().child(mark))
         })
         .when(interactive, |row| {
-            row.track_focus(&self.sidebar_tab_focus)
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    if page.sidebar_presentation(window).is_some()
-                        && sidebar::single_preview_tab(&page.browser, page.window_id, page.tab)
-                            == Some(tab)
-                        && page.sidebar_interactive()
-                    {
-                        window.focus(&page.focus, cx);
-                    }
-                }))
+            row.on_click(cx.listener(move |page, _, window, cx| {
+                if page.sidebar_presentation(window).is_some()
+                    && sidebar::single_preview_tab(&page.browser, page.window_id, page.tab)
+                        == Some(tab)
+                    && page.sidebar_interactive()
+                {
+                    window.focus(&page.focus, cx);
+                }
+            }))
         });
-        let Some(route) = self.sidebar_close_route().filter(|_| !rail) else {
+        let menu_route = self.sidebar_close_route();
+        let row = row.when_some(menu_route, |row, route| {
+            tab_context::trigger(row, self, route, cx)
+                .focus_visible(|style| style.border_color(rgb(colors.accent)))
+        });
+        let Some(route) = menu_route.filter(|_| !rail) else {
             return group.child(list.child(row));
         };
         let opening = self.sidebar_close_focus.clone();
@@ -1849,6 +1876,7 @@ impl StartPage {
             sidebar_toggle_focus: cx.focus_handle().tab_stop(true),
             sidebar_tab_focus: cx.focus_handle().tab_stop(true),
             sidebar_close_focus: cx.focus_handle().tab_stop(true),
+            tab_context: tab_context::TabContext::default(),
             sidebar_restore_splitter: false,
             appearance: appearance::ToolbarAppearance::new(cx),
             command_palette: command_palette::CommandPalette::new(cx),
