@@ -6,6 +6,10 @@ publish.workspace = true
 
 [dependencies]
 browser-domain = { version = "=0.1.0-dev", path = "../browser-domain" }
+browser-storage = { version = "=0.1.0-dev", path = "../browser-storage" }
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [lints]
 workspace = true

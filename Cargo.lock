@@ -640,6 +640,8 @@ name = "browser-platform"
 version = "0.1.0-dev"
 dependencies = [
  "browser-domain",
+ "browser-storage",
+ "tempfile",
 ]
 
 [[package]]

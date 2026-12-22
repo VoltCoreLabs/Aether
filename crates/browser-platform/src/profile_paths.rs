@@ -65,10 +65,20 @@ impl AppRoots {
         bindings: &ProfileBindings,
         profile: ProfileId,
     ) -> Result<ProfilePaths, ProfilePathError> {
+        self.verified_profile_root(state, bindings, profile)
+            .map(|(_, paths)| paths)
+    }
+
+    pub(super) fn verified_profile_root(
+        &self,
+        state: &BrowserState,
+        bindings: &ProfileBindings,
+        profile: ProfileId,
+    ) -> Result<(ProfileStorageId, ProfilePaths), ProfilePathError> {
         let id = bindings
             .storage_id_in(state, profile)
             .ok_or(ProfilePathError::UnboundProfile)?;
-        self.paths_for_storage(id)
+        Ok((id, self.paths_for_storage(id)?))
     }
 
     fn paths_for_storage(&self, id: ProfileStorageId) -> Result<ProfilePaths, ProfilePathError> {
