@@ -68,7 +68,7 @@ impl KeyboardProbe {
         if self.disconnect_after_frame {
             if self.previous_route.is_none()
                 && page.frame.is_some()
-                && let Some(origin) = page.local_origin.as_ref()
+                && let Some(origin) = page.local_address.origin()
                 && !page.page_title.is_empty()
                 && !page.loading
                 && page.bounds.get().size.width > px(0.)
@@ -132,7 +132,7 @@ impl KeyboardProbe {
                     && page.last_size.get() == (0, 0, 0)
                     && page.scale.get() == 1.
                     && page.input.is_none()
-                    && page.local_origin.is_none()
+                    && page.local_address.origin().is_none()
                     && page.page_title.is_empty()
                     && page.address.is_empty()
                     && !page.loading
@@ -149,7 +149,7 @@ impl KeyboardProbe {
                     eprintln!(
                         "Stale state after EOF: frame={}, origin={}, title={:?}, native_title={native_title:?}, title_reset={title_reset}, loading={}",
                         page.frame.is_some(),
-                        page.local_origin.is_some(),
+                        page.local_address.origin().is_some(),
                         page.page_title,
                         page.loading
                     );
@@ -316,7 +316,7 @@ impl KeyboardProbe {
             self.stage = 3;
         } else {
             let previous = self.previous_route.expect("retired original stream");
-            let at_start = page.local_origin.as_ref().is_some_and(|url| {
+            let at_start = page.local_address.origin().is_some_and(|url| {
                 url.host_str() == Some("127.0.0.1")
                     && url.path() == "/"
                     && page.address == url.as_str()
@@ -348,9 +348,13 @@ impl KeyboardProbe {
     }
 }
 
+#[path = "toolbar_smoke/address_queue_audit.rs"]
+mod address_queue_audit;
+
 // Drive the production address field inside this example's own hidden window.
 async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> bool {
     use omnibox::clipboard::Fixture;
+    const BLOCKED: &str = "https://example.invalid/blocked?case=synthetic";
     if handle
         .update(cx, |_, window, cx| {
             cx.set_global(Fixture::default());
@@ -375,7 +379,7 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
             let entity = view.downcast::<StartPage>().unwrap();
             let page = entity.read(cx);
             page.frame.as_ref()?;
-            let origin = page.local_origin.clone()?;
+            let origin = page.local_address.origin().cloned()?;
             let about = origin.join("about").unwrap();
             let address = page.address_focus.is_focused(window);
             let web = page.focus.is_focused(window);
@@ -490,7 +494,17 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
                 {
                     return None;
                 }
-                27 => {
+                27 => "ctrl-l",
+                28 => "text",
+                29 | 30 => {
+                    assert!(address && !web && page.address_value() == BLOCKED);
+                    assert_eq!(page.address, about.as_str());
+                    "enter"
+                }
+                31 => {
+                    assert!(address && !web && page.address_value() == BLOCKED);
+                    assert_eq!(page.address, about.as_str());
+                    println!("Aether: local-only address policy rejection and unavailable stream distinguished");
                     println!("Aether: isolated address clipboard, focus and explicit Enter passed");
                     return Some(true);
                 }
@@ -498,24 +512,64 @@ async fn check_address_editor(handle: gpui::AnyWindowHandle, cx: &mut gpui::Asyn
             };
             let mut keystroke = gpui::Keystroke::parse(key).unwrap();
             if key == "text" {
-                keystroke.key_char = Some(origin.join("aoutx").unwrap().to_string());
+                keystroke.key_char = Some(if stage == 28 {
+                    BLOCKED.into()
+                } else {
+                    origin.join("aoutx").unwrap().to_string()
+                });
             }
-            // Observe the actual paste event at the existing stream boundary
-            // without letting a regression send any command to the live host.
-            let observed = (stage == 25).then(|| {
+            // Intercept the whole dispatch. Only a measured resize caused by
+            // the policy notice may be handed back to the real host below.
+            let disconnected = (stage == 30).then(|| {
+                entity.update(cx, |page, _| page.input.take().expect("retain the owned live sender"))
+            });
+            let observed = matches!(stage, 25 | 29).then(|| {
                 let (send, receive) = std::sync::mpsc::sync_channel(2);
-                let live = entity.update(cx, |page, _| page.input.replace(send));
-                (live, receive)
+                entity.update(cx, |page, _| {
+                    let route = StreamRoute {
+                        binding: page.registry.for_tab(page.tab).expect("bound local tab"),
+                        epoch: page.registry.engine_epoch(),
+                    };
+                    let live = page.input.replace(send).expect("connected local host");
+                    (live, receive, route, page.last_size.get())
+                })
             });
             window.dispatch_keystroke(keystroke.clone(), cx);
             window.dispatch_event(
                 gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
                 cx,
             );
-            if let Some((live, receive)) = observed {
-                let emitted = receive.try_recv();
-                entity.update(cx, |page, _| page.input = live);
-                assert!(matches!(emitted, Err(std::sync::mpsc::TryRecvError::Empty)));
+            if let Some((live, receive, route, before)) = observed {
+                let page = entity.read(cx);
+                assert!(route.current(&page.registry, page.tab));
+                let area = page.bounds.get().size;
+                let after = SurfaceMeasurement::from_logical(
+                    area.width.into(), area.height.into(), window.scale_factor(),
+                ).expect("current measured WebContent").key();
+                assert_eq!(after, page.last_size.get());
+                let resize = address_queue_audit::inspect(before, after, stage == 29, &receive)
+                    .unwrap_or_else(|reason| panic!("address FIFO audit, stage {stage}: {reason}"));
+                if let Some(resize) = resize {
+                    assert!(live.try_send(resize).is_ok(), "live host refused measured resize");
+                }
+                entity.update(cx, |page, cx| {
+                    assert!(page.input.replace(live).is_some());
+                    cx.notify();
+                });
+            }
+            if let Some(sender) = disconnected {
+                entity.update(cx, |page, _| assert!(page.input.replace(sender).is_none()));
+            }
+            if matches!(stage, 29 | 30) {
+                let page = entity.read(cx);
+                assert!(page.address_focus.is_focused(window));
+                assert_eq!(page.address_value(), BLOCKED);
+                assert_eq!(page.address, about.as_str());
+                assert_eq!(page.status, if stage == 29 {
+                    AddressQueueError::Policy.status()
+                } else {
+                    AddressQueueError::Disconnected.status()
+                });
             }
             if stage == 13 {
                 let page = entity.read(cx);
@@ -855,7 +909,7 @@ impl StockBackWait {
         cx: &App,
         retained: Option<StreamRoute>,
     ) {
-        let origin = page.local_origin.as_ref();
+        let origin = page.local_address.origin();
         let address = match origin {
             Some(origin) if page.address == origin.as_str() => "start",
             Some(origin)
@@ -967,7 +1021,7 @@ async fn check_history_controls(handle: gpui::AnyWindowHandle, cx: &mut gpui::As
                 // Capture an observation even when the unchanged early gates will wait.
                 back_wait.observe(page, window, cx, retained);
             }
-            let origin = page.local_origin.as_ref()?;
+            let origin = page.local_address.origin()?;
             let about = origin.join("about").expect("built-in About path");
             if page.loading || page.frame.is_none() {
                 return None;
@@ -1211,7 +1265,7 @@ async fn check_sidebar(
             let bounds = page.bounds.get();
             let inset = page.viewport.inset;
             let scale = window.scale_factor();
-            let start = page.local_origin.as_ref().is_some_and(|origin| {
+            let start = page.local_address.origin().is_some_and(|origin| {
                 page.address == origin.as_str() && page.page_title == "Aether" && !page.loading
             });
             if let Some(route) = retained {
