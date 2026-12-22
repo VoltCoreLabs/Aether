@@ -248,23 +248,89 @@ unsigned long long decimal(const wchar_t* s) {
     }
     return value;
 }
-int child(const wchar_t* pipe_arg, const wchar_t* port_arg) {
+// No console, additional channel or raw child error is exposed. Known phase
+// and error-kind pairs are the only diagnostics carried out by the exit code.
+enum class ChildStep : DWORD {
+    self_token = 1, stdio, arguments, channel_type, challenge, sentinel_path, winsock, reply,
+};
+enum class ChildError : DWORD {
+    denied = 1, invalid_handle, length, invalid_data, invalid_sid, closed_pipe, other,
+};
+constexpr DWORD exit_tag = 0x4A00;
+constexpr DWORD child_exit(ChildStep step, ChildError error) {
+    return exit_tag | (static_cast<DWORD>(step) << 4) | static_cast<DWORD>(error);
+}
+ChildError child_error(DWORD code) {
+    switch (code) {
+        case ERROR_ACCESS_DENIED: case WSAEACCES: return ChildError::denied;
+        case ERROR_INVALID_HANDLE: return ChildError::invalid_handle;
+        case ERROR_BAD_LENGTH: case ERROR_INSUFFICIENT_BUFFER: return ChildError::length;
+        case ERROR_INVALID_DATA: case ERROR_INVALID_PARAMETER: return ChildError::invalid_data;
+        case ERROR_INVALID_SID: return ChildError::invalid_sid;
+        case ERROR_BROKEN_PIPE: case ERROR_NO_DATA: return ChildError::closed_pipe;
+        default: return ChildError::other;
+    }
+}
+const char* child_step_label(ChildStep step) {
+    switch (step) {
+        case ChildStep::self_token: return "self_token";
+        case ChildStep::stdio: return "stdio";
+        case ChildStep::arguments: return "arguments";
+        case ChildStep::channel_type: return "channel_type";
+        case ChildStep::challenge: return "challenge";
+        case ChildStep::sentinel_path: return "sentinel_path";
+        case ChildStep::winsock: return "winsock";
+        case ChildStep::reply: return "reply";
+    }
+    return nullptr;
+}
+const char* child_error_label(ChildError code) {
+    switch (code) {
+        case ChildError::denied: return "denied";
+        case ChildError::invalid_handle: return "invalid_handle";
+        case ChildError::length: return "length";
+        case ChildError::invalid_data: return "invalid_data";
+        case ChildError::invalid_sid: return "invalid_sid";
+        case ChildError::closed_pipe: return "closed_pipe";
+        case ChildError::other: return "other";
+    }
+    return nullptr;
+}
+void report_child_failure(DWORD code) {
+    const auto step = static_cast<ChildStep>((code >> 4) & 0xF);
+    const auto kind = static_cast<ChildError>(code & 0xF);
+    const auto* sl = child_step_label(step);
+    const auto* el = child_error_label(kind);
+    // Unknown or unrelated return values are not interpreted as diagnostics.
+    if (sl && el && code == child_exit(step, kind))
+        std::printf("contained-child failure_phase=%s error_class=%s\n", sl, el);
+    else std::puts("contained-child failure_phase=unknown error_class=unknown");
+}
+static_assert(child_exit(ChildStep::self_token,ChildError::denied) != 0 &&
+              child_exit(ChildStep::reply,ChildError::other) < 0x8000);
+int child_checked(const wchar_t* pipe_arg, const wchar_t* port_arg, ChildStep& step) {
     if (!child_role(GetCurrentProcess())) fail("uncontained child", ERROR_ACCESS_DENIED);
+    step = ChildStep::stdio;
     for (DWORD id : {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
         HANDLE stdio = GetStdHandle(id); DWORD flags = 0;
         if (stdio && stdio != INVALID_HANDLE_VALUE && GetHandleInformation(stdio, &flags))
             fail("unexpected inherited standard handle", ERROR_INVALID_HANDLE);
     }
+    step = ChildStep::arguments;
     const auto raw = decimal(pipe_arg), port = decimal(port_arg);
     if (!raw || !port || port > 65535) fail("invalid challenge endpoint", ERROR_INVALID_PARAMETER);
     Handle channel(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw)));
+    step = ChildStep::channel_type;
     if (GetFileType(channel.get()) != FILE_TYPE_PIPE) fail("expected private pipe", ERROR_INVALID_HANDLE);
+    step = ChildStep::challenge;
     Reply reply{}; read_exact(channel.get(), &reply.challenge, sizeof(GUID));
+    step = ChildStep::sentinel_path;
     const auto exe = this_exe(); const auto base = exe.find_last_of(L"\\/");
     if (base == std::wstring::npos) fail("owned child path", ERROR_INVALID_NAME);
     const auto fixture = exe.substr(0, base + 1) + L"denied.fixture";
     Handle f(CreateFileW(fixture.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     reply.file_error = f.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    step = ChildStep::winsock;
     Winsock w; auto addr = local_address(static_cast<unsigned short>(port));
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) { reply.net_error = WSAGetLastError(); reply.net_stage = NetStage::socket_create; }
@@ -273,7 +339,14 @@ int child(const wchar_t* pipe_arg, const wchar_t* port_arg) {
         reply.net_error = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ? WSAGetLastError() : 0;
         closesocket(s);
     }
+    step = ChildStep::reply;
     write_exact(channel.get(), &reply, sizeof(reply)); return 0;
+}
+int child(const wchar_t* pipe_arg, const wchar_t* port_arg) {
+    auto step = ChildStep::self_token;
+    try { return child_checked(pipe_arg, port_arg, step); }
+    catch (const Failure& error) { return static_cast<int>(child_exit(step, child_error(error.code))); }
+    catch (...) { return static_cast<int>(child_exit(step, ChildError::other)); }
 }
 void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl, unsigned short port,
                const std::wstring& run_id) {
@@ -331,7 +404,7 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
         if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) fail("resume contained child");
         if (WaitForSingleObject(process.get(), 10000) != WAIT_OBJECT_0) fail("contained child deadline", WAIT_TIMEOUT);
         DWORD code{}; check(GetExitCodeProcess(process.get(), &code), "child exit status");
-        if (code != 0) fail("contained child result", code);
+        if (code != 0) { report_child_failure(code); fail("contained child result", ERROR_PROCESS_ABORTED); }
         DWORD available{}; check(PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, nullptr), "private response size");
         if (available != sizeof(Reply)) fail("unexpected private response", ERROR_INVALID_DATA);
         Reply reply{}; read_exact(server.get(), &reply, sizeof(reply));
