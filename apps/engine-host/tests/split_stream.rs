@@ -502,7 +502,16 @@ fn drive_actual_ae01_page_keys(wait_for_stable_about: bool) {
     let progress = Arc::new(Mutex::new(PageKeyProgress::default()));
     let driver_progress = Arc::clone(&progress);
     run_host_with_deadline_context(
-        &["--stream", "--history-availability", PAGE_SCROLL_KEYS_ARG],
+        &[
+            "--stream",
+            "--history-availability",
+            PAGE_SCROLL_KEYS_ARG,
+            if wait_for_stable_about {
+                "--observe-ae01-stable"
+            } else {
+                "--observe-ae01-overlap"
+            },
+        ],
         move |mut input, mut output| {
             legacy::handshake(&mut output).unwrap();
             // The host announces its address and capabilities before Servo's

@@ -1,4 +1,5 @@
 mod ae01_resize;
+mod ae01_resize_probe;
 mod local_pages;
 mod page_server;
 #[cfg(feature = "split-v2")]
@@ -49,6 +50,7 @@ fn run_split_stream() {
 }
 
 fn stream() {
+    let probe = ae01_resize_probe::Probe::from_test_args(PAGE_SCROLL_KEYS_ARG);
     let pages = page_server::PageServer::start(std::env::var("AETHER_THEME").ok())
         .expect("start local page server");
     let port = pages.port();
@@ -195,7 +197,7 @@ fn stream() {
                 }
             }
         }
-        if let Err(error) = stream_frame(&engine, &mut resize) {
+        if let Err(error) = stream_frame(&engine, &mut resize, probe.as_ref()) {
             eprintln!("AE01 frame: {error}");
             break;
         }
@@ -207,9 +209,16 @@ fn stream() {
     pages.shutdown().expect("stop local page server");
 }
 
-fn stream_frame(engine: &engine_servo::Engine, resize: &mut ResizePaint) -> io::Result<()> {
-    if let Some(reply) = resize.begin(Instant::now())
-        && !engine.request_ready_screenshot(move |value| {
+fn stream_frame(
+    engine: &engine_servo::Engine,
+    resize: &mut ResizePaint,
+    probe: Option<&ae01_resize_probe::Probe>,
+) -> io::Result<()> {
+    if let Some(reply) = resize.begin(Instant::now()) {
+        if let Some(probe) = probe {
+            probe.arm();
+        }
+        if !engine.request_ready_screenshot(move |value| {
             reply.complete(value.map(|image| {
                 let (width, height) = image.dimensions();
                 Pixels {
@@ -218,22 +227,35 @@ fn stream_frame(engine: &engine_servo::Engine, resize: &mut ResizePaint) -> io::
                     rgba: image.into_raw(),
                 }
             }));
-        })
-    {
-        return Err(io::Error::other(
-            "could not request the current resize paint",
-        ));
+        }) {
+            return Err(io::Error::other(
+                "could not request the current resize paint",
+            ));
+        }
     }
     if resize.can_pump(Instant::now()) && engine.paint_pending_screenshot() {
         resize.note_ready_paint_called();
     }
-    match resize.output(Instant::now()).map_err(io::Error::other)? {
+    match resize
+        .output(Instant::now())
+        .inspect_err(|_| {
+            if let Some(probe) = probe {
+                probe.finish(false);
+            }
+        })
+        .map_err(io::Error::other)?
+    {
         Output::Waiting => Ok(()),
         Output::Painted(Pixels {
             width,
             height,
             rgba,
-        }) => write_frame(width, height, &rgba),
+        }) => {
+            if let Some(probe) = probe {
+                probe.finish(true);
+            }
+            write_frame(width, height, &rgba)
+        }
         Output::Ordinary(view) => {
             if let Some(frame) = engine.take_frame() {
                 write_frame(view.width, view.height, &frame)?;
