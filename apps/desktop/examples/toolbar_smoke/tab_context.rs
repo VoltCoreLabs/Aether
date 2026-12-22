@@ -290,6 +290,7 @@ fn hidden_owned_fixture_menu() {
                             return false;
                         };
                         let row = page.sidebar_tab_focus.clone();
+                        super::sidebar_position::exercise(&entity, window, cx, PreviewSide::Left);
                         window.focus(&row, cx);
                         keyboard_and_pointer(&entity, window, cx, bounds.center());
                         close_and_reopen(&entity, window, cx);

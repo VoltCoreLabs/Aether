@@ -4,6 +4,8 @@ include!("../src/window.rs");
 
 #[path = "toolbar_smoke/sidebar_pointer.rs"]
 mod sidebar_pointer;
+#[path = "toolbar_smoke/sidebar_position.rs"]
+mod sidebar_position;
 #[path = "toolbar_smoke/sidebar_rail.rs"]
 mod sidebar_rail;
 #[path = "toolbar_smoke/startup.rs"]

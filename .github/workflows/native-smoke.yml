@@ -433,6 +433,10 @@ jobs:
               ;;
             *) echo 'Stock sidebar smoke requires a supported native runner'; exit 1 ;;
           esac
+          for side in Left Right; do
+            expected="Aether: stock $side sidebar moved in View without retiring the tab, rail, focus or draft"
+            test "$(tr -d '\r' < "$report" | grep -Fxc "$expected")" -eq 1
+          done
           expected='sidebar click, Tab+Enter, retained tab and narrow viewport passed'
           test "$(tr -d '\r' < "$report" | grep -Fxc "Aether: stock $expected")" -eq 1
           test "$(tr -d '\r' < "$report" | grep -Fxc "Aether: stock right $expected")" -eq 1
