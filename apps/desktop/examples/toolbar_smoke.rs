@@ -1580,6 +1580,8 @@ async fn check_sidebar(
     false
 }
 
+#[path = "toolbar_smoke/address_pointer.rs"]
+mod address_pointer_smoke;
 #[path = "toolbar_smoke/address_selection.rs"]
 mod address_selection;
 
@@ -1756,7 +1758,9 @@ fn main() {
             Ok(handle) if edit_address => {
                 let handle = handle.into();
                 address_passed.set(
-                    check_address_editor(handle, cx).await && address_selection::check(handle, cx),
+                    check_address_editor(handle, cx).await
+                        && address_selection::check(handle, cx)
+                        && address_pointer_smoke::check(handle, cx),
                 );
                 cx.update(|cx| cx.quit());
             }

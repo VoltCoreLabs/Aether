@@ -47,3 +47,29 @@ fn rejects_special_schemes_and_ambiguous_input() {
         assert!(parse(raw).is_err(), "{raw}");
     }
 }
+
+#[test]
+fn pointer_endpoint_preserves_graphemes_direction_and_unsubmitted_text() {
+    use aether::omnibox::{EditKey, Editor};
+    let text = "a👩🏽‍💻e\u{301}z";
+    let emoji = 1.."a👩🏽‍💻".len();
+    let accent_end = text.len() - 1;
+    let mut editor = Editor::default();
+    editor.point_at(text, emoji.start + 2, false);
+    assert_eq!(editor.selection(text), 1..1);
+    editor.point_at(text, accent_end, true);
+    assert_eq!(editor.selected_text(text), Some("👩🏽‍💻e\u{301}"));
+    editor.point_at(text, 0, true);
+    assert_eq!(editor.selected_text(text), Some("a"));
+    assert_eq!(editor.selection_head(text), 0);
+    editor.point_at(text, usize::MAX, false);
+    assert_eq!(editor.selection(text), text.len()..text.len());
+    // Pointing did not manufacture a draft from the old confirmation.
+    assert_eq!(editor.value("next confirmation"), "next confirmation");
+    editor.edit(text, EditKey::Home);
+    editor.point_at(text, emoji.end, true);
+    editor.insert(text, "Q");
+    assert_eq!(editor.value(text), "Qe\u{301}z");
+    editor.cancel();
+    assert_eq!(editor.value(text), text);
+}

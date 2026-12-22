@@ -96,6 +96,13 @@ impl GraphemeSide {
     }
 }
 
+/// The extended grapheme around a shaped glyph's UTF-8 byte offset.
+/// The end of the line yields an empty span.
+pub fn grapheme_span(text: &str, byte: usize) -> Range<usize> {
+    let start = GraphemeSide::Before.snap(text, byte);
+    start..GraphemeSide::After.adjacent(text, start)
+}
+
 /// Unsubmitted UI text, separate from the address last confirmed by Servo.
 /// A present, empty draft is still an edit, not an instruction to reload.
 #[derive(Default)]
@@ -132,6 +139,21 @@ impl Editor {
     /// The moving edge to keep in view, including when selecting backwards.
     pub fn selection_head(&self, confirmed: &str) -> usize {
         self.caret.endpoints(self.value(confirmed)).1
+    }
+
+    /// Place the pointer-selected edge without changing the draft or confirmation.
+    /// Shift keeps the original edge, even after the head crosses it.
+    pub fn point_at(&mut self, confirmed: &str, byte: usize, extend: bool) {
+        let text = self.value(confirmed);
+        let head = GraphemeSide::Before.snap(text, byte);
+        self.caret = if extend {
+            Caret::Range {
+                anchor: self.caret.endpoints(text).0,
+                head,
+            }
+        } else {
+            Caret::At(head)
+        };
     }
 
     pub fn insert(&mut self, confirmed: &str, text: &str) {
