@@ -92,7 +92,7 @@ fn actual_returning_view_paints_to_retire_its_quarantined_readback() {
     assert!(
         fixture
             .pair
-            .resize_visible_slot(A, A_EXTENT.0, A_EXTENT.1)
+            .resize_visible_slot(A, A_EXTENT.0, A_EXTENT.1, 1.)
             .unwrap()
     );
     fixture.pair.select(B).unwrap();

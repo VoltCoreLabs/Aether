@@ -18,6 +18,7 @@ name = "ae02_visual_fixture"
 required-features = ["split-v2"]
 
 [dependencies]
+log = "0.4"
 engine-servo = { version = "=0.1.0-dev", path = "crates/engine-servo" }
 render-bridge = { version = "=0.1.0-dev", path = "../../crates/render-bridge" }
 browser-engine = { version = "=0.1.0-dev", path = "crates/browser-engine" }

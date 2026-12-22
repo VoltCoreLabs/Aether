@@ -114,6 +114,11 @@ pub(super) fn check(
     window.draw(cx).clear(cx);
     assert_width(entity, window, cx, side, sidebar::RAIL_WIDTH);
     assert!(toggle.is_focused(window) && !splitter.is_focused(window));
+    let page = entity.read(cx);
+    assert!(
+        !page.can_close_sidebar_tab(&page.sidebar_close_focus, route, window),
+        "a stale click in the compact rail may not close the tab"
+    );
 
     history_press(window, cx, "ctrl-l", None);
     assert!((0..16).any(|_| {

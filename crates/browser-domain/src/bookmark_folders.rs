@@ -1,7 +1,7 @@
 //! In-memory, profile-local bookmark tree with inert HTTP(S) targets.
 //!
-//! Separate from the workspace tree for open tabs. No navigation, storage,
-//! import, or export is performed here.
+//! Separate from the workspace tree for open tabs. No navigation, storage or
+//! import. Explicit HTML export returns text without writing any files.
 
 use std::{
     cell::Cell,
@@ -11,6 +11,10 @@ use std::{
 };
 
 use url::Url;
+
+mod html_export;
+
+pub use html_export::BookmarkExportError;
 
 use super::{BrowserState, Profile, ProfileId, ProfileMode, move_before, normalized_name};
 

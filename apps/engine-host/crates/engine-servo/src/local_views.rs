@@ -55,6 +55,11 @@ impl Engine {
     pub fn visible_local_extent(&self) -> Option<(u32, u32)> {
         self.visible_view().map(|_| self.size)
     }
+
+    /// Configured device-pixel scale, not evidence of rendered pixels.
+    pub fn visible_local_scale(&self) -> Option<f32> {
+        self.visible_view().map(|view| view.hidpi_scale_factor().0)
+    }
 }
 
 impl LocalViewPair {
@@ -181,6 +186,15 @@ impl LocalViewPair {
         }
     }
 
+    /// The scale belongs to this WebView, even when its slot is reselected.
+    pub fn visible_slot_scale(&self, slot: Slot) -> Option<f32> {
+        if self.selected == slot {
+            self.engine.visible_local_scale()
+        } else {
+            (!self.parked.probe.hidden.get()).then(|| self.parked.view.hidpi_scale_factor().0)
+        }
+    }
+
     pub fn focused(&self, slot: Slot) -> bool {
         if self.selected == slot {
             self.engine.view.as_ref().is_some_and(WebView::focused)
@@ -298,12 +312,13 @@ impl LocalViewPair {
         slot: Slot,
         width: u32,
         height: u32,
+        scale: f32,
     ) -> Result<bool, &'static str> {
-        if self.engine.visible_view().is_none() {
+        if self.engine.visible_view().is_none() || !(0.5..=4.).contains(&scale) {
             return Ok(false);
         }
         if slot == self.selected {
-            return Ok(self.resize(width, height, 1.));
+            return Ok(self.resize(width, height, scale));
         }
         self.sync_peer_visibility();
         if self.parked.probe.hidden.get()
@@ -315,7 +330,7 @@ impl LocalViewPair {
         self.with_parked_context(|| {
             let view = &self.parked.view;
             let mut factor = view.hidpi_scale_factor();
-            factor.0 = 1.;
+            factor.0 = scale;
             view.set_hidpi_scale_factor(factor);
             view.resize((width, height).into());
         })?;

@@ -1309,6 +1309,7 @@ fn normalized_name(name: String) -> Result<String, BrowserError> {
     }
 }
 pub mod bookmark_folders;
+mod bookmark_search;
 pub mod essentials;
 pub mod folders;
 pub mod history;

@@ -533,16 +533,34 @@ impl Views {
         Ok(events)
     }
 
-    fn resize_slot(&mut self, slot: Slot, extent: Extent) -> io::Result<bool> {
+    fn visible_scale(&self, slot: Slot) -> Option<f32> {
+        match self {
+            Self::Single {
+                slot: Some(active),
+                engine,
+            } if *active == slot => engine.visible_local_scale(),
+            Self::Pair { first, pair } => pair.visible_slot_scale(engine_slot(*first, slot)),
+            Self::Single { .. } => None,
+        }
+    }
+
+    fn resize_slot(&mut self, slot: Slot, viewport: Viewport) -> io::Result<bool> {
+        let extent = viewport.extent();
+        let scale = viewport.scale();
         match self {
             Self::Pair { first, pair } => pair
-                .resize_visible_slot(engine_slot(*first, slot), extent.width(), extent.height())
+                .resize_visible_slot(
+                    engine_slot(*first, slot),
+                    extent.width(),
+                    extent.height(),
+                    scale,
+                )
                 .map_err(io::Error::other),
             Self::Single {
                 slot: Some(active),
                 engine,
             } if *active == slot && engine.visible_local_extent().is_some() => {
-                Ok(engine.resize(extent.width(), extent.height(), 1.))
+                Ok(engine.resize(extent.width(), extent.height(), scale))
             }
             Self::Single { .. } => Ok(false),
         }
@@ -847,13 +865,15 @@ impl Host {
         if !self.viewport_profile.admits_resize(viewport) {
             return Ok(false);
         }
+        let Some(previous_scale) = self.views().visible_scale(slot) else {
+            return Ok(false);
+        };
         if previous != binding.surface
             || (!self.split
                 && (self.views().selected() != Some(slot)
                     || self.views().visible_extent(slot)
                         != Some((binding.extent.width(), binding.extent.height()))))
-            || viewport.scale() != 1.
-            || extent == binding.extent
+            || (extent == binding.extent && viewport.scale() == previous_scale)
             // Reject only a competing fenced operation, before it changes the
             // backing extent or focus and gains its own completion deadline.
             || self.pending_reveal.iter().any(Option::is_some)
@@ -868,7 +888,7 @@ impl Host {
         else {
             return Ok(false);
         };
-        if !self.views_mut().resize_slot(slot, extent)? {
+        if !self.views_mut().resize_slot(slot, viewport)? {
             return Ok(false);
         }
         // A different visible slot changes neither the selected route nor
