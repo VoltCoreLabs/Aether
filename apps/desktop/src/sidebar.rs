@@ -370,12 +370,57 @@ pub fn confirmed_tab_title(title: &str) -> String {
     }
 }
 
+/// A temporary presentation of the current stock view, not a document commit or crash report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabActivity {
+    Waiting,
+    Loading,
+    Unavailable,
+}
+
+impl TabActivity {
+    /// A frame retained past a disconnected sender or binding is not live.
+    pub fn for_open_view(connected: bool, bound: bool, frame: bool, loading: bool) -> Option<Self> {
+        if !connected || !bound {
+            Some(Self::Unavailable)
+        } else if !frame {
+            Some(Self::Waiting)
+        } else {
+            loading.then_some(Self::Loading)
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Waiting => "Ожидание первого кадра",
+            Self::Loading => "Страница загружается",
+            Self::Unavailable => "Нет связи с движком",
+        }
+    }
+
+    #[cfg(feature = "native-ui")]
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Waiting => "Ожидание",
+            Self::Loading => "Загрузка",
+            Self::Unavailable => "Нет связи",
+        }
+    }
+
+    pub fn accessible_title(title: &str, activity: Option<Self>) -> String {
+        match activity {
+            Some(activity) => format!("{title}: {}", activity.detail()),
+            None => title.to_owned(),
+        }
+    }
+}
+
 #[cfg(feature = "native-ui")]
 pub use native::{TabRowStyle, close_button, column, rail_tab_mark, rail_toggle, tab_row};
 
 #[cfg(feature = "native-ui")]
 mod native {
-    use super::SidebarPresentation;
+    use super::{SidebarPresentation, TabActivity};
     use crate::theme::Palette;
     use gpui::{
         Context, Div, ElementId, Render, Role, SharedString, Stateful, Window, div, prelude::*, px,
@@ -389,6 +434,7 @@ mod native {
         pub show_title: bool,
         pub height: u16,
         pub icon: Option<&'static [u8]>,
+        pub activity: Option<TabActivity>,
     }
 
     struct TitleHint(SharedString, Palette);
@@ -516,11 +562,14 @@ mod native {
         style: TabRowStyle,
         colors: Palette,
     ) -> Stateful<Div> {
-        let hint = title.clone();
+        let hint = style.activity.map_or_else(
+            || title.clone(),
+            |state| SharedString::from(TabActivity::accessible_title(&title, Some(state))),
+        );
         div()
             .id(id)
             .role(Role::Tab)
-            .aria_label(title.clone())
+            .aria_label(hint.clone())
             .aria_selected(style.selected)
             .relative()
             .flex()
@@ -565,12 +614,74 @@ mod native {
             .when(style.show_title, |row| {
                 row.child(div().flex_1().min_w_0().truncate().child(title))
             })
+            .when_some(style.activity, |row, activity| {
+                let badge = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .text_color(rgb(colors.text))
+                    .bg(rgb(colors.secondary_surface))
+                    .rounded(px(7.));
+                if style.show_title {
+                    row.child(badge.px(px(5.)).child(activity.caption()))
+                } else {
+                    // The compact rail displays a state, never a fake favicon or progress count.
+                    let badge = badge.size(px(18.));
+                    let badge = match activity {
+                        TabActivity::Waiting => badge.child("…"),
+                        TabActivity::Loading => {
+                            badge.child(svg().size(px(14.)).text_color(rgb(colors.text)).data(
+                                include_bytes!("../../../assets/icons/spinner-gap.svg").as_slice(),
+                            ))
+                        }
+                        TabActivity::Unavailable => badge.child("!"),
+                    };
+                    row.justify_center().child(badge)
+                }
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_status_requires_its_real_surface_not_merely_a_load_signal() {
+        use TabActivity::{Loading, Unavailable, Waiting};
+        for loading in [false, true] {
+            for (sender, binding) in [(false, false), (false, true), (true, false)] {
+                assert_eq!(
+                    TabActivity::for_open_view(sender, binding, true, loading),
+                    Some(Unavailable)
+                );
+            }
+            assert_eq!(
+                TabActivity::for_open_view(true, true, false, loading),
+                Some(Waiting)
+            );
+        }
+        assert_eq!(TabActivity::for_open_view(true, true, true, false), None);
+        assert_eq!(
+            TabActivity::for_open_view(true, true, true, true),
+            Some(Loading)
+        );
+    }
+
+    #[test]
+    fn tab_activity_is_part_of_the_name_even_when_the_rail_hides_the_title() {
+        let title = confirmed_tab_title("Aether");
+        assert_eq!(TabActivity::accessible_title(&title, None), "Aether");
+        for (state, expected) in [
+            (TabActivity::Waiting, "Aether: Ожидание первого кадра"),
+            (TabActivity::Loading, "Aether: Страница загружается"),
+            (TabActivity::Unavailable, "Aether: Нет связи с движком"),
+        ] {
+            assert_eq!(TabActivity::accessible_title(&title, Some(state)), expected);
+        }
+    }
 
     #[test]
     fn stock_rail_keeps_a_real_column_and_restores_the_expanded_width() {

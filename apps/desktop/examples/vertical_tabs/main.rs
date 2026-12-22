@@ -159,6 +159,7 @@ impl Panel {
                 show_title: !self.sidebar.collapsed,
                 height: self.sidebar.height,
                 icon: Some(icon),
+                activity: None,
             },
             colors,
         )
