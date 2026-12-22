@@ -1331,7 +1331,8 @@ impl StartPage {
             }));
         };
         let title = sidebar::confirmed_tab_title(&self.page_title);
-        let mark = rail.then(|| sidebar::rail_tab_mark(&title));
+        let activity = self.stock_tab_activity();
+        let mark = (rail && activity.is_none()).then(|| sidebar::rail_tab_mark(&title));
         let interactive = self.sidebar_interactive();
         let row = sidebar::tab_row(
             "stock-preview-tab",
@@ -1342,6 +1343,7 @@ impl StartPage {
                 show_title: !rail,
                 height: sidebar::STANDARD_ROW_HEIGHT,
                 icon: None,
+                activity,
             },
             colors,
         )
@@ -1671,6 +1673,21 @@ impl StartPage {
         })
     }
 
+    fn stock_tab_activity(&self) -> Option<sidebar::TabActivity> {
+        // The AE02 split preview does not own this AE01 stream. Closed tabs have no row.
+        if self.engine_host.is_none()
+            || sidebar::single_preview_tab(&self.browser, self.window_id, self.tab).is_none()
+        {
+            return None;
+        }
+        sidebar::TabActivity::for_open_view(
+            self.input.is_some(),
+            self.registry.for_tab(self.tab).is_some(),
+            self.frame.is_some(),
+            self.loading,
+        )
+    }
+
     fn content_surface(&self) -> ContentSurface {
         content_surface(
             self.closed,
@@ -1960,8 +1977,11 @@ impl StartPage {
                                 } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
                                     this.page_title = title.to_owned();
                                     this.title_changed = true;
-                                } else if let Some(load) = s.strip_prefix("AETHER_LOAD=") {
-                                    this.loading = load != "Complete";
+                                } else if let Some(loading) = s
+                                    .strip_prefix("AETHER_LOAD=")
+                                    .and_then(stock_notice::loading)
+                                {
+                                    this.loading = loading;
                                     if this.loading && !this.closed {
                                         this.status.clear();
                                     }

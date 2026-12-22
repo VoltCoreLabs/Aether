@@ -24,6 +24,15 @@ impl PageNotice {
     }
 }
 
+/// Servo's scoped load notifications do not prove a navigation commit.
+pub(super) fn loading(value: &str) -> Option<bool> {
+    match value {
+        "Started" | "HeadParsed" => Some(true),
+        "Complete" => Some(false),
+        _ => None,
+    }
+}
+
 pub(super) fn apply(event: &str, status: &mut String, loading: &mut bool) {
     // Unknown wire events must not replace the current user-facing status.
     if let Some(notice) = PageNotice::from_event(event) {
@@ -36,6 +45,22 @@ pub(super) fn apply(event: &str, status: &mut String, loading: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_servo_loading_states_change_chrome() {
+        assert_eq!(loading("Started"), Some(true));
+        assert_eq!(loading("HeadParsed"), Some(true));
+        assert_eq!(loading("Complete"), Some(false));
+        for unknown in [
+            "",
+            "AlmostComplete",
+            "Started\nsecret",
+            "unknown",
+            " Complete",
+        ] {
+            assert_eq!(loading(unknown), None);
+        }
+    }
 
     fn deliver(payload: &str, status: &mut String, loading: &mut bool) {
         let mut bytes = render_bridge::event_header(payload.len()).unwrap().to_vec();

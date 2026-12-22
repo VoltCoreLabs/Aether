@@ -10,6 +10,9 @@ mod sidebar_rail;
 mod startup;
 #[path = "toolbar_smoke/tab_context.rs"]
 mod tab_context_smoke;
+#[cfg(test)]
+#[path = "toolbar_smoke/tab_status.rs"]
+mod tab_status_smoke;
 
 #[path = "toolbar_smoke/appearance_focus.rs"]
 mod appearance_focus;
@@ -141,6 +144,12 @@ impl KeyboardProbe {
                     && page.address.is_empty()
                     && !page.loading
                     && page.status == "Нет связи с Servo";
+                if retired {
+                    assert_eq!(
+                        page.stock_tab_activity(),
+                        Some(sidebar::TabActivity::Unavailable)
+                    );
+                }
                 if self.restart_after_disconnect && retired {
                     if page.can_restart_engine() {
                         self.stage = 2;
@@ -317,6 +326,10 @@ impl KeyboardProbe {
                 self.page.read(cx).content_surface(),
                 ContentSurface::AwaitingFrame
             );
+            assert_eq!(
+                self.page.read(cx).stock_tab_activity(),
+                Some(sidebar::TabActivity::Waiting)
+            );
             self.stage = 3;
         } else {
             let previous = self.previous_route.expect("retired original stream");
@@ -342,6 +355,12 @@ impl KeyboardProbe {
                 && page.address_value() == page.address
                 && page.page_zoom == 100;
             if restarted {
+                assert_eq!(
+                    page.stock_tab_activity(),
+                    None,
+                    "fresh idle row cannot inherit a disconnected badge"
+                );
+                println!("Aether: stock tab status followed the retired and restarted Servo route");
                 self.passed.set(true);
                 window.remove_window();
                 return;
