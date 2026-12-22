@@ -11,7 +11,9 @@ use super::viewport_budget::ViewportProfile;
 use crate::page_server::PageServer;
 use activation_frame::{Activation, Ticket};
 use browser_engine::BrowserEngine;
-use engine_servo::local_views::{LocalViewPair, PeerOpenError, Slot as EngineSlot};
+use engine_servo::local_views::{
+    Direction, LocalViewPair, PeerOpenError, Slot as EngineSlot, TraversalReceipt,
+};
 use engine_servo::{Action, Engine, Event as ServoEvent};
 use render_bridge::control::Control;
 use render_bridge::split::{
@@ -39,6 +41,8 @@ const IDLE_WAIT: Duration = Duration::from_secs(60);
 // A safety cutoff for a stalled pipe, not a frame, resize, or load deadline.
 const PIPE_LIMIT: Duration = Duration::from_secs(5);
 const RESIZE_LIMIT: Duration = Duration::from_secs(10);
+// One total observation budget; another command or event cannot reset it.
+const TRAVERSAL_LIMIT: Duration = Duration::from_secs(10);
 
 type Wake = Box<dyn Fn() + Send>;
 
@@ -685,7 +689,51 @@ struct Lease {
     writer_done: bool,
 }
 
+fn admit_request<R>(
+    previous: Option<RequestId>,
+    waiting: &mut Option<PendingTraversal<R>>,
+    request: RequestId,
+) -> io::Result<bool> {
+    // Rejected(request) would alias a live observer on this protocol. An
+    // invalid peer cannot receive two different answers for that token.
+    if waiting.as_ref().is_some_and(|p| p.request == request) {
+        *waiting = None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request id aliases an outstanding traversal",
+        ));
+    }
+    Ok(previous.is_none_or(|id| request > id))
+}
+
+fn traversal_state(
+    view: View,
+    selected: Option<View>,
+    supersedes: Option<View>,
+    expired: bool,
+    processed: bool,
+) -> Option<split::TraversalState> {
+    use split::TraversalState::*;
+    if selected != Some(view) || supersedes == Some(view) {
+        Some(Retired)
+    } else if expired {
+        Some(Unconfirmed)
+    } else if processed {
+        Some(Processed)
+    } else {
+        None
+    }
+}
+
+struct PendingTraversal<R = TraversalReceipt> {
+    request: RequestId,
+    view: View,
+    receipt: R,
+    until: Instant,
+}
+
 struct Host {
+    traversal: Option<PendingTraversal>,
     session: SessionId,
     port: NonZeroU16,
     views: Option<Views>,
@@ -725,6 +773,7 @@ impl Host {
             generation: [None; 2],
             sequence: [0; 2],
             request: None,
+            traversal: None,
             activation: Activation::default(),
             focused: FocusGate::new(session),
             focus_valid: false,
@@ -1157,18 +1206,56 @@ impl Host {
         Ok(true)
     }
 
+    // Terminal replies share the bounded reliable event lane, never the frame
+    // credits. A broken/full event lane terminates the session rather than
+    // silently losing completion. No receipt is possible after transport EOF.
+    fn progress_traversal(
+        &mut self,
+        output: &OutputPipe,
+        supersedes: Option<View>,
+    ) -> io::Result<()> {
+        let Some(p) = self.traversal.as_ref() else {
+            return Ok(());
+        };
+        let selected = self
+            .views()
+            .selected()
+            .and_then(|slot| self.bound[index(slot)])
+            .map(|b| b.surface.view);
+        let Some(state) = traversal_state(
+            p.view,
+            selected,
+            supersedes,
+            Instant::now() >= p.until,
+            p.receipt.processed(),
+        ) else {
+            return Ok(());
+        };
+        let page = PageEvent::traversal(p.view, p.request, state);
+        self.traversal = None;
+        output.event(msg(self.session, Event::Page(page)))
+    }
+
     fn command(&mut self, packet: Message<Command>, output: &OutputPipe) -> io::Result<()> {
+        let supersedes = match &packet.body {
+            Command::History(_, view, _)
+            | Command::Navigate(_, view, _)
+            | Command::Change(_, Change::Reload(view)) => Some(*view),
+            _ => None,
+        };
         if let Command::Change(request, _)
         | Command::History(request, ..)
+        | Command::TraverseAndReport(request, ..)
         | Command::Navigate(request, ..)
         | Command::QueryHistory(request, _)
         | Command::RequestActivationFrame { request, .. } = &packet.body
         {
-            if self.request.is_some_and(|previous| previous >= *request) {
+            if !admit_request(self.request, &mut self.traversal, *request)? {
                 return output.event(msg(self.session, Event::Rejected(*request)));
             }
             self.request = Some(*request);
         }
+        self.progress_traversal(output, None)?;
 
         let event = match packet.body {
             Command::Change(request, change) => {
@@ -1191,6 +1278,29 @@ impl Host {
                 if self.request_activation_frame(request, activation, target)? {
                     // The typed prefix and matching F are the only successful answer.
                     return Ok(());
+                }
+                Event::Rejected(request)
+            }
+            Command::TraverseAndReport(request, view, direction) => {
+                if self.traversal.is_none()
+                    && self.current(view)
+                    && self.views().selected() == Some(view.slot)
+                {
+                    let until = Instant::now() + TRAVERSAL_LIMIT;
+                    let direction = match direction {
+                        split::HistoryDirection::Back => Direction::Back,
+                        split::HistoryDirection::Forward => Direction::Forward,
+                    };
+                    if let Some(receipt) = self.views().engine().traverse_and_observe(direction) {
+                        self.traversal = Some(PendingTraversal {
+                            request,
+                            view,
+                            receipt,
+                            until,
+                        });
+                        // A single terminal result, no artificial "Applied" completion.
+                        return Ok(());
+                    }
                 }
                 Event::Rejected(request)
             }
@@ -1272,6 +1382,14 @@ impl Host {
                 return Ok(());
             }
         };
+        self.progress_traversal(
+            output,
+            if matches!(event, Event::Applied(_)) {
+                supersedes
+            } else {
+                None
+            },
+        )?;
         output.event(msg(self.session, event))
     }
 
@@ -1573,6 +1691,7 @@ impl Host {
             }
 
             let events = self.views_mut().tick()?;
+            self.progress_traversal(output, None)?;
             for slot in SLOTS {
                 self.progress_reveal(output, slot)?;
             }
@@ -1588,6 +1707,9 @@ impl Host {
             }
 
             let mut wait = input.wait_limit()?.min(output.wait_limit()?);
+            if let Some(pending) = &self.traversal {
+                wait = wait.min(pending.until.saturating_duration_since(Instant::now()));
+            }
             if let Some(resize) = &self.resize {
                 wait = wait.min(resize.remaining()?);
             }
@@ -1613,8 +1735,81 @@ impl Host {
     }
 
     fn shutdown(mut self) {
+        // EOF, broken output or protocol error: revoke before native teardown.
+        self.traversal = None;
         if let Some(views) = self.views.take() {
             views.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod traversal_lifecycle_tests {
+    use super::*;
+    use split::TraversalState::*;
+    #[test]
+    fn outstanding_id_cannot_be_rejected_as_an_unrelated_duplicate() {
+        let one = RequestId::new(1).unwrap();
+        let two = RequestId::new(2).unwrap();
+        let three = RequestId::new(3).unwrap();
+        let view = View {
+            slot: Slot::A,
+            generation: BindingGeneration::new(1).unwrap(),
+        };
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let late_callback = std::rc::Rc::downgrade(&observed);
+        let mut wait = Some(PendingTraversal {
+            request: one,
+            view,
+            receipt: observed,
+            until: Instant::now(),
+        });
+        assert!(!admit_request(Some(two), &mut wait, two).unwrap());
+        assert!(admit_request(Some(two), &mut wait, three).unwrap());
+        assert!(late_callback.upgrade().is_some());
+        assert_eq!(
+            admit_request(Some(two), &mut wait, one).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(wait.is_none());
+        assert!(late_callback.upgrade().is_none());
+        // A fresh session may start its own ID space, not recover the dead receiver.
+        assert!(admit_request(None, &mut wait, one).unwrap());
+        assert!(late_callback.upgrade().is_none());
+    }
+    #[test]
+    fn exact_owner_retirement_supersession_and_deadline() {
+        let a = View {
+            slot: Slot::A,
+            generation: BindingGeneration::new(1).unwrap(),
+        };
+        let b = View { slot: Slot::B, ..a };
+        let reopen = View {
+            generation: BindingGeneration::new(2).unwrap(),
+            ..a
+        };
+        for foreign in [None, Some(b), Some(reopen)] {
+            assert_eq!(
+                traversal_state(a, foreign, None, false, true),
+                Some(Retired)
+            );
+        }
+        assert_eq!(
+            traversal_state(a, Some(a), Some(a), false, true),
+            Some(Retired)
+        );
+        assert_eq!(traversal_state(a, Some(a), Some(b), false, false), None);
+        assert_eq!(
+            traversal_state(a, Some(a), None, true, true),
+            Some(Unconfirmed)
+        );
+        assert_eq!(
+            traversal_state(a, Some(a), None, false, true),
+            Some(Processed)
+        );
+        assert_eq!(
+            traversal_state(reopen, Some(reopen), Some(a), false, false),
+            None
+        );
     }
 }

@@ -269,6 +269,40 @@ fn builtin_navigation_has_only_a_closed_page_discriminant_and_exact_view() {
 }
 
 #[test]
+fn tracked_traversal_is_solicited_typed_and_not_a_document_commit() {
+    use split::TraversalState::*;
+    let (session, request, view) = (id(3), RequestId::new(8).unwrap(), view(Slot::A, 4));
+    let command = message(
+        session,
+        Command::TraverseAndReport(request, view, HistoryDirection::Back),
+    );
+    let mut wire = vec![];
+    split::write_command(&mut wire, &command).unwrap();
+    assert_eq!(wire[0], b't');
+    assert_eq!(
+        split::read_command(&mut wire.as_slice(), session).unwrap(),
+        Some(command)
+    );
+    assert!(split::read_command(&mut wire.as_slice(), id(4)).is_err());
+    *wire.last_mut().unwrap() = 7;
+    assert!(split::read_command(&mut wire.as_slice(), session).is_err());
+    for state in [Processed, Retired, Unconfirmed] {
+        let page = PageEvent::traversal(view, request, state);
+        assert!(PageEvent::new(view, page.field, String::new()).is_err());
+        let reply = message(session, Event::Page(page));
+        let mut wire = vec![];
+        split::write_event(&mut wire, &reply).unwrap();
+        assert!(
+            matches!(split::read_host_packet(&mut wire.as_slice(), &mut credits(session,4)),
+            Ok(Some(HostPacket::Event(m))) if m==reply)
+        );
+        assert!(split::read_host_packet(&mut wire.as_slice(), &mut credits(id(4), 4)).is_err());
+        *wire.last_mut().unwrap() = 0xff;
+        assert!(split::read_host_packet(&mut wire.as_slice(), &mut credits(session, 4)).is_err());
+    }
+}
+
+#[test]
 fn query_history_uses_the_exact_surface_and_a_typed_report_not_text() {
     use split::HistoryAvailability::{Known, Unknown};
 

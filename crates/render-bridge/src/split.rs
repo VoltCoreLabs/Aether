@@ -35,6 +35,7 @@ const MAX_COMMAND_BYTES: usize = SURFACE_BYTES + 8 + 13; // routed input
 const MAX_PAGE_TEXT: usize = crate::MAX_EVENT_BYTES - VIEW_BYTES - 1;
 const HISTORY_PAGE_FIELD: u8 = 5;
 const ACTIVATION_PAGE_FIELD: u8 = 6;
+const TRAVERSAL_PAGE_FIELD: u8 = 7;
 
 macro_rules! id {
     ($name:ident) => {
@@ -264,6 +265,9 @@ pub enum Command {
     /// Dispatch history for the selected binding. Shares the Change request
     /// order; Applied is not a completed navigation or a painted frame.
     History(RequestId, View, HistoryDirection),
+    /// Matching hosts only. Exactly one solicited terminal receipt on a live
+    /// session, or Rejected before dispatch. Not a commit or proof of a move.
+    TraverseAndReport(RequestId, View, HistoryDirection),
     /// Navigate the selected binding on a matching host. Applied means
     /// dispatched, not committed or painted; use that view's Page events.
     Navigate(RequestId, View, BuiltinPage),
@@ -338,6 +342,34 @@ impl ActivationFrame {
     }
 }
 
+/// Whether the host observed the exact native traversal completion. An
+/// out-of-range traversal can complete without moving to another document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TraversalState {
+    Processed,
+    /// The owner retired its wait, not necessarily the actual Servo operation.
+    Retired,
+    /// The terminal observation could not be established within its budget.
+    Unconfirmed,
+}
+impl TraversalState {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Processed => 0,
+            Self::Retired => 1,
+            Self::Unconfirmed => 2,
+        }
+    }
+    fn from_wire(raw: u8) -> io::Result<Self> {
+        match raw {
+            0 => Ok(Self::Processed),
+            1 => Ok(Self::Retired),
+            2 => Ok(Self::Unconfirmed),
+            _ => Err(invalid("invalid traversal result")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageField {
     Title,
@@ -345,6 +377,7 @@ pub enum PageField {
     Load,
     Cursor,
     History(HistoryReport),
+    Traversal(RequestId, TraversalState),
     ActivationFrame(ActivationFrame),
 }
 
@@ -356,6 +389,7 @@ impl PageField {
             Self::Load => 3,
             Self::Cursor => 4,
             Self::History(_) => HISTORY_PAGE_FIELD,
+            Self::Traversal(..) => TRAVERSAL_PAGE_FIELD,
             Self::ActivationFrame(_) => ACTIVATION_PAGE_FIELD,
         }
     }
@@ -391,7 +425,10 @@ impl std::fmt::Debug for PageEvent {
 
 impl PageEvent {
     pub fn new(view: View, field: PageField, text: String) -> io::Result<Self> {
-        if matches!(field, PageField::History(_) | PageField::ActivationFrame(_)) {
+        if matches!(
+            field,
+            PageField::History(_) | PageField::Traversal(..) | PageField::ActivationFrame(_)
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "use a typed AE02 report",
@@ -431,6 +468,14 @@ impl PageEvent {
                 size: tag.surface.size,
                 sequence: tag.sequence,
             }),
+            text: Box::default(),
+        }
+    }
+
+    pub fn traversal(view: View, request: RequestId, state: TraversalState) -> Self {
+        Self {
+            view,
+            field: PageField::Traversal(request, state),
             text: Box::default(),
         }
     }
@@ -567,14 +612,19 @@ pub fn write_command(out: &mut impl Write, packet: &Message<Command>) -> io::Res
                 }
             }
         }
-        Command::History(request, view, direction) => {
+        Command::History(request, view, direction)
+        | Command::TraverseAndReport(request, view, direction) => {
             push_id(&mut body, request.get());
             push_view(&mut body, *view);
             body.push(match direction {
                 HistoryDirection::Back => 0,
                 HistoryDirection::Forward => 1,
             });
-            b'h'
+            if matches!(&packet.body, Command::History(..)) {
+                b'h'
+            } else {
+                b't'
+            }
         }
         Command::Navigate(request, view, page) => {
             push_id(&mut body, request.get());
@@ -653,7 +703,7 @@ pub fn read_command(
             };
             Command::Change(request, change)
         }
-        b'h' => {
+        b'h' | b't' => {
             let request = body.request()?;
             let view = body.view()?;
             let direction = match body.take::<1>()?[0] {
@@ -661,7 +711,11 @@ pub fn read_command(
                 1 => HistoryDirection::Forward,
                 _ => return Err(invalid("invalid AE02 history direction")),
             };
-            Command::History(request, view, direction)
+            if tag == b'h' {
+                Command::History(request, view, direction)
+            } else {
+                Command::TraverseAndReport(request, view, direction)
+            }
         }
         b'n' => {
             let request = body.request()?;
@@ -727,6 +781,15 @@ pub fn write_event(out: &mut impl Write, packet: &Message<Event>) -> io::Result<
                 push_id(&mut body, report.request.get());
                 push_id(&mut body, report.size.get());
                 body.push(report.availability.wire());
+            } else if let PageField::Traversal(request, state) = event.field {
+                if !event.text.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "traversal receipt is not text",
+                    ));
+                }
+                push_id(&mut body, request.get());
+                body.push(state.wire());
             } else if let PageField::ActivationFrame(report) = event.field {
                 if !event.text.is_empty() {
                     return Err(io::Error::new(
@@ -804,6 +867,12 @@ pub fn read_host_packet(
                     request,
                     Surface { view, size },
                     availability,
+                ))
+            } else if field == TRAVERSAL_PAGE_FIELD {
+                Event::Page(PageEvent::traversal(
+                    view,
+                    body.request()?,
+                    TraversalState::from_wire(body.take::<1>()?[0])?,
                 ))
             } else if field == ACTIVATION_PAGE_FIELD {
                 let request = body.request()?;
