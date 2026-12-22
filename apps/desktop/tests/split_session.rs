@@ -3,6 +3,9 @@
 #[path = "../src/engine_session/split_session.rs"]
 mod split_session;
 
+#[path = "split_session/selected_tabs.rs"]
+mod selected_tabs;
+
 use render_bridge::{
     control::Control,
     split::{
