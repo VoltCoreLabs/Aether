@@ -80,12 +80,35 @@ std::wstring sid_text(PSID sid) {
     PWSTR s = nullptr; check(ConvertSidToStringSidW(sid, &s), "SID text");
     LocalMem owner(s); return s;
 }
-std::vector<BYTE> token(HANDLE h, TOKEN_INFORMATION_CLASS what) {
-    DWORD needed = 0;
-    GetTokenInformation(h, what, nullptr, 0, &needed);
-    if (!needed || needed > 65536 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) fail("token size");
-    std::vector<BYTE> result(needed);
-    check(GetTokenInformation(h, what, result.data(), needed, &needed), "token info");
+// Fixed-size token information classes take their actual SDK structures. For
+// variable-size classes, make a single capped query: a failed zero-byte probe
+// is not required to return one particular Windows error.
+template<class T> T fixed_token(HANDLE h, TOKEN_INFORMATION_CLASS what, const char* stage) {
+    T value{}; DWORD actual = 0;
+    check(GetTokenInformation(h, what, &value, sizeof(value), &actual), stage);
+    if (actual != sizeof(value)) fail(stage, ERROR_INVALID_DATA);
+    return value;
+}
+struct TokenData {
+    std::vector<BYTE> bytes;
+    DWORD length;
+    PSID checked_sid(PSID sid, const char* stage) const {
+        const auto start = reinterpret_cast<uintptr_t>(bytes.data()), p = reinterpret_cast<uintptr_t>(sid);
+        // A SID header precedes the optional DWORD subauthorities.
+        constexpr DWORD header = sizeof(SID) - sizeof(DWORD);
+        if (!sid || p < start || p - start > length || length - (p - start) < header)
+            fail(stage, ERROR_INVALID_SID);
+        const auto room = length - (p - start);
+        const auto count = *GetSidSubAuthorityCount(sid);
+        if (GetSidLengthRequired(count) > room || !IsValidSid(sid)) fail(stage, ERROR_INVALID_SID);
+        return sid;
+    }
+};
+TokenData variable_token(HANDLE h, TOKEN_INFORMATION_CLASS what, DWORD minimum, const char* stage) {
+    constexpr DWORD limit = 65536;
+    TokenData result{std::vector<BYTE>(limit), 0};
+    check(GetTokenInformation(h, what, result.bytes.data(), limit, &result.length), stage);
+    if (result.length < minimum || result.length > limit) fail(stage, ERROR_INVALID_DATA);
     return result;
 }
 Handle process_token(HANDLE process) {
@@ -94,13 +117,14 @@ Handle process_token(HANDLE process) {
 }
 bool child_role(HANDLE process, PSID expected = nullptr) {
     auto t = process_token(process);
-    auto app = token(t.get(), TokenIsAppContainer);
-    if (!*reinterpret_cast<const DWORD*>(app.data())) return false;
-    auto sid = token(t.get(), TokenAppContainerSid);
-    const auto actual = reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(sid.data())->TokenAppContainer;
-    auto caps = token(t.get(), TokenCapabilities);
-    return actual && IsValidSid(actual) && (!expected || EqualSid(expected, actual)) &&
-        reinterpret_cast<const TOKEN_GROUPS*>(caps.data())->GroupCount == 0;
+    if (!fixed_token<DWORD>(t.get(), TokenIsAppContainer, "appcontainer token flag")) return false;
+    auto sid = variable_token(t.get(), TokenAppContainerSid, sizeof(TOKEN_APPCONTAINER_INFORMATION),
+                              "appcontainer token SID");
+    auto actual = sid.checked_sid(reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(sid.bytes.data())->TokenAppContainer,
+                                  "appcontainer SID range");
+    auto caps = variable_token(t.get(), TokenCapabilities, sizeof(DWORD), "token capabilities");
+    return (!expected || EqualSid(expected, actual)) &&
+        reinterpret_cast<const TOKEN_GROUPS*>(caps.bytes.data())->GroupCount == 0;
 }
 
 struct Descriptor {
@@ -346,11 +370,12 @@ void hosted_role_probe() {
         checked_env(L"RUNNER_OS") != L"Windows") fail("disposable hosted runner required", ERROR_ACCESS_DENIED);
     const auto temp = checked_env(L"RUNNER_TEMP");
     auto parent = process_token(GetCurrentProcess());
-    const auto user = token(parent.get(), TokenUser);
-    auto owner = sid_text(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid);
-    const auto elevation = token(parent.get(), TokenElevation);
+    const auto user = variable_token(parent.get(), TokenUser, sizeof(TOKEN_USER), "parent token user");
+    auto owner = sid_text(user.checked_sid(reinterpret_cast<const TOKEN_USER*>(user.bytes.data())->User.Sid,
+                                           "parent SID range"));
+    const auto elevation = fixed_token<TOKEN_ELEVATION>(parent.get(), TokenElevation, "parent token elevation");
     std::printf("launcher_elevated=%s (not a child privilege result)\n",
-        reinterpret_cast<const TOKEN_ELEVATION*>(elevation.data())->TokenIsElevated ? "true" : "false");
+        elevation.TokenIsElevated ? "true" : "false");
     const auto run_id = id();
     Profile profile(L"aether.g3."+run_id);
     bool stage_clean = true;
