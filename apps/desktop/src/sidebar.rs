@@ -351,22 +351,11 @@ pub fn preview_width(window_width: f32, page_inset: f32) -> Option<u16> {
 
 /// Titles come from the owned host's title event, never from an address draft.
 pub fn confirmed_tab_title(title: &str) -> String {
-    let label: String = title
-        .chars()
-        .take(160)
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let label = label.trim();
+    let label = crate::chrome_title::display_text(title);
     if label.is_empty() {
         "Вкладка".into()
     } else {
-        label.into()
+        label.into_owned()
     }
 }
 
