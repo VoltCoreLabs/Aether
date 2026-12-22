@@ -139,6 +139,7 @@ enum PageKeyStage {
     FirstFrame,
     Down,
     Up,
+    BeforeResize,
 }
 
 #[derive(Debug, Default)]
@@ -205,7 +206,9 @@ struct PageKeyProgress {
     startup: PageKeyStartup,
     committed_about: bool,
     frames_read: usize,
-    stages: [PageKeyFrames; 3],
+    stages: [PageKeyFrames; 4],
+    before_resize: Option<PageKeyPreResize>,
+    summary_reported: bool,
 }
 
 impl PageKeyProgress {
@@ -237,16 +240,55 @@ impl PageKeyProgress {
         }
     }
 
+    fn take_summary(&mut self) -> Option<String> {
+        (!std::mem::replace(&mut self.summary_reported, true)).then(|| self.summary())
+    }
+
     fn summary(&self) -> String {
-        let [first, down, up] = &self.stages;
+        let [first, down, up, _] = &self.stages;
         // AE01 does not carry a generation. Ordinal counts only stdout frames
         // read during these proof stages, not renderer/viewport epochs.
         format!(
             "AE01 page keys: stage={:?} committed_about={} frames_read={} startup={:?}; \
              last_frame=(ordinal,width,height), no wire generation; \
-             FirstFrame={first:?}; Down={down:?}; Up={up:?}",
-            self.stage, self.committed_about, self.frames_read, self.startup
+             FirstFrame={first:?}; Down={down:?}; Up={up:?}; BeforeResize={:?}",
+            self.stage, self.committed_about, self.frames_read, self.startup, self.before_resize
         )
+    }
+}
+
+fn report_page_key_progress(progress: &Mutex<PageKeyProgress>) {
+    let report = progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take_summary();
+    if let Some(report) = report {
+        eprintln!("{report}");
+    }
+}
+
+#[test]
+fn page_key_read_failure_reports_only_once_before_or_after_local_commit() {
+    for committed_about in [false, true] {
+        let mut progress = PageKeyProgress {
+            stage: Some(PageKeyStage::FirstFrame),
+            committed_about,
+            ..PageKeyProgress::default()
+        };
+        if committed_about {
+            progress.record(PageKeyStage::FirstFrame, (320, 176), Some(None), None);
+        }
+
+        let report = progress.take_summary().expect("first failure report");
+        let observed = usize::from(committed_about);
+        assert!(report.contains(&format!(
+            "stage=Some(FirstFrame) committed_about={committed_about} frames_read={observed}"
+        )));
+        assert!(report.contains(&format!("eligible: {observed}, with_badge: 0")));
+        assert!(
+            progress.take_summary().is_none(),
+            "watchdog cannot report twice"
+        );
     }
 }
 
@@ -323,30 +365,140 @@ fn page_key_navigation_waits_for_the_initial_load_and_history() {
     }
 }
 
+fn page_key_badge_row(rgba: &[u8]) -> Option<usize> {
+    const STRIDE: usize = 320 * 4;
+    // AE01 swaps red and blue. Detect the flat, unique About badge
+    // fill in either channel order, not font shapes or frame counters.
+    const TINT: [[u8; 4]; 2] = [[232, 225, 250, 255], [250, 225, 232, 255]];
+    rgba.as_chunks::<STRIDE>().0.iter().position(|row| {
+        row[36 * 4..126 * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| TINT.contains(pixel))
+            .count()
+            >= 16
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PageKeyPreResize {
+    committed: bool,
+    completed: bool,
+    painted: bool,
+}
+
+impl PageKeyPreResize {
+    fn observe(&mut self, packet: &Packet, about: &str) {
+        use render_bridge::control::PAGE_SCROLL_KEYS_EVENT;
+
+        match packet {
+            Packet::Event(text) => {
+                assert_ne!(
+                    text, PAGE_SCROLL_KEYS_EVENT,
+                    "page keys were advertised twice"
+                );
+                assert!(!text.starts_with("AETHER_ERROR="), "local page failed");
+                if let Some(address) = text.strip_prefix("AETHER_URL=") {
+                    if self.committed {
+                        assert_eq!(address, about, "page navigated before the resize");
+                    }
+                    self.committed |= address == about;
+                }
+                self.completed |= self.committed && text == "AETHER_LOAD=Complete";
+            }
+            Packet::Frame {
+                width,
+                height,
+                rgba,
+            } => {
+                self.painted |= self.committed
+                    && (*width, *height) == FIXED
+                    && page_key_badge_row(rgba).is_some_and(|row| row > 24);
+            }
+        }
+    }
+
+    fn ready(self) -> bool {
+        self.committed && self.completed && self.painted
+    }
+}
+
+fn wait_for_about_before_resize(
+    output: &mut impl Read,
+    about: &str,
+    progress: &Mutex<PageKeyProgress>,
+) {
+    let mut observation = PageKeyPreResize::default();
+    {
+        let mut progress = progress.lock().unwrap();
+        progress.stage = Some(PageKeyStage::BeforeResize);
+        progress.before_resize = Some(observation);
+    }
+    while !observation.ready() {
+        let packet = legacy::read_packet(output).unwrap_or_else(|error| {
+            report_page_key_progress(progress);
+            panic!("AE01 BeforeResize read failed: {:?}", error.kind());
+        });
+        observation.observe(&packet, about);
+        let mut progress = progress.lock().unwrap();
+        progress.committed_about = observation.committed;
+        progress.before_resize = Some(observation);
+    }
+}
+
+#[test]
+fn stable_about_control_needs_both_loaded_origin_and_exact_pixels() {
+    let about = "http://127.0.0.1:41234/about";
+    let other = "http://127.0.0.1:41235/about";
+    let completed = Packet::Event("AETHER_LOAD=Complete".into());
+    let committed = Packet::Event(format!("AETHER_URL={about}"));
+    let mut rgba = vec![0; (FIXED.0 * FIXED.1 * 4) as usize];
+    let row = FIXED.0 as usize * 4 * 25;
+    for x in 36..52 {
+        rgba[row + x * 4..row + x * 4 + 4].copy_from_slice(&[232, 225, 250, 255]);
+    }
+    let painted = Packet::Frame {
+        width: FIXED.0,
+        height: FIXED.1,
+        rgba,
+    };
+    for (first, last) in [(&painted, &completed), (&completed, &painted)] {
+        let mut observation = PageKeyPreResize::default();
+        for packet in [
+            &Packet::Event(format!("AETHER_URL={other}")),
+            &completed,
+            &painted,
+        ] {
+            observation.observe(packet, about);
+        }
+        assert!(!observation.ready());
+        observation.observe(&committed, about);
+        observation.observe(first, about);
+        assert!(!observation.ready());
+        observation.observe(last, about);
+        assert!(observation.ready());
+    }
+}
+
 #[test]
 fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
+    drive_actual_ae01_page_keys(false);
+}
+
+#[test]
+#[ignore = "independent diagnostic control; run by exact test name"]
+fn actual_ae01_page_keys_after_resizing_a_stable_about_document() {
+    drive_actual_ae01_page_keys(true);
+}
+
+fn drive_actual_ae01_page_keys(wait_for_stable_about: bool) {
     use render_bridge::control::{Control, PAGE_SCROLL_KEYS_ARG, PAGE_SCROLL_KEYS_EVENT};
     use std::io::Write as _;
 
     // Servo's default page step subtracts two lines from the viewport.
     // 176 px keeps the built-in page scrollable and its badge in frame.
     const HEIGHT: usize = 176;
-    const STRIDE: usize = 320 * 4;
-    fn badge_row(rgba: &[u8]) -> Option<usize> {
-        // AE01 swaps red and blue. Detect the flat, unique About badge
-        // fill in either channel order, not font shapes or frame counters.
-        const TINT: [[u8; 4]; 2] = [[232, 225, 250, 255], [250, 225, 232, 255]];
-        rgba.as_chunks::<STRIDE>().0.iter().position(|row| {
-            row[36 * 4..126 * 4]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|pixel| TINT.contains(pixel))
-                .count()
-                >= 16
-        })
-    }
-
     let progress = Arc::new(Mutex::new(PageKeyProgress::default()));
     let driver_progress = Arc::clone(&progress);
     run_host_with_deadline_context(
@@ -364,14 +516,24 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
                 input.write_all(&command.encode().unwrap()).unwrap();
                 input.flush().unwrap();
             };
-            send(Control::Resize(320, HEIGHT as u32, 1.));
+            if !wait_for_stable_about {
+                // Keep the original overlap check in the mandatory suite.
+                send(Control::Resize(320, HEIGHT as u32, 1.));
+            }
             send(Control::Navigate(about.clone()));
-            let mut committed = false;
+            if wait_for_stable_about {
+                wait_for_about_before_resize(&mut output, &about, &driver_progress);
+                send(Control::Resize(320, HEIGHT as u32, 1.));
+            }
+            let mut committed = wait_for_stable_about;
             let mut badge_at = |stage, wanted: &dyn Fn(usize) -> bool| {
                 driver_progress.lock().unwrap().stage = Some(stage);
                 loop {
-                    let packet = legacy::read_packet(&mut output)
-                        .unwrap_or_else(|error| panic!("AE01 {stage:?} read failed: {error}"));
+                    let packet = legacy::read_packet(&mut output).unwrap_or_else(|error| {
+                        // The host may exit before the outer watchdog fires.
+                        report_page_key_progress(&driver_progress);
+                        panic!("AE01 {stage:?} read failed: {:?}", error.kind());
+                    });
                     match packet {
                         Packet::Event(text) if text == PAGE_SCROLL_KEYS_EVENT => {
                             panic!("page keys were advertised twice")
@@ -393,7 +555,7 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
                         } => {
                             let eligible_badge =
                                 (width == 320 && height == HEIGHT as u32 && committed)
-                                    .then(|| badge_row(&rgba));
+                                    .then(|| page_key_badge_row(&rgba));
                             let accepted = eligible_badge.flatten().filter(|&row| wanted(row));
                             driver_progress.lock().unwrap().record(
                                 stage,
@@ -417,13 +579,7 @@ fn actual_ae01_page_keys_move_the_same_local_document_down_and_up() {
             drop(input);
             std::io::copy(&mut output, &mut std::io::sink()).unwrap();
         },
-        || {
-            let context = progress
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .summary();
-            eprintln!("{context}");
-        },
+        || report_page_key_progress(&progress),
     );
 }
 
@@ -459,6 +615,7 @@ fn a_default_build_does_not_silently_run_ae01_for_an_ae02_request() {
 
 #[cfg(feature = "split-v2")]
 mod split {
+    mod activation_frames;
     mod tab_availability;
     mod tab_history;
     mod tab_reload;

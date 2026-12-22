@@ -2,6 +2,11 @@
 //! the pointer passes the same rounded-rectangle test used for presentation.
 use gpui::{Bounds, Pixels, Point};
 
+#[path = "viewport_measurement.rs"]
+mod measurement;
+
+pub(super) use measurement::SurfaceMeasurement;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Viewport {
     pub(super) inset: f32,
