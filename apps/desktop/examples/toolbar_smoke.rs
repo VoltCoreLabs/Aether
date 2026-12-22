@@ -8,6 +8,8 @@ mod sidebar_pointer;
 mod sidebar_rail;
 #[path = "toolbar_smoke/startup.rs"]
 mod startup;
+#[path = "toolbar_smoke/tab_context.rs"]
+mod tab_context_smoke;
 
 #[path = "toolbar_smoke/appearance_focus.rs"]
 mod appearance_focus;
@@ -1285,6 +1287,12 @@ async fn check_sidebar(
                 "enter" => {
                     let web = page.focus.clone();
                     assert!(row_focus.as_ref().unwrap().is_focused(window));
+                    tab_context_smoke::keyboard_and_pointer(
+                        &entity,
+                        window,
+                        cx,
+                        hit.expect("row hit point"),
+                    );
                     history_press(window, cx, "enter", None);
                     assert!(web.is_focused(window), "Enter returns focus to WebContent");
                     let close = first_close.as_ref().unwrap();
@@ -1433,6 +1441,7 @@ async fn check_sidebar(
                             side,
                             retained.expect("owned AE01 route"),
                         );
+                        tab_context_smoke::close_and_reopen(&entity, window, cx);
                         return Some(true);
                     }
                     before_resize = page.frame.as_ref().map(|frame| frame.id);

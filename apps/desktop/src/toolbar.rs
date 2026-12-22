@@ -92,7 +92,7 @@ impl Action {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Back => "Назад",
             Self::Forward => "Вперёд",
@@ -102,7 +102,7 @@ impl Action {
         }
     }
 
-    fn bytes(self) -> &'static [u8] {
+    pub(super) fn bytes(self) -> &'static [u8] {
         match self {
             Self::Back => include_bytes!("../../../assets/icons/arrow-left.svg"),
             Self::Forward => include_bytes!("../../../assets/icons/arrow-right.svg"),
