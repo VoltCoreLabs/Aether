@@ -11,7 +11,7 @@ import unittest
 
 from host import BODY, CONNECT, NAME, RESPONSE, Fixture, _certificate_chain, check_config, check_http, owned_socket_id
 
-from inner import UDS, NativeEvidence, safe_guest_failure
+from inner import UDS, AdapterReceipt, NativeEvidence, safe_guest_failure, serve_adapter
 
 
 class FixedEvidence(unittest.TestCase):
@@ -32,6 +32,115 @@ class FixedEvidence(unittest.TestCase):
         self.assertFalse(safe_guest_failure(result.encode().replace(b"nonzero", b"91")))
         self.assertTrue(safe_guest_failure(e.report("zero", 2, [1 << 32]).encode()))
         self.assertTrue(safe_guest_failure(NativeEvidence().report("timeout", 1, [1, 2]).encode()))
+
+
+class AdapterComponent(unittest.IsolatedAsyncioTestCase):
+    async def test_real_owned_two_way_adapter_and_one_rejected_duplicate(self):
+        # Actual TCP on owned loopback as the portable component stand-in for
+        # the fixed UDS leg. This is not a browser or isolation qualification.
+        r = AdapterReceipt()
+        pending = []
+        opens = 0
+
+        async def origin(reader, writer):
+            try:
+                self.assertEqual(await reader.readexactly(4), b"PING")
+                writer.write(b"PONG")
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        def run_origin(reader, writer):
+            pending.append(asyncio.create_task(origin(reader, writer)))
+
+        async with asyncio.timeout(7), await asyncio.start_server(run_origin, "127.0.0.1", 0) as target:
+            async def open_owned():
+                nonlocal opens
+                opens += 1
+                return await asyncio.open_connection("127.0.0.1", target.sockets[0].getsockname()[1])
+
+            def run_adapter(reader, writer):
+                pending.append(asyncio.create_task(serve_adapter(r, open_owned, reader, writer)))
+
+            async with await asyncio.start_server(run_adapter, "127.0.0.1", 0) as front:
+                port = front.sockets[0].getsockname()[1]
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(b"PING")
+                await writer.drain()
+                self.assertEqual(await reader.readexactly(4), b"PONG")
+                writer.close()
+                await writer.wait_closed()
+                await asyncio.gather(*pending)
+                self.assertTrue(r.valid())
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                self.assertEqual(await reader.read(1), b"")
+                writer.close()
+                await writer.wait_closed()
+                await asyncio.gather(*pending)
+        self.assertEqual(opens, 1)
+        self.assertFalse(r.valid())
+        self.assertEqual(r.report(), "guest failure: receipt accepts=many uds_open=1 first=admit cause=duplicate")
+        self.assertTrue(safe_guest_failure(r.report().encode()))
+
+    async def test_first_accept_is_not_a_successful_upstream_open(self):
+        class Peer:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        async def open_owned():
+            raise ConnectionResetError("private detail")
+
+        receipt, writer = AdapterReceipt(), Peer()
+        await serve_adapter(receipt, open_owned, None, writer)
+        self.assertTrue(writer.closed)
+        self.assertFalse(receipt.valid())
+        self.assertFalse(receipt.opened)
+        self.assertEqual(receipt.report(), "guest failure: receipt accepts=one uds_open=0 first=open cause=reset")
+
+    async def test_half_close_failure_after_all_bytes_were_transferred_is_not_success(self):
+        class Peer:
+            def __init__(self, fail):
+                self.fail, self.data, self.closed = fail, bytearray(), False
+
+            def write(self, data):
+                self.data.extend(data)
+
+            async def drain(self):
+                pass
+
+            def can_write_eof(self):
+                return True
+
+            def write_eof(self):
+                if self.fail:
+                    raise BrokenPipeError("private fixture detail")
+
+            def close(self):
+                self.closed = True
+
+        for leg in ("to_browser", "to_relay"):
+            with self.subTest(leg=leg):
+                client_r, target_r = asyncio.StreamReader(), asyncio.StreamReader()
+                client_w, target_w = Peer(leg == "to_browser"), Peer(leg == "to_relay")
+                for reader, data in ((client_r, b"request"), (target_r, b"reply")):
+                    reader.feed_data(data)
+                    reader.feed_eof()
+
+                async def open_owned():
+                    return target_r, target_w
+
+                r = AdapterReceipt()
+                await serve_adapter(r, open_owned, client_r, client_w)
+                self.assertEqual((target_w.data, client_w.data), (b"request", b"reply"))
+                self.assertTrue(client_w.closed and target_w.closed)
+                self.assertFalse(r.valid())
+                summary = r.report().encode()
+                self.assertTrue(safe_guest_failure(summary))
+                self.assertFalse(safe_guest_failure(summary + b" private text"))
+                self.assertEqual(r.first, (leg + "_eof", "brokenpipe"))
 
 
 class FixedMounts(unittest.TestCase):

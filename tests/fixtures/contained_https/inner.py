@@ -57,8 +57,47 @@ class NativeEvidence:
                 f"cause={self.failure.decode('ascii')} ok={count_class(markers)} ancillary={receipt}")
 
 
+# A second local TCP accept is not a second CONNECT or HTTP request. Record
+# the first failing operation before TaskGroup nests exceptions from its legs.
+class AdapterReceipt:
+    def __init__(self):
+        self.accepts = 0
+        self.opened = False
+        self.first = None
+
+    def claim(self):
+        self.accepts = min(2, self.accepts + 1)
+        if self.accepts != 1:
+            self.fail("admit", "duplicate")
+            return False
+        return True
+
+    def fail(self, stage, kind):
+        if self.first is None:
+            self.first = (stage, kind)
+
+    def valid(self):
+        return self.accepts == 1 and self.first is None
+
+    def report(self):
+        stage, kind = self.first or ("none", "none")
+        return f"guest failure: receipt accepts={count_class(self.accepts)} uds_open={int(self.opened)} first={stage} cause={kind}"
+
+
+def io_kind(err):
+    if isinstance(err, BrokenPipeError):
+        return "brokenpipe"
+    if isinstance(err, ConnectionResetError):
+        return "reset"
+    return "os" if isinstance(err, OSError) else "other"
+
+
 def safe_guest_failure(line):
-    if line in (b"guest failure: isolation", b"guest failure: adapter", b"guest failure: receipt"):
+    if re.fullmatch(rb"guest failure: receipt accepts=(?:none|one|many) uds_open=[01] first=(?:none|admit|open|deadline|other|"
+                    rb"(?:to_relay|to_browser)_(?:read|limit|write|drain|eof)) "
+                    rb"cause=(?:none|duplicate|timeout|bounds|brokenpipe|reset|os|other)", line):
+        return True
+    if line in (b"guest failure: isolation", b"guest failure: adapter"):
         return True
     phase = b"|".join((*PHASES, b"unavailable"))
     cause = b"|".join(sorted({*FAILURE_CATEGORIES.values(), b"unavailable"}))
@@ -109,47 +148,66 @@ def check_guest():
             raise RuntimeError("unexpected route outside the namespace")
 
 
-async def copy_limited(reader, writer):
+async def copy_limited(reader, writer, failure=None):
     count = 0
-    while part := await reader.read(8192):
-        count += len(part)
-        if count > MAX_BYTES:
-            raise RuntimeError("fixture stream exceeded limit")
-        writer.write(part)
-        await writer.drain()
-    if writer.can_write_eof():
-        writer.write_eof()
+    stage = "read"
+    try:
+        while part := await reader.read(8192):
+            count += len(part)
+            if count > MAX_BYTES:
+                stage = "limit"
+                raise RuntimeError("fixture stream exceeded limit")
+            stage = "write"
+            writer.write(part)
+            stage = "drain"
+            await writer.drain()
+            stage = "read"
+        stage = "eof"
+        if writer.can_write_eof():
+            writer.write_eof()
+    except Exception as err:
+        if failure is not None:
+            failure(stage, "bounds" if stage == "limit" else io_kind(err))
+        raise
+
+
+async def serve_adapter(receipt, open_owned, reader, writer):
+    upstream = None
+    try:
+        if not receipt.claim():
+            return  # Denied: no second upstream even if bytes are waiting.
+        async with asyncio.timeout(18):
+            try:
+                back, upstream = await open_owned()
+                receipt.opened = True
+            except Exception as err:
+                receipt.fail("open", io_kind(err))
+                raise
+            async with asyncio.TaskGroup() as group:
+                group.create_task(copy_limited(reader, upstream, lambda s, k: receipt.fail("to_relay_" + s, k)))
+                group.create_task(copy_limited(back, writer, lambda s, k: receipt.fail("to_browser_" + s, k)))
+    except TimeoutError:
+        receipt.fail("deadline", "timeout")
+    except Exception:
+        receipt.fail("other", "other")  # First precise leaf, if any, is preserved.
+    finally:
+        writer.close()
+        if upstream:
+            upstream.close()
 
 
 async def main():
     Path(os.environ["HOME"]).mkdir(mode=0o700)
     runtime = Path("/tmp/owned-xdg")
     runtime.mkdir(mode=0o700)
-    admitted = 0
-    failures = []
+    receipt = AdapterReceipt()
     handlers = set()
 
-    async def accept(reader, writer):
-        nonlocal admitted
-        admitted += 1
-        upstream = None
-        try:
-            if admitted != 1:
-                raise RuntimeError("duplicate proxy connection")
-            async with asyncio.timeout(18):
-                back, upstream = await asyncio.open_unix_connection(UDS, limit=16384)
-                async with asyncio.TaskGroup() as group:
-                    group.create_task(copy_limited(reader, upstream))
-                    group.create_task(copy_limited(back, writer))
-        except Exception:
-            failures.append(True)
-        finally:
-            writer.close()
-            if upstream:
-                upstream.close()
+    def open_owned():
+        return asyncio.open_unix_connection(UDS, limit=16384)
 
     def schedule(reader, writer):
-        work = asyncio.create_task(accept(reader, writer))
+        work = asyncio.create_task(serve_adapter(receipt, open_owned, reader, writer))
         handlers.add(work)
         work.add_done_callback(handlers.discard)
 
@@ -199,8 +257,8 @@ async def main():
         if rc != 0 or markers != 1 or len(ancillary) != 1 or ancillary[0] > 0xFFFFFFFF:
             print(evidence.report("nonzero" if rc else "zero", markers, ancillary), flush=True)
             raise RuntimeError("native fixture failed")
-        if admitted != 1 or failures:
-            print("guest failure: receipt", flush=True)
+        if not receipt.valid():
+            print(receipt.report(), flush=True)
             raise RuntimeError("single-channel check failed")
     print(f"guest: ancillary_cancelled={ancillary[0]}")
     print("guest: uid_nonroot caps_zero nnp lo_only no_direct_route single_fixture_socket title_pixels")
