@@ -36,3 +36,15 @@ jobs:
         run: |
           cargo deny --config deny.toml check
           cargo deny --manifest-path apps/engine-host/Cargo.toml --config deny.toml check
+
+  windows-contained-role:
+    name: Disposable Windows AppContainer role
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the isolated fixture, not the production engine
+        shell: pwsh
+        run: ./scripts/dev/test-windows-contained-role.ps1 -RunDisposableHosted

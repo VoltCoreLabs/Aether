@@ -1,0 +1,379 @@
+// Windows G3 test-only OS-role qualification. No existing profile, site or external service.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <userenv.h>
+#include <objbase.h>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+struct Failure { const char* stage; DWORD code; };
+[[noreturn]] void fail(const char* stage, DWORD code = GetLastError()) { throw Failure{stage, code}; }
+void check(BOOL ok, const char* stage) { if (!ok) fail(stage); }
+void hr(HRESULT value, const char* stage) { if (value != S_OK) fail(stage, static_cast<DWORD>(value)); }
+
+class Handle {
+public:
+    explicit Handle(HANDLE value = nullptr) : h(value) {}
+    ~Handle() { reset(); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    HANDLE get() const { return h; }
+    void reset(HANDLE value = nullptr) {
+        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = value;
+    }
+private:
+    HANDLE h;
+};
+
+class Socket {
+public:
+    Socket() : s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) {
+        if (s == INVALID_SOCKET) fail("socket", WSAGetLastError());
+    }
+    ~Socket() { closesocket(s); }
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    SOCKET s;
+};
+class Winsock {
+public:
+    Winsock() { WSADATA data{}; const int error = WSAStartup(MAKEWORD(2, 2), &data);
+        if (error) fail("winsock", error); }
+    ~Winsock() { WSACleanup(); }
+};
+
+std::wstring checked_env(const wchar_t* name) {
+    wchar_t text[32768];
+    const DWORD n = GetEnvironmentVariableW(name, text, ARRAYSIZE(text));
+    if (!n || n >= ARRAYSIZE(text)) fail("environment");
+    return std::wstring(text, n);
+}
+std::wstring this_exe() {
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!n || n >= ARRAYSIZE(path)) fail("module path");
+    return std::wstring(path, n);
+}
+std::wstring id() {
+    GUID v{}; hr(CoCreateGuid(&v), "unique id");
+    wchar_t b[39]{}; check(StringFromGUID2(v, b, ARRAYSIZE(b)) == 39, "GUID");
+    return std::wstring(b + 1, 36);
+}
+struct LocalFreeFn { void operator()(void* p) const { if (p) LocalFree(p); } };
+using LocalMem = std::unique_ptr<void, LocalFreeFn>;
+std::wstring sid_text(PSID sid) {
+    PWSTR s = nullptr; check(ConvertSidToStringSidW(sid, &s), "SID text");
+    LocalMem owner(s); return s;
+}
+std::vector<BYTE> token(HANDLE h, TOKEN_INFORMATION_CLASS what) {
+    DWORD needed = 0;
+    GetTokenInformation(h, what, nullptr, 0, &needed);
+    if (!needed || needed > 65536 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) fail("token size");
+    std::vector<BYTE> result(needed);
+    check(GetTokenInformation(h, what, result.data(), needed, &needed), "token info");
+    return result;
+}
+Handle process_token(HANDLE process) {
+    HANDLE value = nullptr; check(OpenProcessToken(process, TOKEN_QUERY, &value), "open token");
+    return Handle(value);
+}
+bool child_role(HANDLE process, PSID expected = nullptr) {
+    auto t = process_token(process);
+    auto app = token(t.get(), TokenIsAppContainer);
+    if (!*reinterpret_cast<const DWORD*>(app.data())) return false;
+    auto sid = token(t.get(), TokenAppContainerSid);
+    const auto actual = reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(sid.data())->TokenAppContainer;
+    auto caps = token(t.get(), TokenCapabilities);
+    return actual && IsValidSid(actual) && (!expected || EqualSid(expected, actual)) &&
+        reinterpret_cast<const TOKEN_GROUPS*>(caps.data())->GroupCount == 0;
+}
+
+struct Descriptor {
+    LocalMem owner;
+    SECURITY_ATTRIBUTES sa{};
+    explicit Descriptor(const std::wstring& acl) {
+        PSECURITY_DESCRIPTOR p = nullptr;
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &p, nullptr), "test ACL");
+        owner.reset(p); sa = {sizeof(sa), p, FALSE};
+    }
+    void apply_to_owned_copy(const std::wstring& path) const {
+        BOOL present{}, def{}; PACL dacl = nullptr;
+        check(GetSecurityDescriptorDacl(owner.get(), &present, &dacl, &def), "test DACL");
+        if (!present || !dacl) fail("invalid test DACL", ERROR_INVALID_ACL);
+        const DWORD error = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+        if (error) fail("set owned executable ACL", error);
+    }
+};
+class Profile {
+public:
+    const std::wstring name;
+    PSID sid = nullptr;
+    explicit Profile(std::wstring n) : name(std::move(n)) {
+        // A collision or partial error never gives this harness ownership of an existing profile.
+        hr(CreateAppContainerProfile(name.c_str(), L"Aether CI role", L"Disposable CI fixture", nullptr, 0, &sid), "create unique profile");
+        owned = true;
+    }
+    ~Profile() { if (owned && !attempted) (void)close(); if (sid) FreeSid(sid); }
+    Profile(const Profile&) = delete;
+    Profile& operator=(const Profile&) = delete;
+    bool close() {
+        if (!owned) return true;
+        attempted = true;
+        const HRESULT first = DeleteAppContainerProfile(name.c_str());
+        // Userenv documents retrying an incomplete deletion. Never try other names.
+        if (first != S_OK && DeleteAppContainerProfile(name.c_str()) != S_OK) return false;
+        owned = false; return true;
+    }
+private:
+    bool owned = false, attempted = false;
+};
+class Stage {
+public:
+    const std::wstring dir, exe, sentinel;
+    bool copied = false, seeded = false;
+    Stage(const std::wstring& d, SECURITY_ATTRIBUTES* sa)
+        : dir(d), exe(d + L"\\role.exe"), sentinel(d + L"\\denied.fixture") {
+        // CREATE_NEW directory, never reuse or modify an existing directory.
+        check(CreateDirectoryW(d.c_str(), sa), "create unique stage");
+    }
+    ~Stage() { (void)close(); }
+    Stage(const Stage&) = delete;
+    Stage& operator=(const Stage&) = delete;
+    bool close() {
+        if (seeded && DeleteFileW(sentinel.c_str())) seeded = false;
+        if (copied && DeleteFileW(exe.c_str())) copied = false;
+        if (!seeded && !copied && open && RemoveDirectoryW(dir.c_str())) open = false;
+        return !open;
+    }
+private:
+    bool open = true;
+};
+
+class Attributes {
+public:
+    Attributes() {
+        SIZE_T n = 0; InitializeProcThreadAttributeList(nullptr, 3, 0, &n);
+        if (!n || n > 65536) fail("attribute size");
+        bytes.resize(n); list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(bytes.data());
+        check(InitializeProcThreadAttributeList(list, 3, 0, &n), "initialize attribute list");
+    }
+    ~Attributes() { DeleteProcThreadAttributeList(list); }
+    Attributes(const Attributes&) = delete;
+    Attributes& operator=(const Attributes&) = delete;
+    void add(DWORD_PTR key, void* value, SIZE_T length) {
+        check(UpdateProcThreadAttribute(list, 0, key, value, length, nullptr, nullptr), "child attributes");
+    }
+    LPPROC_THREAD_ATTRIBUTE_LIST list{};
+private:
+    std::vector<BYTE> bytes;
+};
+sockaddr_in local_address(unsigned short port) {
+    sockaddr_in v{}; v.sin_family = AF_INET;
+    v.sin_addr.s_addr = htonl(INADDR_LOOPBACK); v.sin_port = htons(port);
+    return v;
+}
+unsigned short server_port(Socket& server) {
+    auto addr = local_address(0);
+    if (bind(server.s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ||
+        listen(server.s, 2)) fail("owned loopback listener", WSAGetLastError());
+    int n = sizeof(addr);
+    if (getsockname(server.s, reinterpret_cast<sockaddr*>(&addr), &n) ||
+        n != static_cast<int>(sizeof(addr)) || !addr.sin_port) fail("listener port", WSAGetLastError());
+    Socket client;
+    if (connect(client.s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) fail("parent loopback control", WSAGetLastError());
+    auto peer = accept(server.s, nullptr, nullptr);
+    if (peer == INVALID_SOCKET) fail("parent accept", WSAGetLastError());
+    closesocket(peer); return ntohs(addr.sin_port);
+}
+void write_exact(HANDLE to, const void* data, DWORD size) {
+    DWORD n = 0; check(WriteFile(to, data, size, &n, nullptr) && n == size, "bounded write");
+}
+void read_exact(HANDLE from, void* data, DWORD size) {
+    DWORD n = 0; check(ReadFile(from, data, size, &n, nullptr) && n == size, "bounded read");
+}
+struct Reply { GUID challenge; DWORD file_error; int net_error; };
+static_assert(sizeof(Reply) == 24);
+unsigned long long decimal(const wchar_t* s) {
+    if (!s || !*s) fail("invalid numeric argument", ERROR_INVALID_PARAMETER);
+    unsigned long long value = 0;
+    for (; *s; ++s) {
+        if (*s < L'0' || *s > L'9') fail("invalid numeric argument", ERROR_INVALID_PARAMETER);
+        unsigned digit = *s - L'0';
+        if (value > (std::numeric_limits<unsigned long long>::max() - digit) / 10) fail("numeric overflow", ERROR_INVALID_PARAMETER);
+        value = value * 10 + digit;
+    }
+    return value;
+}
+int child(const wchar_t* pipe_arg, const wchar_t* port_arg) {
+    if (!child_role(GetCurrentProcess())) fail("uncontained child", ERROR_ACCESS_DENIED);
+    for (DWORD id : {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
+        HANDLE stdio = GetStdHandle(id); DWORD flags = 0;
+        if (stdio && stdio != INVALID_HANDLE_VALUE && GetHandleInformation(stdio, &flags))
+            fail("unexpected inherited standard handle", ERROR_INVALID_HANDLE);
+    }
+    const auto raw = decimal(pipe_arg), port = decimal(port_arg);
+    if (!raw || !port || port > 65535) fail("invalid challenge endpoint", ERROR_INVALID_PARAMETER);
+    Handle channel(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw)));
+    if (GetFileType(channel.get()) != FILE_TYPE_PIPE) fail("expected private pipe", ERROR_INVALID_HANDLE);
+    Reply reply{}; read_exact(channel.get(), &reply.challenge, sizeof(GUID));
+    const auto exe = this_exe(); const auto base = exe.find_last_of(L"\\/");
+    if (base == std::wstring::npos) fail("owned child path", ERROR_INVALID_NAME);
+    const auto fixture = exe.substr(0, base + 1) + L"denied.fixture";
+    Handle f(CreateFileW(fixture.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    reply.file_error = f.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    Winsock w; auto addr = local_address(static_cast<unsigned short>(port));
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { reply.net_error = WSAGetLastError(); }
+    else {
+        reply.net_error = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ? WSAGetLastError() : 0;
+        closesocket(s);
+    }
+    write_exact(channel.get(), &reply, sizeof(reply)); return 0;
+}
+void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl, unsigned short port,
+               const std::wstring& run_id) {
+    std::wstring pipe_name = L"\\\\.\\pipe\\LOCAL\\aether-g3-" + run_id;
+    Handle server(CreateNamedPipeW(pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 512, 512, 0, &owner_acl.sa));
+    if (server.get() == INVALID_HANDLE_VALUE) fail("create owned duplex pipe");
+    SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    Handle client(CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        &inheritable, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, nullptr));
+    if (client.get() == INVALID_HANDLE_VALUE) fail("open owned duplex pipe");
+    if (!ConnectNamedPipe(server.get(), nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) fail("connect owned pipe");
+
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    if (!job.get()) fail("create child job");
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
+    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    lim.BasicLimitInformation.ActiveProcessLimit = 1;
+    check(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &lim, sizeof(lim)), "restrict child job");
+    Attributes attrs;
+    HANDLE allowed = client.get(), owner_job = job.get();
+    SECURITY_CAPABILITIES caps{}; caps.AppContainerSid = profile.sid;
+    attrs.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps));
+    attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &allowed, sizeof(allowed));
+    // Atomic at process creation: even an interrupt before ResumeThread cannot orphan the child.
+    attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &owner_job, sizeof(owner_job));
+    STARTUPINFOEXW si{}; si.StartupInfo.cb = sizeof(si); si.lpAttributeList = attrs.list;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES; // All three null; the private handle is not stdio.
+    PROCESS_INFORMATION pi{};
+    // No parent environment (tokens, credentials, proxy settings) is inherited.
+    const std::wstring system_root = checked_env(L"SystemRoot");
+    std::wstring env = L"SystemRoot=" + system_root; env.push_back(0); env.push_back(0);
+    std::wstring cmd = L"\""+stage.exe+L"\" --child "+std::to_wstring(reinterpret_cast<uintptr_t>(allowed))+L" "+std::to_wstring(port);
+    check(CreateProcessW(stage.exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT |
+        CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW, env.data(), stage.dir.c_str(),
+        &si.StartupInfo, &pi), "create contained child");
+    Handle process(pi.hProcess), thread(pi.hThread);
+    try {
+        client.reset(); BOOL member = FALSE;
+        check(IsProcessInJob(process.get(), job.get(), &member) && member, "child job identity");
+        if (!child_role(process.get(), profile.sid)) fail("child token mismatch", ERROR_ACCESS_DENIED);
+        GUID nonce{}; hr(CoCreateGuid(&nonce), "channel challenge");
+        write_exact(server.get(), &nonce, sizeof(nonce));
+        if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) fail("resume contained child");
+        if (WaitForSingleObject(process.get(), 10000) != WAIT_OBJECT_0) fail("contained child deadline", WAIT_TIMEOUT);
+        DWORD code{}; check(GetExitCodeProcess(process.get(), &code), "child exit status");
+        if (code != 0) fail("contained child result", code);
+        DWORD available{}; check(PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, nullptr), "private response size");
+        if (available != sizeof(Reply)) fail("unexpected private response", ERROR_INVALID_DATA);
+        Reply reply{}; read_exact(server.get(), &reply, sizeof(reply));
+        if (std::memcmp(&reply.challenge, &nonce, sizeof(nonce))) fail("private channel mismatch", ERROR_INVALID_DATA);
+        // ENOENT, reset, timeout and missing listener are not evidence of a denied capability.
+        if (reply.file_error != ERROR_ACCESS_DENIED) fail("expected synthetic file denial", reply.file_error);
+        if (reply.net_error != WSAEACCES) fail("expected own loopback denial", static_cast<DWORD>(reply.net_error));
+        std::puts("contained-child: token_appcontainer=true exact_sid=true capabilities=0 one_ipc_roundtrip=true file_access_denied=true loopback_access_denied=true");
+    } catch (...) {
+        // Only this process is in the one-child job. Do not proceed to profile cleanup before reaping it.
+        (void)TerminateJobObject(job.get(), 3); job.reset();
+        if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) fail("child reap unconfirmed", WAIT_TIMEOUT);
+        throw;
+    }
+}
+void scenario(Stage& s, const Profile& profile, const std::wstring& run_id,
+              Descriptor& allowed, Descriptor& owner_only) {
+    check(CopyFileW(this_exe().c_str(), s.exe.c_str(), TRUE), "stage owned child executable");
+    s.copied = true; allowed.apply_to_owned_copy(s.exe);
+    constexpr char marker[] = "AETHER-G3-FIXTURE";
+    {
+        Handle f(CreateFileW(s.sentinel.c_str(), GENERIC_WRITE, 0, &owner_only.sa,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (f.get() == INVALID_HANDLE_VALUE) fail("create synthetic sentinel");
+        s.seeded = true; write_exact(f.get(),marker,sizeof(marker));
+    }
+    {
+        Handle f(CreateFileW(s.sentinel.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (f.get() == INVALID_HANDLE_VALUE) fail("parent synthetic file control");
+        char read[sizeof(marker)]{}; read_exact(f.get(), read, sizeof(read));
+        if (std::memcmp(read, marker, sizeof(read))) fail("parent fixture mismatch", ERROR_INVALID_DATA);
+    }
+    Winsock w; Socket listener; auto port = server_port(listener);
+    run_child(s, profile, owner_only, port, run_id);
+}
+void hosted_role_probe() {
+    // Refuse the owner PC, self-hosted runners and manual script invocations by default.
+    if (checked_env(L"GITHUB_ACTIONS") != L"true" || checked_env(L"RUNNER_ENVIRONMENT") != L"github-hosted" ||
+        checked_env(L"RUNNER_OS") != L"Windows") fail("disposable hosted runner required", ERROR_ACCESS_DENIED);
+    const auto temp = checked_env(L"RUNNER_TEMP");
+    auto parent = process_token(GetCurrentProcess());
+    const auto user = token(parent.get(), TokenUser);
+    auto owner = sid_text(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid);
+    const auto elevation = token(parent.get(), TokenElevation);
+    std::printf("launcher_elevated=%s (not a child privilege result)\n",
+        reinterpret_cast<const TOKEN_ELEVATION*>(elevation.data())->TokenIsElevated ? "true" : "false");
+    const auto run_id = id();
+    Profile profile(L"aether.g3."+run_id);
+    bool stage_clean = true;
+    try {
+        std::wstring owner_sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;" + owner + L")";
+        Descriptor owner_only(owner_sddl);
+        // Only on the test's new staging directory and new executable, never on a pre-existing OS path.
+        Descriptor allowed(owner_sddl + L"(A;;GRGX;;;" + sid_text(profile.sid) + L")");
+        Stage stage(temp + L"\\aether-g3-"+run_id, &allowed.sa);
+        try { scenario(stage, profile, run_id, allowed, owner_only); }
+        catch (...) { stage_clean = stage.close(); throw; }
+        stage_clean = stage.close();
+        if (!stage_clean) fail("owned staging cleanup", ERROR_DIR_NOT_EMPTY);
+    } catch (...) {
+        const bool prof_clean = profile.close();
+        std::printf("cleanup_after_failure: staged_files_removed=%s profile_delete_confirmed=%s\n",
+            stage_clean ? "true" : "false", prof_clean ? "true" : "false");
+        throw;
+    }
+    if (!profile.close()) fail("unique profile cleanup unconfirmed", ERROR_CANNOT_MAKE);
+    std::puts("cleanup: staged_files_removed=true profile_delete_confirmed=true");
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        if (argc == 4 && std::wstring(argv[1]) == L"--child") return child(argv[2], argv[3]);
+        if (argc == 2 && std::wstring(argv[1]) == L"--owned-hosted-role-test") {
+            hosted_role_probe(); return 0;
+        }
+        return 2;
+    } catch (const Failure& error) {
+        std::fprintf(stderr, "contained-role failure: %s (%lu)\n", error.stage, error.code);
+        return 1;
+    } catch (...) {
+        std::fputs("contained-role failure: fixture internal error\n", stderr); return 1;
+    }
+}
