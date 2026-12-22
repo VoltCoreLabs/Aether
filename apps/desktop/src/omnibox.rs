@@ -26,6 +26,10 @@ pub enum EditKey {
     Right,
     Home,
     End,
+    SelectLeft,
+    SelectRight,
+    SelectHome,
+    SelectEnd,
     Backspace,
     Delete,
 }
@@ -36,6 +40,27 @@ enum Caret {
     End,
     At(usize),
     All,
+    Range {
+        anchor: usize,
+        head: usize,
+    },
+}
+
+impl Caret {
+    /// Keep direction, even when the head crosses its original anchor. A new
+    /// confirmed string may have different length or grapheme boundaries.
+    fn endpoints(&self, text: &str) -> (usize, usize) {
+        let snap = |byte| GraphemeSide::Before.snap(text, byte);
+        match *self {
+            Self::End => (text.len(), text.len()),
+            Self::At(byte) => {
+                let byte = snap(byte);
+                (byte, byte)
+            }
+            Self::All => (0, text.len()),
+            Self::Range { anchor, head } => (snap(anchor), snap(head)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,15 +125,13 @@ impl Editor {
     }
 
     pub fn selection(&self, confirmed: &str) -> Range<usize> {
-        let text = self.value(confirmed);
-        match self.caret {
-            Caret::End => text.len()..text.len(),
-            Caret::At(byte) => {
-                let byte = GraphemeSide::Before.snap(text, byte);
-                byte..byte
-            }
-            Caret::All => 0..text.len(),
-        }
+        let (anchor, head) = self.caret.endpoints(self.value(confirmed));
+        anchor.min(head)..anchor.max(head)
+    }
+
+    /// The moving edge to keep in view, including when selecting backwards.
+    pub fn selection_head(&self, confirmed: &str) -> usize {
+        self.caret.endpoints(self.value(confirmed)).1
     }
 
     pub fn insert(&mut self, confirmed: &str, text: &str) {
@@ -134,8 +157,9 @@ impl Editor {
     }
 
     pub fn edit(&mut self, confirmed: &str, key: EditKey) {
-        let selection = self.selection(confirmed);
         let text = self.value(confirmed);
+        let (anchor, head) = self.caret.endpoints(text);
+        let selection = anchor.min(head)..anchor.max(head);
         let previous = || GraphemeSide::Before.adjacent(text, selection.start);
         let next = || GraphemeSide::After.adjacent(text, selection.end);
         self.caret = match key {
@@ -145,6 +169,19 @@ impl Editor {
             EditKey::Right => Caret::At(next()),
             EditKey::Home => Caret::At(0),
             EditKey::End => Caret::End,
+            EditKey::SelectLeft => Caret::Range {
+                anchor,
+                head: GraphemeSide::Before.adjacent(text, head),
+            },
+            EditKey::SelectRight => Caret::Range {
+                anchor,
+                head: GraphemeSide::After.adjacent(text, head),
+            },
+            EditKey::SelectHome => Caret::Range { anchor, head: 0 },
+            EditKey::SelectEnd => Caret::Range {
+                anchor,
+                head: text.len(),
+            },
             EditKey::Backspace | EditKey::Delete => {
                 let removed = match (selection.is_empty(), key) {
                     (true, EditKey::Backspace) => previous()..selection.end,
