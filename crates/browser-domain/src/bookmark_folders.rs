@@ -1,7 +1,7 @@
 //! In-memory, profile-local bookmark tree with inert HTTP(S) targets.
 //!
-//! Separate from the workspace tree for open tabs. No navigation, storage or
-//! import. Explicit HTML export returns text without writing any files.
+//! Separate from the workspace tree for open tabs. HTML interchange works on
+//! supplied text only, without navigation, storage or any filesystem access.
 
 use std::{
     cell::Cell,
@@ -13,8 +13,10 @@ use std::{
 use url::Url;
 
 mod html_export;
+mod html_import;
 
 pub use html_export::BookmarkExportError;
+pub use html_import::BookmarkImportError;
 
 use super::{BrowserState, Profile, ProfileId, ProfileMode, move_before, normalized_name};
 
@@ -308,6 +310,37 @@ impl BookmarkFolders {
         let from = position(id)?;
         let to = before.map(position).transpose()?.unwrap_or(order.len());
         self.order_mut(parent)?.reorder_folders(from, to);
+        Ok(())
+    }
+
+    /// Place a saved page before a page or folder in the same sibling list.
+    /// No anchor appends the page; using itself is a validated no-op. Folder
+    /// order, parent links, titles and targets do not change.
+    pub fn reorder_page(
+        &mut self,
+        state: &BrowserState,
+        id: BookmarkId,
+        expected_parent: Option<BookmarkFolderId>,
+        before: Option<BookmarkItem>,
+    ) -> Result<(), BookmarkFolderError> {
+        let order = self.items(state, expected_parent)?;
+        let position = |item: BookmarkItem| {
+            order
+                .iter()
+                .position(|&sibling| sibling == item)
+                .ok_or_else(|| match item {
+                    BookmarkItem::Page(id) if !self.pages.contains_key(&id) => {
+                        BookmarkFolderError::PageNotFound
+                    }
+                    BookmarkItem::Folder(id) if !self.folders.contains_key(&id) => {
+                        BookmarkFolderError::FolderNotFound
+                    }
+                    _ => BookmarkFolderError::DifferentParent,
+                })
+        };
+        let from = position(BookmarkItem::Page(id))?;
+        let to = before.map(position).transpose()?.unwrap_or(order.len());
+        move_before(&mut self.order_mut(expected_parent)?.items, from, to);
         Ok(())
     }
 

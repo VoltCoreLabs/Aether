@@ -1928,13 +1928,10 @@ impl StartPage {
                                     {
                                         this.page_zoom = percent;
                                     }
-                                } else if let Some(error) = s.strip_prefix("AETHER_ERROR=") {
-                                    this.loading = false;
-                                    this.status = format!("Ошибка Servo: {error}");
                                 } else if let Some(cursor) = cursor_style(&s) {
                                     this.cursor = cursor;
                                 } else {
-                                    this.status = s;
+                                    stock_notice::apply(&s, &mut this.status, &mut this.loading);
                                 }
                             }
                             Packet::Frame {
@@ -2072,6 +2069,9 @@ fn allows_local_navigation(current: &url::Url, target: &url::Url) -> bool {
 fn servo_wheel_delta(delta: Pixels) -> f32 {
     f32::from(delta)
 }
+
+#[path = "stock_notice.rs"]
+mod stock_notice;
 
 fn cursor_style(event: &str) -> Option<gpui::CursorStyle> {
     use gpui::CursorStyle as G;
