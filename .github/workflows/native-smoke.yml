@@ -745,6 +745,31 @@ jobs:
           xvfb-run -a cargo run --locked --example fixture
           xvfb-run -a cargo run --locked --example resize
           xvfb-run -a cargo run --locked -p engine-servo --example multi_view
+      - name: Verify resource routing in two fresh Servo WebViews
+        working-directory: apps/engine-host
+        timeout-minutes: 10
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          NO_PROXY: '127.0.0.1'
+          AETHER_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+          echo "Aether resource routing os=$RUNNER_OS pr_head=$AETHER_PR_HEAD_SHA checkout=$(git rev-parse HEAD)"
+          out="$RUNNER_TEMP/aether-resource-route.txt"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # The ordinary native host step staged this checkout's matched ANGLE DLLs.
+            test -f target/debug/libEGL.dll
+              test -f target/debug/libGLESv2.dll
+            export PATH="$PWD/target/debug:$PATH"
+            MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '..\..\scripts\dev\engine-cargo-v143.cmd' \
+              test --locked -p engine-servo --features servo/no-wgl --test resource_route_generation \
+              -- --ignored --nocapture --test-threads=1 | tee "$out"
+          else
+            xvfb-run -a cargo test --locked -p engine-servo --test resource_route_generation \
+              -- --ignored --nocapture --test-threads=1 | tee "$out"
+          fi
+          grep -F 'Aether resource routing: distinct fresh views; B received; A cancelled; ancillary cancelled; direct connections=0' "$out"
       - name: Verify live local Servo surfaces and slot selection
         if: runner.os == 'Linux'
         working-directory: apps/engine-host
