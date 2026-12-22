@@ -195,12 +195,16 @@ impl Engine {
     }
 
     /// Pump pending screenshot paint without making a second RGBA copy.
-    pub fn paint_pending_screenshot(&self) {
+    /// The result records a paint call, not readiness or screenshot completion.
+    pub fn paint_pending_screenshot(&self) -> bool {
         if let Some(view) = self.visible_view()
             && self.probe.frame.get() == FrameState::Ready
         {
             self.probe.frame.set(FrameState::Consumed);
             view.paint();
+            true
+        } else {
+            false
         }
     }
 

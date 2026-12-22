@@ -132,6 +132,9 @@ fn stream() {
                 }
                 Control::Navigate(value) => {
                     let accepted = url::Url::parse(&value).is_ok_and(|url| engine.navigate(url));
+                    if accepted {
+                        resize.note_navigation();
+                    }
                     if !accepted
                         && write_event(
                             "AETHER_ERROR=Доступны только страницы локального сервера Aether"
@@ -221,8 +224,8 @@ fn stream_frame(engine: &engine_servo::Engine, resize: &mut ResizePaint) -> io::
             "could not request the current resize paint",
         ));
     }
-    if resize.can_pump(Instant::now()) {
-        engine.paint_pending_screenshot();
+    if resize.can_pump(Instant::now()) && engine.paint_pending_screenshot() {
+        resize.note_ready_paint_called();
     }
     match resize.output(Instant::now()).map_err(io::Error::other)? {
         Output::Waiting => Ok(()),
