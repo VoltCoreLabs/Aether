@@ -15,8 +15,9 @@ use std::{
 
 use async_channel::{Receiver as AsyncReceiver, Sender};
 use render_bridge::split::{
-    self, BindingGeneration, Change, Command, Event, Extent, Frame, FrameCredits, FrameTag,
-    HostPacket, Message, RoutedInput, SessionId, SizeGeneration, Slot, Surface, View,
+    self, ActivationFrame, BindingGeneration, Change, Command, Event, Extent, Frame, FrameCredits,
+    FrameTag, HostPacket, Message, PageField, RoutedInput, SessionId, SizeGeneration, Slot,
+    Surface, View,
 };
 
 pub(crate) const WIDTH: u32 = 320;
@@ -25,6 +26,7 @@ pub(crate) const LANE_CAPACITY: usize = 16;
 const HELLO_LIMIT: Duration = Duration::from_secs(20);
 const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
+const ACTIVATION_TIMEOUT: &str = "AE02 activation payload deadline expired";
 
 #[derive(Clone, Copy)]
 pub(crate) struct PipeMode {
@@ -71,6 +73,7 @@ pub(crate) enum Notice {
 }
 
 pub(crate) struct Lease {
+    activation: Option<ActivationFrame>,
     frame: Frame,
     release: SyncSender<()>,
 }
@@ -82,7 +85,24 @@ impl Lease {
         self,
         use_frame: impl FnOnce(Frame) -> io::Result<()>,
     ) -> io::Result<()> {
-        use_frame(self.frame)?;
+        self.transfer_selected(|activation, frame| {
+            if activation.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an activation lease requires the selected tab owner",
+                ));
+            }
+            use_frame(frame)
+        })
+    }
+
+    /// The prefix and its immediate validated F share this one handoff.
+    /// The tab owner, not the wire reader, knows the current Open/Select/Close.
+    pub(crate) fn transfer_selected(
+        self,
+        use_frame: impl FnOnce(Option<ActivationFrame>, Frame) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use_frame(self.activation, self.frame)?;
         self.release.send(()).map_err(|_| closed())
     }
 }
@@ -94,7 +114,8 @@ enum WriteRequest {
 }
 
 enum Signal {
-    Hello,
+    Ready,
+    ActivationBy(Instant),
     Read(io::Result<()>),
     Wrote(io::Result<()>),
     Stop,
@@ -115,7 +136,9 @@ impl Client {
         }
         let unsupported = match command {
             Command::Change(_, Change::Resize(..)) => true,
-            Command::Change(_, Change::Close(_)) => !self.selected_tabs,
+            Command::Change(_, Change::Close(_)) | Command::RequestActivationFrame { .. } => {
+                !self.selected_tabs
+            }
             Command::Change(_, Change::SetSplit(true)) => self.selected_tabs,
             _ => false,
         };
@@ -195,9 +218,7 @@ fn read_records(
     mode: PipeMode,
     mut source: impl Read,
     notices: &Sender<Notice>,
-    commands: &Sender<WriteRequest>,
-    stopping: &AtomicBool,
-    hello: impl FnOnce(),
+    owner: &Client,
 ) -> io::Result<()> {
     let PipeMode {
         session,
@@ -209,45 +230,76 @@ fn read_records(
             "unexpected AE02 hello session",
         ));
     }
-    hello();
+    let signal = |value| owner.wake.send(value).map_err(|_| closed());
+    signal(Signal::Ready)?;
     enqueue(notices, Notice::Hello)?;
     // The host may have A and B on its wire. This reader deliberately holds
     // at most one undelivered 320 × 180 RGBA allocation; each GUI slot then
     // retains only its independently transferred latest image.
     let bytes = NonZeroUsize::new(extent().rgba_bytes()).unwrap();
     let mut credits = FrameCredits::new(session, bytes);
-    while !stopping.load(Ordering::Acquire) {
-        match split::read_host_packet(&mut source, &mut credits)? {
-            Some(HostPacket::Event(event)) => enqueue(notices, Notice::Event(event))?,
-            Some(HostPacket::Frame(frame)) => {
-                let key = frame.key();
-                let expected = surface(key.tag.surface.view.slot);
-                if frame.extent() != extent()
-                    || key.tag.surface.size != expected.size
-                    || !selected_tabs && key.tag.surface != expected
+    while !owner.is_stopping() {
+        let (activation, frame) = match split::read_host_packet(&mut source, &mut credits)? {
+            Some(HostPacket::Frame(frame)) => (None, frame),
+            Some(HostPacket::Event(event)) => {
+                if let Event::Page(page) = &event.body
+                    && let PageField::ActivationFrame(report) = page.field
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected AE02 surface or extent",
-                    ));
-                }
-                let (release, consumed) = mpsc::sync_channel(1);
-                enqueue(notices, Notice::Pixels(Lease { frame, release }))?;
-                wait_receipt(consumed, stopping, "AE02 frame wasn't transferred")?;
-
-                // The reader alone creates one exact ACK per released lease.
-                // Keep its local lease until the sole writer has sent the ACK.
-                let (written, acknowledged) = mpsc::sync_channel(1);
-                enqueue(commands, WriteRequest::Ack(key.tag, written))?;
-                wait_receipt(acknowledged, stopping, "AE02 ACK wasn't written")?;
-                if !credits.acknowledge(&Message {
-                    session: key.session,
-                    body: Command::FrameAck(key.tag),
-                }) {
-                    return Err(io::Error::other("AE02 ACK didn't match the held frame"));
+                    if !selected_tabs {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected activation in fixed AE02 preview",
+                        ));
+                    }
+                    // If the child holds stdout open after its prefix, the owner
+                    // still reaches cleanup. No prefix, partial frame or ACK leaks.
+                    let by = Instant::now() + HANDOFF_LIMIT;
+                    signal(Signal::ActivationBy(by))?;
+                    let frame = split::read_activation_pixels(&mut source, &mut credits, &event)?;
+                    if Instant::now() >= by {
+                        return Err(timeout(ACTIVATION_TIMEOUT));
+                    }
+                    signal(Signal::Ready)?;
+                    (Some(report), frame)
+                } else {
+                    enqueue(notices, Notice::Event(event))?;
+                    continue;
                 }
             }
             None => break,
+        };
+        let key = frame.key();
+        let expected = surface(key.tag.surface.view.slot);
+        if frame.extent() != extent()
+            || key.tag.surface.size != expected.size
+            || !selected_tabs && key.tag.surface != expected
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected AE02 surface or extent",
+            ));
+        }
+        let (release, consumed) = mpsc::sync_channel(1);
+        enqueue(
+            notices,
+            Notice::Pixels(Lease {
+                activation,
+                frame,
+                release,
+            }),
+        )?;
+        wait_receipt(consumed, &owner.stopping, "AE02 frame wasn't transferred")?;
+
+        // The reader alone creates one exact ACK per released lease.
+        // Keep its local lease until the sole writer has sent the ACK.
+        let (written, acknowledged) = mpsc::sync_channel(1);
+        enqueue(&owner.commands, WriteRequest::Ack(key.tag, written))?;
+        wait_receipt(acknowledged, &owner.stopping, "AE02 ACK wasn't written")?;
+        if !credits.acknowledge(&Message {
+            session: key.session,
+            body: Command::FrameAck(key.tag),
+        }) {
+            return Err(io::Error::other("AE02 ACK didn't match the held frame"));
         }
     }
     Ok(())
@@ -365,20 +417,23 @@ impl Drop for OwnedHost {
 }
 
 fn await_close(rx: Receiver<Signal>, client: &Client) -> io::Result<()> {
-    let deadline = Instant::now() + HELLO_LIMIT;
-    let mut started = false;
+    let mut deadline = Some((Instant::now() + HELLO_LIMIT, "AE02 hello deadline expired"));
     loop {
-        let signal = if started {
-            rx.recv().map_err(|_| closed())?
-        } else {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        if client.is_stopping() {
+            return Ok(());
+        }
+        let signal = if let Some((by, reason)) = deadline {
+            rx.recv_timeout(by.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => timeout("AE02 hello deadline expired"),
+                    RecvTimeoutError::Timeout => timeout(reason),
                     RecvTimeoutError::Disconnected => closed(),
                 })?
+        } else {
+            rx.recv().map_err(|_| closed())?
         };
         match signal {
-            Signal::Hello => started = true,
+            Signal::Ready => deadline = None,
+            Signal::ActivationBy(by) => deadline = Some((by, ACTIVATION_TIMEOUT)),
             Signal::Stop => return Ok(()),
             Signal::Read(result) | Signal::Wrote(result) => {
                 return if client.is_stopping() { Ok(()) } else { result };
@@ -414,7 +469,8 @@ impl SplitSession {
         let session = mode.session;
         let (commands, to_host) = async_channel::bounded(LANE_CAPACITY);
         let (from_host, notices) = async_channel::bounded(LANE_CAPACITY);
-        // Each worker reports once; at most Hello + Read + Wrote + Stop.
+        // Bounded control lane: one synchronous reader owns the optional
+        // activation deadline. Stop/terminal signals unblock the owner.
         let (wake, reports) = mpsc::sync_channel(4);
         let client = Client {
             commands,
@@ -435,16 +491,7 @@ impl SplitSession {
                 let owner = owner.clone();
                 let from_host = from_host.clone();
                 thread::spawn(move || {
-                    let result = read_records(
-                        mode,
-                        source,
-                        &from_host,
-                        &owner.commands,
-                        &owner.stopping,
-                        || {
-                            let _ = owner.wake.send(Signal::Hello);
-                        },
-                    );
+                    let result = read_records(mode, source, &from_host, &owner);
                     let _ = owner.wake.send(Signal::Read(result));
                 })
             };
