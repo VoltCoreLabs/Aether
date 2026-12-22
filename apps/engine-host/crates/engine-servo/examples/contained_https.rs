@@ -78,6 +78,7 @@ struct Policy {
     url: Url,
     view: Cell<Option<WebViewId>>,
     started: Cell<bool>,
+    repaint: Cell<bool>,
     failed: Cell<bool>,
     ancillary: Cell<u32>,
 }
@@ -90,6 +91,12 @@ impl ServoDelegate for Policy {
 }
 
 impl WebViewDelegate for Policy {
+    fn notify_new_frame_ready(&self, view: WebView) {
+        if self.view.get() == Some(view.id()) {
+            self.repaint.set(true);
+        }
+    }
+
     fn load_web_resource(&self, view: WebView, load: WebResourceLoad) {
         let req = load.request();
         let same_view = self.view.get() == Some(view.id());
@@ -163,6 +170,7 @@ fn run() -> Result<u32, &'static str> {
         url: Url::parse(FIXTURE).expect("fixed fixture URL"),
         view: Cell::new(None),
         started: Cell::new(false),
+        repaint: Cell::new(false),
         failed: Cell::new(false),
         ancillary: Cell::new(0),
     });
@@ -230,6 +238,11 @@ fn run() -> Result<u32, &'static str> {
         }
         if Instant::now() >= until {
             return Err("missing complete native fixture document and pixels");
+        }
+        // Servo marks the WebView dirty; the embedder must service that
+        // notification for Painter to deliver a ready screenshot callback.
+        if policy.repaint.replace(false) {
+            view.paint();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
