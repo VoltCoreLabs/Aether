@@ -6,9 +6,7 @@ publish.workspace = true
 rust-version = "1.89"
 
 [dependencies]
-rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled"] }
-
-[dev-dependencies]
+rusqlite = { version = "=0.41.0", default-features = false, features = ["backup", "bundled"] }
 tempfile = "3.27"
 
 [lints]
