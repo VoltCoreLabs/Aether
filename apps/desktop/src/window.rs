@@ -1310,6 +1310,7 @@ impl StartPage {
         }
 
         let selection = self.address_input.selection(&self.address);
+        let head = self.address_input.selection_head(&self.address);
         gpui::canvas(
             move |_, window, _| {
                 let style = window.text_style();
@@ -1323,17 +1324,18 @@ impl StartPage {
                     .shape_line(text.into(), font_size, &[run], None)
             },
             move |bounds, line, window, cx| {
-                let caret = line.x_for_index(selection.end);
+                let caret = line.x_for_index(head);
                 let scroll = (caret + px(2.) - bounds.size.width).max(px(0.));
                 let origin = bounds.origin - gpui::point(scroll, px(0.));
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     let x = origin.x + caret;
                     if !selection.is_empty() {
                         let start = origin.x + line.x_for_index(selection.start);
+                        let end = origin.x + line.x_for_index(selection.end);
                         window.paint_quad(gpui::fill(
                             Bounds::new(
-                                gpui::point(start.min(x), bounds.top()),
-                                size((x - start).abs(), bounds.size.height),
+                                gpui::point(start.min(end), bounds.top()),
+                                size((end - start).abs(), bounds.size.height),
                             ),
                             rgb(colors.active),
                         ));
@@ -1401,6 +1403,10 @@ impl StartPage {
             ("right", false) => Some(EditKey::Right),
             ("home", false) => Some(EditKey::Home),
             ("end", false) => Some(EditKey::End),
+            ("left", true) => Some(EditKey::SelectLeft),
+            ("right", true) => Some(EditKey::SelectRight),
+            ("home", true) => Some(EditKey::SelectHome),
+            ("end", true) => Some(EditKey::SelectEnd),
             ("backspace", false) => Some(EditKey::Backspace),
             ("delete", false) => Some(EditKey::Delete),
             _ => None,
