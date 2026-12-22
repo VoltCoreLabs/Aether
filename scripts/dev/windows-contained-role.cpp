@@ -242,6 +242,7 @@ int finite_connect(SOCKET socket, sockaddr_in& addr) {
     const int ready = select(0, nullptr, &written, &failed, &one_second);
     if (ready == SOCKET_ERROR) fail("wait for test socket", WSAGetLastError());
     if (!ready) return WSAETIMEDOUT; // Lack of completion is not an access denial.
+    if (!FD_ISSET(socket, &written) && !FD_ISSET(socket, &failed)) fail("test socket readiness", ERROR_INVALID_DATA);
     int n = sizeof(error);
     if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &n) == SOCKET_ERROR)
         fail("get test connection result", WSAGetLastError());
@@ -420,20 +421,31 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
         check(IsProcessInJob(process.get(), job.get(), &member) && member, "child job identity");
         if (!child_role(process.get(), profile.sid)) fail("child token mismatch", ERROR_ACCESS_DENIED);
         GUID nonce{}; hr(CoCreateGuid(&nonce), "channel challenge");
+        const auto started = GetTickCount64();
         write_exact(server.get(), &nonce, sizeof(nonce));
         if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) fail("resume contained child");
         // A synchronous child write must not be left waiting for a parent that
         // is itself waiting for the writer to exit. There is one reader and
         // one small message. Keep the existing ten-second total child budget.
-        const auto started = GetTickCount64();
         Reply reply{}; bool received = false;
+        auto remaining = [&]() -> DWORD {
+            const auto elapsed = GetTickCount64() - started;
+            if (elapsed >= 10000) {
+                std::puts(received ? "deadline: fixed_reply_seen=true" : "deadline: fixed_reply_seen=false");
+                fail("contained child deadline", WAIT_TIMEOUT);
+            }
+            return static_cast<DWORD>(10000 - elapsed);
+        };
         for (;;) {
+            (void)remaining();
             const DWORD state = WaitForSingleObject(process.get(), 0);
             if (state != WAIT_OBJECT_0 && state != WAIT_TIMEOUT) fail("child state");
-            DWORD available = 0;
-            if (PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, nullptr)) {
+            DWORD available = 0, first_message = 0;
+            if (PeekNamedPipe(server.get(), nullptr, 0, nullptr, &available, &first_message)) {
                 if (available) {
-                    if (received || available != sizeof(reply)) fail("unexpected private response", ERROR_INVALID_DATA);
+                    if (received || available != sizeof(reply) || first_message != sizeof(reply))
+                        fail("unexpected private response", ERROR_INVALID_DATA);
+                    (void)remaining(); // The entire message is queued; there is no competing reader.
                     read_exact(server.get(), &reply, sizeof(reply)); received = true;
                 }
             } else {
@@ -441,13 +453,9 @@ void run_child(const Stage& stage, const Profile& profile, Descriptor& owner_acl
                 if (e != ERROR_BROKEN_PIPE && e != ERROR_PIPE_NOT_CONNECTED && e != ERROR_NO_DATA)
                     fail("private response state", e);
             }
+            const auto left = remaining(); // A late exit or late complete reply is not a pass.
             if (state == WAIT_OBJECT_0) break;
-            const auto elapsed = GetTickCount64() - started;
-            if (elapsed >= 10000) {
-                std::puts(received ? "deadline: fixed_reply_seen=true" : "deadline: fixed_reply_seen=false");
-                fail("contained child deadline", WAIT_TIMEOUT);
-            }
-            const auto wait_ms = static_cast<DWORD>((10000 - elapsed) < 10 ? (10000 - elapsed) : 10);
+            const auto wait_ms = left < 10 ? left : 10;
             if (WaitForSingleObject(process.get(), wait_ms) == WAIT_FAILED) fail("wait for contained child");
         }
         DWORD code{}; check(GetExitCodeProcess(process.get(), &code), "child exit status");
