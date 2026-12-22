@@ -19,6 +19,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
 
 use super::{ProfileWriteError, ProfileWriteGuard, profile_writer::LOCK_FILE};
 
+mod backup_v1;
 pub(super) mod workspace_v2;
 
 pub const MAX_SESSION_PAYLOAD: usize = 8 * 1024 * 1024;
@@ -72,6 +73,7 @@ pub enum SessionStoreError {
     ProfileMismatch,
     MalformedDatabase,
     SnapshotTooLarge,
+    BackupTooLarge,
     RevisionExhausted,
     StaleRevision,
     /// A failed COMMIT is not reported as success or retried automatically.
@@ -96,6 +98,7 @@ impl fmt::Display for SessionStoreError {
             Self::ProfileMismatch => "database belongs to a different profile",
             Self::MalformedDatabase => "invalid session storage metadata",
             Self::SnapshotTooLarge => "session snapshot exceeds the size limit",
+            Self::BackupTooLarge => "physical backup exceeds the size limit",
             Self::RevisionExhausted => "session snapshot revision is exhausted",
             Self::StaleRevision => "session snapshot revision changed before commit",
             Self::CommitUnconfirmed(_) => "session snapshot commit was not confirmed",
