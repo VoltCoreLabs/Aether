@@ -57,7 +57,7 @@ fn audit_key(
     );
 }
 
-fn assert_width(
+pub(super) fn assert_width(
     entity: &Entity<StartPage>,
     window: &Window,
     cx: &App,
@@ -165,6 +165,7 @@ pub(super) fn check(
                 && sidebar::single_preview_tab(&page.browser, owning_window, tab) == Some(tab)
         );
     }
+    super::sidebar_position::exercise(entity, window, cx, side);
     println!(
         "Aether: stock {side:?} sidebar 56px rail, Ctrl+B ownership and focus restoration passed"
     );

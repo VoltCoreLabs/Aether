@@ -42,6 +42,8 @@ use toolbar::Action;
 
 #[path = "appearance.rs"]
 mod appearance;
+#[path = "appearance_sidebar.rs"]
+mod appearance_sidebar;
 #[path = "appearance_themes.rs"]
 mod appearance_themes;
 #[path = "density.rs"]
@@ -608,6 +610,7 @@ impl Render for StartPage {
                     self.toolbar_density,
                     self.theme,
                     system_dark,
+                    self.sidebar_preview.filter(|_| ae01_chrome),
                     colors,
                     cx,
                 ))

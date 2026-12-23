@@ -1,7 +1,8 @@
 //! The in-window appearance controls: real density profiles and session-local chrome themes.
 
 use super::{
-    StartPage, Theme,
+    PreviewSide, StartPage, Theme,
+    appearance_sidebar::WindowSidebar,
     appearance_themes::WindowThemes,
     density::{ToolbarDensity, ToolbarMetrics},
 };
@@ -60,6 +61,7 @@ pub(super) struct ToolbarAppearance {
     pub(super) trigger: FocusHandle,
     options: [FocusHandle; OPTIONS.len()],
     pub(super) themes: WindowThemes,
+    pub(super) sidebar: WindowSidebar,
 }
 
 impl ToolbarAppearance {
@@ -69,6 +71,7 @@ impl ToolbarAppearance {
             trigger: cx.focus_handle().tab_stop(true),
             options: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             themes: WindowThemes::new(cx),
+            sidebar: WindowSidebar::new(cx),
         }
     }
 
@@ -135,6 +138,7 @@ impl ToolbarAppearance {
         current: ToolbarDensity,
         theme: Theme,
         system_dark: bool,
+        sidebar: Option<PreviewSide>,
         colors: Palette,
         cx: &mut Context<StartPage>,
     ) -> impl IntoElement + use<> {
@@ -186,14 +190,19 @@ impl ToolbarAppearance {
         if self.themes.is_open() {
             return panel.child(self.themes.panel(theme, system_dark, colors, cx));
         }
-        panel.child("Плотность панели навигации").child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .children(options)
-                .child(self.themes.trigger(theme, colors, cx)),
-        )
+        panel
+            .child("Плотность панели навигации")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(options)
+                    .child(self.themes.trigger(theme, colors, cx)),
+            )
+            .when_some(sidebar, |panel, side| {
+                panel.child(div().flex().child(self.sidebar.control(side, colors, cx)))
+            })
     }
 
     pub(super) fn dismiss_outside_key(
@@ -205,6 +214,7 @@ impl ToolbarAppearance {
         let appearance = &page.appearance;
         let own_focus = appearance.trigger.is_focused(window)
             || appearance.themes.owns_focus(window)
+            || appearance.sidebar.focus.is_focused(window)
             || appearance
                 .options
                 .iter()
@@ -221,8 +231,7 @@ impl ToolbarAppearance {
         ) {
             // Nonmodal: dismiss without taking focus or consuming the focused
             // control's Escape (for example, canceling an address draft).
-            page.appearance.expanded = false;
-            page.appearance.themes.retire();
+            page.appearance.retire();
             cx.notify();
         }
     }
@@ -242,9 +251,14 @@ impl ToolbarAppearance {
         }
     }
 
+    fn retire(&mut self) {
+        self.expanded = false;
+        self.themes.retire();
+        self.sidebar.invalidate();
+    }
+
     pub(super) fn close(page: &mut StartPage, window: &mut Window, cx: &mut Context<StartPage>) {
-        page.appearance.expanded = false;
-        page.appearance.themes.retire();
+        page.appearance.retire();
         window.focus(&page.appearance.trigger, cx);
         cx.notify();
     }

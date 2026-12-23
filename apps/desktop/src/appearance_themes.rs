@@ -71,6 +71,7 @@ impl WindowThemes {
         appearance::control("appearance-theme", label.clone(), &self.trigger, colors)
             .on_click(cx.listener(|page, _, window, cx| {
                 if page.appearance.expanded && !page.appearance.themes.is_open() {
+                    page.appearance.sidebar.invalidate();
                     page.appearance.themes.opening = Some(Rc::new(()));
                     window.focus(page.appearance.themes.choice(page.theme), cx);
                     cx.notify();
