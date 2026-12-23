@@ -818,6 +818,7 @@ mod split {
     }
 
     mod one_pane;
+    mod resize_navigation;
     mod resize_shutdown;
 
     #[test]
