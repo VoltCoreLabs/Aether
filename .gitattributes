@@ -1,2 +1,3 @@
 * text=auto eol=lf
 scripts/dev/engine-cargo-v143.cmd text eol=crlf
+scripts/dev/build-windows-contained-role.cmd text eol=crlf
