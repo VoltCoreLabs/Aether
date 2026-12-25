@@ -11,6 +11,8 @@ pub(super) const BEGIN_SHORTCUTS: char = 'K';
 pub(super) const POST_AUDIT: char = 'C';
 pub(super) const HOLDING: &str = "toolbar fixture: first frame held";
 pub(super) const PRE_OK: &str = "toolbar fixture: held input audit passed";
+// The real IPC boundary must make this synthetic title a single chrome line.
+const PRE_OK_WIRE: &str = "toolbar fixture:\u{2067}held\u{2069}input\u{2028}audit\u{2029}passed";
 pub(super) const LIVE: &str = "toolbar fixture: frame released";
 pub(super) const POST_OK: &str = "toolbar fixture: ready input audit passed";
 
@@ -65,7 +67,7 @@ pub(super) fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Resul
         match command {
             Control::Text(PRE_AUDIT) if state == State::Held => {
                 state = State::Audited;
-                title(output, PRE_OK)?;
+                title(output, PRE_OK_WIRE)?;
             }
             Control::Text(RELEASE) if state == State::Audited => {
                 state = State::Released;
@@ -190,7 +192,7 @@ mod tests {
             Packet::Event(value) if value == "AETHER_HISTORY=11"
         ));
         assert_title(&mut wire, HOLDING);
-        assert_title(&mut wire, PRE_OK);
+        assert_title(&mut wire, PRE_OK_WIRE);
         assert!(matches!(
             read_packet(&mut wire).unwrap(),
             Packet::Frame { width: 32, height: 18, rgba } if rgba.len() == 32 * 18 * 4
@@ -217,7 +219,7 @@ mod tests {
                 assert!(matches!(read_packet(&mut wire).unwrap(), Packet::Event(_)));
                 assert_title(&mut wire, HOLDING);
                 if audited {
-                    assert_title(&mut wire, PRE_OK);
+                    assert_title(&mut wire, PRE_OK_WIRE);
                 }
                 assert!(wire.is_empty(), "the fixture emitted a premature frame");
             }

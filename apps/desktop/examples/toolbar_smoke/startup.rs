@@ -235,7 +235,18 @@ pub(super) fn try_run() -> bool {
         });
         cx.spawn(async move |cx| {
             match open.await {
-                Ok(handle) => finished.set(check(handle.into(), cx, windows_ci, capture).await),
+                Ok(handle) => {
+                    let handle: AnyWindowHandle = handle.into();
+                    #[cfg(windows)]
+                    if !windows_ci && capture.is_none() {
+                        // An owned *hidden* Windows HWND otherwise has no usable
+                        // client extent. Never change placement or capture on hosted runs.
+                        handle.update(cx, |_, window, _| window.resize(size(px(640.), px(480.))))
+                            .expect("size own hidden local startup fixture");
+                    }
+                    finished.set(check(handle, cx, windows_ci, capture).await);
+                }
+
                 Err(error) => eprintln!("Opening own startup toolbar window failed: {error}"),
             }
             cx.update(|cx| cx.quit());
@@ -422,6 +433,16 @@ async fn check(
                 }
                 Stage::CheckingHeld if page.page_title == fixture::PRE_OK => {
                     assert!(page.content_surface() == ContentSurface::AwaitingFrame && page.frame.is_none());
+                    if page.title_changed {
+                        window.refresh();
+                        return None;
+                    }
+                    assert_eq!(aether::sidebar::confirmed_tab_title(&page.page_title), fixture::PRE_OK);
+                    let native = window.window_title();
+                    if !native.is_empty() {
+                        assert_eq!(native, "Aether · toolbar fixture: held input audit passed");
+                    }
+
                     // The Windows hidden fixture does not have a usable platform viewport.
                     // Linux and the existing owned Windows hosted window both measure here.
                     if windows_ci || !cfg!(windows) {
@@ -441,6 +462,7 @@ async fn check(
                     println!("Aether startup toolbar: no Back/Forward/Reload from held-frame input");
                     page.input.as_ref().expect("same waiting stream")
                         .try_send(Control::Text(fixture::RELEASE)).expect("explicit frame release");
+                    println!("Aether: stock IPC title normalized for chrome; native readback={}", !native.is_empty());
                     stage = Stage::WaitingForFrame;
                 }
                 Stage::WaitingForFrame if page.page_title == fixture::LIVE

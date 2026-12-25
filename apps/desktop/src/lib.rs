@@ -1,3 +1,4 @@
+pub mod chrome_title;
 pub mod omnibox;
 pub mod sidebar;
 pub mod theme;

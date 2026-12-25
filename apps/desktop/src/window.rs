@@ -136,12 +136,7 @@ fn window_title(page: &str, closed: bool) -> String {
     if closed {
         return "Aether".into();
     }
-    let label: String = page
-        .chars()
-        .take(160)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    match label.trim() {
+    match aether::chrome_title::display_text(page).as_ref() {
         "" | "Aether" => "Aether".into(),
         title => format!("Aether · {title}"),
     }
@@ -1975,7 +1970,8 @@ impl StartPage {
                                         &mut this.address_input,
                                     );
                                 } else if let Some(title) = s.strip_prefix("AETHER_TITLE=") {
-                                    this.page_title = title.to_owned();
+                                    this.page_title =
+                                        aether::chrome_title::display_text(title).into_owned();
                                     this.title_changed = true;
                                 } else if let Some(loading) = s
                                     .strip_prefix("AETHER_LOAD=")
@@ -2848,6 +2844,10 @@ mod viewport_input_tests {
         assert_eq!(window_title("Aether", false), "Aether");
         assert_eq!(window_title("One\nTwo\0", false), "Aether · One Two");
         assert_eq!(window_title("One", true), "Aether");
+        // The same ordinary two words must remain on one line throughout chrome.
+        let words = "Тема\u{2028}две\u{2067}строки\u{2069}";
+        assert_eq!(window_title(words, false), "Aether · Тема две строки");
+        assert_eq!(sidebar::confirmed_tab_title(words), "Тема две строки");
     }
 
     #[test]
