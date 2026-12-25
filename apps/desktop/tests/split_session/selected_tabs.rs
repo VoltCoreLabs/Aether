@@ -1,4 +1,7 @@
 //! Exercise the desktop adapter through the existing real AE02 pipe workers.
+#[path = "selected_tabs/activation.rs"]
+mod activation;
+
 use super::*;
 use browser_domain::{BrowserCommand, BrowserState, ProfileId, TabId, WindowId, WorkspaceId};
 use render_bridge::split::{BuiltinPage, Focus, HistoryAvailability, PageEvent};
@@ -40,6 +43,10 @@ struct Peer {
 
 impl Peer {
     fn new() -> Self {
+        Self::with_mode(true)
+    }
+
+    fn with_mode(selected_tabs: bool) -> Self {
         let id = session(73);
         let (to_desktop, rx) = mpsc::sync_channel(1);
         let source = Script {
@@ -50,7 +57,7 @@ impl Peer {
         let pipe = SplitSession::with_pipes(
             PipeMode {
                 session: id,
-                selected_tabs: true,
+                selected_tabs,
             },
             source,
             sink,
@@ -202,7 +209,7 @@ fn opened(peer: &Peer, routes: &mut TabRoutes, id: TabId, slot: Slot) -> TabRout
     route
 }
 
-fn select(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) {
+fn select(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) -> RequestId {
     routes
         .dispatch(TabAction::Select(route), |command| peer.send(command))
         .unwrap();
@@ -219,6 +226,7 @@ fn select(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) {
     assert_eq!(change, Change::Select(route.surface().view));
     peer.applied(routes, request);
     assert_eq!(routes.selected_tab(), Some(route.tab()));
+    request
 }
 
 fn focus(peer: &Peer, routes: &mut TabRoutes, route: TabRoute) -> Focus {

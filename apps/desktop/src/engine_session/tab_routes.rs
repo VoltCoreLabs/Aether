@@ -1,5 +1,5 @@
 //! The default window's future single-selection AE02 adapter. No launch or
-//! backend selection here: the current host cannot fence a returning frame.
+//! backend selection here. A returning opening requires a solicited activation lease.
 use browser_domain::{
     BrowserCommand, BrowserState, TabId, WindowId,
     registry::{Binding, Registry, ViewId},
@@ -7,9 +7,9 @@ use browser_domain::{
 use render_bridge::{
     control::Control,
     split::{
-        BindingGeneration, BuiltinPage, Change, Command, Event, Focus, FocusGate, FocusGeneration,
-        Frame, FrameKey, HistoryAvailability, Message, PageField, RequestId, RoutedInput,
-        SessionId, SizeGeneration, Slot, Surface, View, WebInput,
+        ActivationFrame, BindingGeneration, BuiltinPage, Change, Command, Event, Focus, FocusGate,
+        FocusGeneration, Frame, FrameKey, HistoryAvailability, Message, PageField, RequestId,
+        RoutedInput, SessionId, SizeGeneration, Slot, Surface, View, WebInput,
     },
 };
 use std::io;
@@ -50,6 +50,7 @@ pub enum TabAction {
     Close(TabRoute),
     Navigate(TabRoute, BuiltinPage),
     QueryHistory(TabRoute),
+    RequestActivationFrame(TabRoute),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,13 @@ impl Effect {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Returning {
+    route: TabRoute,
+    applied: RequestId,
+    requested: Option<RequestId>,
+}
+
 struct Pending {
     id: RequestId,
     effect: Effect,
@@ -99,6 +107,7 @@ pub struct TabRoutes {
     waiting: Option<Pending>,
     request: u64,
     can_install: bool,
+    returning: Option<Returning>,
     newest_frame: Option<FrameKey>,
     focus_version: u64,
     focus: Option<Focus>,
@@ -127,6 +136,7 @@ impl TabRoutes {
             waiting: None,
             request: 0,
             can_install: false,
+            returning: None,
             newest_frame: None,
             focus_version: 0,
             focus: None,
@@ -229,6 +239,27 @@ impl TabRoutes {
                 });
                 Ok(())
             }
+            TabAction::RequestActivationFrame(route) => {
+                let ticket = self
+                    .returning
+                    .filter(|ticket| {
+                        ticket.route == route
+                            && ticket.requested.is_none()
+                            && self.selected_route() == Some(route)
+                    })
+                    .ok_or_else(unavailable)?;
+                let request = self.next_request()?;
+                send(Command::RequestActivationFrame {
+                    request,
+                    activation: ticket.applied,
+                    target: route.surface,
+                })?;
+                self.returning = Some(Returning {
+                    requested: Some(request),
+                    ..ticket
+                });
+                Ok(())
+            }
             TabAction::Navigate(route, _) | TabAction::QueryHistory(route) => {
                 if !self.ready(route) {
                     return Err(unavailable());
@@ -328,6 +359,15 @@ impl TabRoutes {
         }
         match message.body {
             Event::Applied(id) => {
+                if self
+                    .returning
+                    .is_some_and(|ticket| ticket.requested == Some(id))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected an activation prefix and frame",
+                    ));
+                }
                 if let Some(pending) = self.waiting.take_if(|pending| pending.id == id) {
                     if matches!(pending.effect, Effect::History(_)) {
                         return Err(io::Error::new(
@@ -339,6 +379,13 @@ impl TabRoutes {
                 }
             }
             Event::Rejected(id) => {
+                if let Some(ticket) = self.returning.as_mut()
+                    && ticket.requested == Some(id)
+                {
+                    // Keep the placeholder. A later explicit pull may retry.
+                    ticket.requested = None;
+                    return Ok(());
+                }
                 if let Some(pending) = self.waiting.take_if(|pending| pending.id == id) {
                     if let Effect::Open(route) = pending.effect {
                         self.registry.detach(route.binding);
@@ -407,10 +454,62 @@ impl TabRoutes {
                 tab.history = HistoryAvailability::Unknown;
                 !std::mem::replace(&mut tab.selected_before, true)
             });
+            self.returning = selected
+                .filter(|_| !self.can_install)
+                .map(|route| Returning {
+                    route,
+                    applied: pending.id,
+                    requested: None,
+                });
         }
     }
 
-    /// Takes an already verified transport lease's frame; if not eligible,
+    /// Hand off a complete selected-tab transport lease. A well-formed but
+    /// superseded observation releases its credit without painting anything.
+    pub fn leased_frame(
+        &mut self,
+        activation: Option<ActivationFrame>,
+        frame: Frame,
+        install: impl FnOnce(TabRoute, Frame) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(report) = activation else {
+            return self.frame(frame, install);
+        };
+        let Some(ticket) = self.returning else {
+            return Ok(());
+        };
+        let key = frame.key();
+        if self.phase != Phase::Connected
+            || self.selected_route() != Some(ticket.route)
+            || ticket.requested != Some(report.request)
+            || ticket.applied != report.activation
+            || key.session != self.session
+            || key.tag.surface != ticket.route.surface
+            || key.tag != report.frame_tag(ticket.route.surface.view)
+        {
+            return Ok(());
+        }
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|pending| pending.effect.topology())
+        {
+            // A topology reply may leave the selection unchanged (e.g. open
+            // an inactive peer). Then a new pull is eligible, never this one.
+            self.returning = Some(Returning {
+                requested: None,
+                ..ticket
+            });
+            return Ok(());
+        }
+        install(ticket.route, frame)?;
+        self.newest_frame = Some(key);
+        self.can_install = true;
+        self.returning = None;
+        Ok(())
+    }
+
+    /// Takes an already verified ordinary transport lease's frame; if not eligible,
     /// drops its pixels without installing them. Caller can then ACK release.
     pub fn frame(
         &mut self,
@@ -437,7 +536,7 @@ impl TabRoutes {
 
     fn presentable(&self, route: TabRoute) -> bool {
         // After reselect, even a higher sequence may already have been in the
-        // old host frame lane. Only a future producer-side fence can reopen it.
+        // old host frame lane. Only the exact solicited receipt can reopen it.
         self.phase == Phase::Connected
             && self.can_install
             && self.selected_route() == Some(route)
@@ -542,5 +641,6 @@ impl TabRoutes {
         self.waiting_focus = false;
         self.newest_frame = None;
         self.can_install = false;
+        self.returning = None;
     }
 }
