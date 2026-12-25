@@ -1,3 +1,5 @@
+#[path = "address_pointer.rs"]
+mod address_pointer;
 #[path = "command_palette.rs"]
 mod command_palette;
 #[path = "engine_session.rs"]
@@ -97,6 +99,7 @@ struct StartPage {
     zoom_focus: FocusHandle,
     address: String,
     address_input: Editor,
+    address_line: address_pointer::Layout,
     history: HistoryAvailability,
     page_scroll_route: Option<StreamRoute>,
     local_address: stock_address::LocalAddress,
@@ -553,20 +556,17 @@ impl Render for StartPage {
                                 .track_focus(&self.address_focus)
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        window.focus(&this.address_focus, cx);
-                                    }),
+                                    cx.listener(address_pointer::press),
                                 )
                                 .on_key_down(cx.listener(Self::edit_address))
                                 .when(self.loading, |field| {
                                     field.child(toolbar::loading_indicator(colors))
                                 })
-                                .child(
-                                    self.address_text(
-                                        self.address_focus.is_focused(window),
-                                        colors,
-                                    ),
-                                ),
+                                .child(address_pointer::text(
+                                    self,
+                                    self.address_focus.is_focused(window),
+                                    colors,
+                                )),
                         )
                     })
                     .when(!ae01_chrome, |row| {
@@ -1392,82 +1392,6 @@ impl StartPage {
         self.address_input.value(&self.address)
     }
 
-    fn address_text(&self, focused: bool, colors: Palette) -> gpui::AnyElement {
-        let value = self.address_value();
-        let placeholder = value.is_empty();
-        let text = if placeholder {
-            "Введите адрес"
-        } else {
-            value
-        }
-        .to_owned();
-        if !focused {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(placeholder, |label| label.text_color(rgb(colors.secondary)))
-                .child(text)
-                .into_any_element();
-        }
-
-        let selection = self.address_input.selection(&self.address);
-        let head = self.address_input.selection_head(&self.address);
-        gpui::canvas(
-            move |_, window, _| {
-                let style = window.text_style();
-                let mut run = style.to_run(text.len());
-                if placeholder {
-                    run.color = rgb(colors.secondary).into();
-                }
-                let font_size = style.font_size.to_pixels(window.rem_size());
-                window
-                    .text_system()
-                    .shape_line(text.into(), font_size, &[run], None)
-            },
-            move |bounds, line, window, cx| {
-                let caret = line.x_for_index(head);
-                let scroll = (caret + px(2.) - bounds.size.width).max(px(0.));
-                let origin = bounds.origin - gpui::point(scroll, px(0.));
-                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                    let x = origin.x + caret;
-                    if !selection.is_empty() {
-                        let start = origin.x + line.x_for_index(selection.start);
-                        let end = origin.x + line.x_for_index(selection.end);
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                gpui::point(start.min(end), bounds.top()),
-                                size((end - start).abs(), bounds.size.height),
-                            ),
-                            rgb(colors.active),
-                        ));
-                    }
-                    let _ = line.paint(
-                        origin,
-                        bounds.size.height,
-                        gpui::TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    if selection.is_empty() {
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                gpui::point(x, bounds.top() + px(2.)),
-                                size(px(2.), px(16.)),
-                            ),
-                            rgb(colors.accent),
-                        ));
-                    }
-                });
-            },
-        )
-        .flex_1()
-        .min_w_0()
-        .h(px(20.))
-        .into_any_element()
-    }
-
     fn edit_address(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -1886,6 +1810,7 @@ impl StartPage {
             zoom_focus: cx.focus_handle().tab_stop(true),
             address: String::new(),
             address_input: Editor::default(),
+            address_line: Default::default(),
             history: HistoryAvailability::default(),
             page_scroll_route: None,
             local_address: stock_address::LocalAddress::default(),
